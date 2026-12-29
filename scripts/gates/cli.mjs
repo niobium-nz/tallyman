@@ -20,13 +20,20 @@ export function argumentsFor(argv) {
   if (!['--evidence', '--artifact-dir', '--lockfile', '--commit'].every(key => result[key]) || !/^[a-f0-9]{40}$/.test(result['--commit'])) gateError('invalid_arguments');
   return result;
 }
-export async function main(argv = process.argv.slice(2)) {
-  const args = argumentsFor(argv), input = await readPrivateJSON(args['--evidence']);
-  const releasePath = resolve(args['--artifact-dir'], 'release.json');
+/** Read-only private verification for operator workflows. No logging or report writes.
+ * Throws for invalid input/artifact/proof bytes. A returned report may still be failed:
+ * callers must require report.public.status === 'passed' before authorizing work.
+ * evidenceSha256 covers the exact original evidence file bytes, not a serialization.
+ */
+export async function verifyGateEvidence({ evidenceFile, artifactDir, lockfile, commit } = {}) {
+  if (![evidenceFile, artifactDir, lockfile].every(value => typeof value === 'string' && value.length > 0) ||
+    typeof commit !== 'string' || !/^[a-f0-9]{40}$/.test(commit)) gateError('invalid_arguments');
+  const input = await readPrivateJSON(evidenceFile);
+  const releasePath = resolve(artifactDir, 'release.json');
   const identity = JSON.parse(await readFile(releasePath, 'utf8'));
   // Verify every sealed build/migration byte, not merely a user-supplied digest string.
-  const release = await verifyArtifact({ artifactDir: args['--artifact-dir'], lockfile: args['--lockfile'],
-    context: { commit: args['--commit'], runId: identity.runId, runAttempt: identity.runAttempt } });
+  const release = await verifyArtifact({ artifactDir, lockfile,
+    context: { commit, runId: identity.runId, runAttempt: identity.runAttempt } });
   const verifiedProofs = new Set(), verifiedTelemetry = new Set(), verifiedWorkloads = new Set(), verifiedQueueWorkloads = new Map();
   const proofValues = new Map(), proofBytes = new Map();
   if (matchesSchema(input.value)) {
@@ -55,6 +62,12 @@ export async function main(argv = process.argv.slice(2)) {
     }
   }
   const report = evaluate(input.value, release, { verifiedProofs, verifiedTelemetry, verifiedWorkloads, verifiedQueueWorkloads });
+  return { release, report, evidenceSha256: sha256(input.bytes) };
+}
+export async function main(argv = process.argv.slice(2)) {
+  const args = argumentsFor(argv);
+  const { report } = await verifyGateEvidence({ evidenceFile: args['--evidence'], artifactDir: args['--artifact-dir'],
+    lockfile: args['--lockfile'], commit: args['--commit'] });
   if (args['--private-report']) await writePrivateJSON(args['--private-report'], report);
   console.log(JSON.stringify(report.public));
   return report.public.status === 'passed' ? 0 : 1;

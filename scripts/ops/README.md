@@ -16,6 +16,8 @@ node scripts/ops/cli.mjs unknown --environment production --out /owner-private/t
 
 Pause verifies the Worker hard switch is false and D1's operational pause is set. It attempts both stops even when one fails; incomplete confirmation exits nonzero. Up to two requests already past durable intent may finish. A pause does not rewrite their results. Resume requires an enabled phase and an existing matching `release_approved` (production) or `calibration_approved` (development) audit record written by the protected approval/release step. Supplying a CLI flag does not create either approval or enable a phase.
 
+Use the [calibration lifecycle](../calibration/README.md) to prepare and activate the initial three-point cohort. Routine resume does not substitute for its source, gate, provider-limit and untouched-cohort checks. Its `finish`/`stop` commands also disable the calibration business and remove its dispatcher Cron while preserving all paid evidence.
+
 ```sh
 node scripts/ops/cli.mjs resume --environment production --phase production --approval-id APPROVED_RELEASE_ID --acknowledge-alerts --apply
 ```
@@ -24,7 +26,7 @@ Review outstanding alerts first. Resume checks D1 recovery is inactive and the e
 
 ## Retention and measured limits
 
-`runOperations(repository, nowSeconds, usageObservation?)` performs one bounded maintenance pass. It deletes at most 100 terminal job rows older than 13 calendar months, 100 expired summaries whose detail has gone, and 100 known-ephemeral audit events older than 30 days. It preserves scans/reservations, configuration, unknown or in-flight paid evidence, recovery records, release/configuration events, current-day paid evidence, and publication audit records attached to unresolved work. It does nothing during active recovery.
+`runOperations(repository, nowSeconds, usageObservation?)` performs one bounded maintenance pass. It deletes at most 25 terminal job rows older than 13 calendar months, 25 expired summaries whose detail has gone, and 100 known-ephemeral audit events older than 90 days. It preserves scans/reservations, configuration, unknown or in-flight paid evidence, recovery records, release/configuration events, current-day paid evidence, and publication audit records attached to unresolved work. It does nothing during active recovery.
 
 Use the distinct operations Cron Trigger `45 * * * *` for one operations-only invocation each hour, separate from the dispatcher Cron Trigger. Route by the event's cron expression and use actual time for deadlines and retention. The operations branch must not admit or dispatch work. Cron activation follows the release proofs; this source does not establish deployed CPU behavior. Measure the combined handler on Free before activation. At the pilot's weekly data volume, hourly batches exceed routine retention needs. The function returns aggregate alerts and deleted-row counts; it sends no messages.
 

@@ -19,10 +19,11 @@
     "db:local": "cf d1 migrations apply 00000000-0000-4000-8000-000000000001 --local --mode fixture",
     "seed:local": "node scripts/seed-local.mjs",
     "test:browser": "playwright test",
-    "check": "npm run typecheck && npm test && npm run test:runtime && npm run test:infra && npm run test:ops && npm run test:release && npm run test:gates && npm run test:design && npm run build",
+    "check": "npm run typecheck && npm test && npm run test:runtime && npm run test:infra && npm run test:ops && npm run test:release && npm run test:gates && npm run test:calibration && npm run test:design && npm run build",
     "test:ops": "node --test tests/ops/*.test.mjs",
     "test:release": "node --test tests/release/*.test.mjs",
-    "test:gates": "node --test tests/gates/*.test.mjs"
+    "test:gates": "node --test tests/gates/*.test.mjs",
+    "test:calibration": "node --test tests/calibration/*.test.mjs"
   },
   "dependencies": {
     "jose": "6.3.1",

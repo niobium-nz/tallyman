@@ -17,6 +17,8 @@ node --test tests/release/*.test.mjs
 
 Build and PR jobs receive none of these credentials. `DATAFORSEO_APIKEY_BASE64`, the supplied Base64 login/password credential, belongs only to a later protected production secret-sync gate. This workflow never reads it, passes it to `cf`, or places it in an artifact. Staging must have no `DATAFORSEO_` binding. Existing production secret binding names must remain identical across a release; the workflow does not claim to verify secret values or repair a changed secret.
 
+The [calibration CLI](../calibration/README.md) implements the separate three-point lifecycle and verifies complete Free-gate evidence before reading the provider credential. It is not invoked by this workflow. The protected handoff from the existing GitHub secret to that operator lifecycle is still required before live use; do not upload private gate/provider evidence as public Actions artifacts.
+
 ## Artifact and deployment contract
 
 `npm run build` uses the intentionally local-only `cloudflare.config.ts` and produces `.cloudflare/output/v1`. `artifact.mjs seal` copies that output and ordered SQL migrations into `.cloudflare/release/artifact`, with file sizes, SHA-256 digests, the lockfile digest, exact commit, workflow run and attempt, pinned `cf` version, and expected schema version. The artifact contains code and synthetic configuration only. Symlinks, unexpected files, altered bytes, wrong source identity and a different lockfile fail validation.

@@ -9,6 +9,7 @@ on:
       - 'public/**'
       - 'tests/**'
       - 'scripts/**'
+      - '!scripts/**/*.md'
       - 'infra/environments/**'
       - 'package*.json'
       - '*.config.ts'
@@ -48,6 +49,7 @@ jobs:
       - run: npm run test:ops
       - run: npm run test:release
       - run: npm run test:gates
+      - run: npm run test:calibration
       - run: npm run test:design
       - run: npx playwright install --with-deps chromium
       - run: npm run db:local
