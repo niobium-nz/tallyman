@@ -15,21 +15,24 @@ export function emptyManifest(environment) {
   const { hostname, workerName } = ENVIRONMENTS[environment];
   return { schemaVersion: 1, environment, hostname, workerName, ownership: { marker: `tallyman:v1:${environment}`, workerCreated: false },
     database: { name: workerName, id: null }, queue: { name: `${workerName}-jobs`, id: null },
-    access: { applicationId: null, policyId: null, audience: null, issuer: null }, domain: { id: null } };
+    access: { applicationId: null, policyId: null, servicePolicyId: null, audience: null, issuer: null }, domain: { id: null } };
 }
 
 // Reject extra keys so a state file can never accidentally serialize private configuration.
 export function validateManifest(state, environment, peer) {
   const base = emptyManifest(environment);
+  // Existing v1 manifests predate the optional machine policy. Never infer a token identity.
+  if (state?.access && !Object.hasOwn(state.access, 'servicePolicyId')) state.access.servicePolicyId = null;
   const keys = (actual, expected) => actual && same(Object.keys(actual).sort(), Object.keys(expected).sort());
   check(keys(state, base), 'invalid_manifest', 'Manifest schema is invalid.');
   for (const key of ['schemaVersion', 'environment', 'hostname', 'workerName']) check(state[key] === base[key], 'invalid_manifest', 'Manifest environment does not match committed configuration.');
   for (const key of ['ownership', 'database', 'queue', 'access', 'domain']) check(keys(state[key], base[key]), 'invalid_manifest', 'Manifest resource schema is invalid.');
   check(state.ownership.marker === base.ownership.marker && typeof state.ownership.workerCreated === 'boolean', 'invalid_manifest', 'Manifest ownership marker is invalid.');
   check(state.database.name === base.database.name && state.queue.name === base.queue.name, 'invalid_manifest', 'Manifest resource name is invalid.');
-  for (const value of [state.database.id, state.queue.id, state.access.applicationId, state.access.policyId, state.access.audience, state.domain.id]) {
+  for (const value of [state.database.id, state.queue.id, state.access.applicationId, state.access.policyId, state.access.servicePolicyId, state.access.audience, state.domain.id]) {
     check(value === null || identifier(value), 'invalid_manifest', 'Manifest contains an invalid resource identifier.');
   }
+  check(!state.access.servicePolicyId || (state.access.applicationId && state.access.servicePolicyId !== state.access.policyId), 'invalid_manifest', 'Machine policy ownership is invalid.');
   check(state.access.issuer === null || /^https:\/\/[a-z0-9-]+\.cloudflareaccess\.com$/.test(state.access.issuer), 'invalid_manifest', 'Manifest Access issuer is invalid.');
   if (peer) {
     check(peer.environment !== environment, 'cross_environment', 'Peer manifest must identify the other environment.');
@@ -89,6 +92,9 @@ export async function inspect(api, config, state, peer) {
   check(!state.ownership.workerCreated || worker, 'resource_missing', 'The recorded Worker is missing; refusing automatic replacement.');
   const settings = worker ? await api.get(`${a}/workers/scripts/${state.workerName}/settings`) : null;
   if (settings) {
+    check(!settings.bindings?.some(binding => binding.name === 'RECOVERY_LOCK' &&
+      (binding.type !== 'plain_text' || !['', 'clear'].includes(binding.text))),
+    'recovery_locked', 'An incident recovery lock is active or unreadable. Complete the approved recovery workflow before infrastructure reconciliation.');
     const dbBinding = settings.bindings?.find(b => b.name === 'DB');
     const queueBinding = settings.bindings?.find(b => b.name === 'JOBS');
     check(dbBinding?.type === 'd1' && dbBinding.id === state.database.id && queueBinding?.type === 'queue' && queueBinding.queue_name === state.queue.name, 'binding_conflict', 'Worker bindings do not match this environment manifest.');
@@ -121,8 +127,21 @@ export async function inspect(api, config, state, peer) {
   check(apps.filter(other => applicationMatchesHost(other, state.hostname)).every(other => other.id === app?.id), 'access_conflict', 'Another Access application overlaps the entire hostname or a path on it.');
   check(!app || (app.domain === state.hostname && app.type === 'self_hosted' && (!app.self_hosted_domains?.length || same(app.self_hosted_domains, [state.hostname])) && (!app.destinations?.length)), 'access_conflict', 'Access application coverage differs from the approved full hostname.');
   const policies = app ? await api.list(`${a}/access/apps/${app.id}/policies`) : [];
-  check(policies.length <= 1 && policies.every(p => p.id === state.access.policyId), 'access_conflict', 'An unrecorded Access policy exists; refusing to remove or adopt it.');
+  const managedPolicyIds = [state.access.policyId, state.access.servicePolicyId].filter(Boolean);
+  check(policies.length <= managedPolicyIds.length && new Set(policies.map(p => p.id)).size === policies.length && policies.every(p => managedPolicyIds.includes(p.id)), 'access_conflict', 'An unrecorded Access policy exists; refusing to remove or adopt it.');
   check(!state.access.policyId || policies.some(p => p.id === state.access.policyId), 'resource_missing', 'The recorded Access policy is missing.');
+  check(!state.access.servicePolicyId || policies.some(p => p.id === state.access.servicePolicyId), 'resource_missing', 'The recorded machine Access policy is missing.');
+  check(!state.access.servicePolicyId || config.serviceTokenClientId, 'missing_service_token', 'The protected machine identity is required while a managed machine policy exists.');
+  let serviceToken = null;
+  if (config.serviceTokenClientId) {
+    const tokens = await api.list(`${a}/access/service_tokens`);
+    const matches = tokens.filter(token => token.client_id === config.serviceTokenClientId);
+    check(matches.length === 1 && identifier(matches[0].id), 'service_token_conflict', 'The configured machine identity must resolve to exactly one existing service token.');
+    serviceToken = matches[0];
+    check(serviceToken.enabled === true && !serviceToken.leak_reported_at &&
+      (serviceToken.duration === 'forever' || (Number.isFinite(Date.parse(serviceToken.expires_at)) && Date.parse(serviceToken.expires_at) > Date.now())),
+    'service_token_inactive', 'The configured service token must be enabled, unexpired and have no leak report.');
+  }
   const idps = organization ? await api.list(`${a}/access/identity_providers`) : [];
   const otp = idps.find(p => p.type === 'onetimepin');
   if (organization) {
@@ -133,7 +152,8 @@ export async function inspect(api, config, state, peer) {
     const alreadySeated = users.some(u => u.email?.toLowerCase() === config.email && u.access_seat === true);
     check(users.every(u => typeof u.access_seat === 'boolean') && usedSeats + (alreadySeated ? 0 : 1) <= 50, 'capacity', 'Access seat availability is unknown or the Free allowance is full.');
   }
-  return { freeAccess: teams.length > 0, organization, otp, database, queue, consumer: consumers[0], worker, subdomain, domain, app, policy: policies[0] };
+  return { freeAccess: teams.length > 0, organization, otp, database, queue, consumer: consumers[0], worker, subdomain, domain, app,
+    policy: policies.find(p => p.id === state.access.policyId), servicePolicy: policies.find(p => p.id === state.access.servicePolicyId), serviceToken };
 }
 
 function desiredApp(state, otpId) {
@@ -144,6 +164,10 @@ function desiredApp(state, otpId) {
 }
 function desiredPolicy(state, email) {
   return { name: `${state.workerName}-owner`, decision: 'allow', precedence: 1, include: [{ email: { email } }], exclude: [], require: [], session_duration: '4h' };
+}
+function desiredServicePolicy(state, tokenId) {
+  return { name: `${state.workerName}-machine`, decision: 'non_identity', precedence: 2,
+    include: [{ service_token: { token_id: tokenId } }], exclude: [], require: [] };
 }
 
 export function changes(snapshot, state, config) {
@@ -156,6 +180,8 @@ export function changes(snapshot, state, config) {
   add(snapshot.app && (!snapshot.otp || !contains(snapshot.app, desiredApp(state, snapshot.otp.id))), 'reconcile Access application settings');
   add(!snapshot.policy, 'create single-owner Access policy');
   add(snapshot.policy && !contains(snapshot.policy, desiredPolicy(state, config.email)), 'reconcile single-owner Access policy');
+  add(snapshot.serviceToken && !snapshot.servicePolicy, 'create exact-token Service Auth policy');
+  add(snapshot.servicePolicy && !contains(snapshot.servicePolicy, desiredServicePolicy(state, snapshot.serviceToken.id)), 'reconcile exact-token Service Auth policy');
   add(!snapshot.database, 'create isolated D1 database');
   add(!snapshot.queue, 'create isolated queue');
   add(snapshot.queue && !contains(snapshot.queue.settings, { message_retention_period: 86400, delivery_delay: 0 }), 'reconcile 24-hour queue retention');
@@ -204,7 +230,8 @@ export async function reconcile({ api, config, state, peer, mode, save = async (
     state.access.audience = snapshot.app.aud;
     await checkpoint();
   } else if (!contains(snapshot.app, desiredApp(state, snapshot.otp.id))) {
-    await api.write('PUT', `${a}/access/apps/${snapshot.app.id}`, { ...desiredApp(state, snapshot.otp.id), policies: snapshot.policy ? [{ id: snapshot.policy.id, precedence: 1 }] : [] });
+    await api.write('PUT', `${a}/access/apps/${snapshot.app.id}`, { ...desiredApp(state, snapshot.otp.id), policies:
+      [snapshot.policy && { id: snapshot.policy.id, precedence: 1 }, snapshot.servicePolicy && { id: snapshot.servicePolicy.id, precedence: 2 }].filter(Boolean) });
   }
   if (!snapshot.policy) {
     snapshot.policy = await api.write('POST', `${a}/access/apps/${snapshot.app.id}/policies`, desiredPolicy(state, config.email));
@@ -213,9 +240,19 @@ export async function reconcile({ api, config, state, peer, mode, save = async (
   } else if (!contains(snapshot.policy, desiredPolicy(state, config.email))) {
     await api.write('PUT', `${a}/access/apps/${snapshot.app.id}/policies/${snapshot.policy.id}`, desiredPolicy(state, config.email));
   }
+  if (snapshot.serviceToken && !snapshot.servicePolicy) {
+    snapshot.servicePolicy = await api.write('POST', `${a}/access/apps/${snapshot.app.id}/policies`, desiredServicePolicy(state, snapshot.serviceToken.id));
+    state.access.servicePolicyId = snapshot.servicePolicy.id;
+    await checkpoint();
+  } else if (snapshot.servicePolicy && !contains(snapshot.servicePolicy, desiredServicePolicy(state, snapshot.serviceToken.id))) {
+    await api.write('PUT', `${a}/access/apps/${snapshot.app.id}/policies/${snapshot.servicePolicy.id}`, desiredServicePolicy(state, snapshot.serviceToken.id));
+  }
   // Verify Access policy before attaching a routable hostname.
   const policyReadback = await api.list(`${a}/access/apps/${state.access.applicationId}/policies`);
-  check(policyReadback.length === 1 && contains(policyReadback[0], desiredPolicy(state, config.email)), 'readback_failed', 'Access policy readback failed. No hostname will be attached.');
+  check(policyReadback.length === (snapshot.serviceToken ? 2 : 1) &&
+    contains(policyReadback.find(p => p.id === state.access.policyId), desiredPolicy(state, config.email)) &&
+    (!snapshot.serviceToken || contains(policyReadback.find(p => p.id === state.access.servicePolicyId), desiredServicePolicy(state, snapshot.serviceToken.id))),
+  'readback_failed', 'Access policy readback failed. No hostname will be attached.');
   if (!snapshot.database) {
     snapshot.database = await api.write('POST', `${a}/d1/database`, { name: state.database.name, primary_location_hint: 'oc' });
     state.database.id = snapshot.database.uuid;

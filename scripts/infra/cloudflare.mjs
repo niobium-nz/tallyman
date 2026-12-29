@@ -5,6 +5,20 @@ export class InfraError extends Error {
 
 export function fail(code, message) { throw new InfraError(code, message); }
 
+// Fixed labels identify missing permissions without exposing paths or resource IDs.
+export function endpointCategory(path) {
+  const categories = [
+    [/^\/zones\/[^/]+$/, 'zone details'], [/\/subscriptions$/, 'account subscriptions'],
+    [/\/d1\/database(?:\/|$)/, 'D1 databases'], [/\/queues(?:\/|$)/, 'Queues'],
+    [/\/workers\/scripts(?:\/|$)/, 'Workers scripts'], [/\/workers\/domains$/, 'Workers custom domains'],
+    [/\/workers\/routes$/, 'Workers routes'], [/\/dns_records$/, 'DNS records'],
+    [/\/access\/organizations$/, 'Access organization'], [/\/access\/apps\/[^/]+\/policies(?:\/|$)/, 'Access policies'],
+    [/\/access\/apps(?:\/|$)/, 'Access applications'], [/\/access\/identity_providers$/, 'Access identity providers'],
+    [/\/access\/users$/, 'Access user seats'], [/\/access\/service_tokens(?:\/|$)/, 'Access service token inventory'],
+  ];
+  return categories.find(([pattern]) => pattern.test(path))?.[1] ?? 'unclassified Cloudflare endpoint';
+}
+
 export function credentials(env) {
   for (const name of ['CLOUDFLARE_ACCOUNT_ID', 'CLOUDFLARE_ZONE_ID', 'CLOUDFLARE_API_TOKEN', 'TALLYMAN_ACCESS_EMAILS']) {
     if (!env[name]?.trim()) fail('missing_input', `Missing protected environment value: ${name}.`);
@@ -17,12 +31,17 @@ export function credentials(env) {
       email.startsWith('.') || email.includes('..') || email.includes('.@')) {
     fail('invalid_input', 'TALLYMAN_ACCESS_EMAILS must contain exactly one individual email address.');
   }
-  return { accountId: env.CLOUDFLARE_ACCOUNT_ID, zoneId: env.CLOUDFLARE_ZONE_ID, token: env.CLOUDFLARE_API_TOKEN, email };
+  const serviceTokenClientId = env.ACCESS_SERVICE_TOKEN_ID?.trim() || null;
+  if (serviceTokenClientId && !/^[a-zA-Z0-9._-]{8,253}$/.test(serviceTokenClientId)) {
+    fail('invalid_input', 'ACCESS_SERVICE_TOKEN_ID must be one protected Access service token client ID.');
+  }
+  return { accountId: env.CLOUDFLARE_ACCOUNT_ID, zoneId: env.CLOUDFLARE_ZONE_ID, token: env.CLOUDFLARE_API_TOKEN, email, serviceTokenClientId };
 }
 
 export class CloudflareAPI {
   constructor(token, fetcher = fetch) { this.token = token; this.fetcher = fetcher; }
   async request(method, path, body, query = {}) {
+    const category = endpointCategory(path);
     const url = new URL(`https://api.cloudflare.com/client/v4${path}`);
     for (const [key, value] of Object.entries(query)) url.searchParams.set(key, String(value));
     const multipart = body instanceof FormData;
@@ -33,14 +52,14 @@ export class CloudflareAPI {
         ...(body ? { body: multipart ? body : JSON.stringify(body) } : {}) });
     } catch {
       // A failed mutation is ambiguous. Never automatically replay POST/PUT/PATCH.
-      fail('transport_error', 'Cloudflare request did not complete. Inspect remote state before retrying; no mutation was replayed.');
+      fail('transport_error', `Cloudflare request for ${category} did not complete. Inspect remote state before retrying; no mutation was replayed.`);
     }
     let envelope;
     try { envelope = await response.json(); } catch { fail('invalid_response', 'Cloudflare returned an unreadable response.'); }
     if (!response.ok || envelope.success !== true) {
       // Do not print API messages, request paths, bodies or stack traces: they can contain identities.
       const codes = (envelope.errors ?? []).map(e => Number(e.code)).filter(Number.isSafeInteger).join(',');
-      throw new InfraError('cloudflare_error', `Cloudflare request failed (HTTP ${response.status}${codes ? `; codes ${codes}` : ''}). Check the protected token permissions and account prerequisites.`, response.status);
+      throw new InfraError('cloudflare_error', `Cloudflare request for ${category} failed (HTTP ${response.status}${codes ? `; codes ${codes}` : ''}). Check the protected token permissions and account prerequisites.`, response.status);
     }
     return envelope;
   }

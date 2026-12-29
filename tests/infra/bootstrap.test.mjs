@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CloudflareAPI, credentials, InfraError } from '../../scripts/infra/cloudflare.mjs';
+import { CloudflareAPI, credentials, endpointCategory, InfraError } from '../../scripts/infra/cloudflare.mjs';
 import { emptyManifest, reconcile, validateManifest } from '../../scripts/infra/reconcile.mjs';
 import { argumentsFor, verifyReady } from '../../scripts/infra/bootstrap.mjs';
 
@@ -11,7 +11,7 @@ const copy = value => structuredClone(value);
 class SyntheticAPI {
   constructor() {
     this.calls = []; this.subscriptions = []; this.databases = []; this.queues = []; this.scripts = [];
-    this.domains = []; this.apps = []; this.idps = []; this.users = []; this.records = []; this.routes = []; this.org = null;
+    this.domains = []; this.apps = []; this.idps = []; this.users = []; this.records = []; this.routes = []; this.org = null; this.serviceTokens = [];
     this.settings = {}; this.subdomains = {}; this.policies = {}; this.consumers = {}; this.schedules = {};
   }
   async optional(path) { try { return await this.get(path); } catch (e) { if (e.status === 404) return null; throw e; } }
@@ -22,7 +22,7 @@ class SyntheticAPI {
     if (path === `/zones/${config.zoneId}/workers/routes`) return copy(this.routes);
     const p = path.slice(prefix.length);
     const map = { '/subscriptions': this.subscriptions, '/d1/database': this.databases, '/queues': this.queues, '/workers/scripts': this.scripts,
-      '/workers/domains': this.domains, '/access/apps': this.apps, '/access/identity_providers': this.idps, '/access/users': this.users };
+      '/workers/domains': this.domains, '/access/apps': this.apps, '/access/identity_providers': this.idps, '/access/users': this.users, '/access/service_tokens': this.serviceTokens };
     if (Object.hasOwn(map, p)) return copy(map[p]);
     if (p === '/access/organizations') { if (!this.org) throw new InfraError('not_found', 'Not found', 404); return copy(this.org); }
     let m;
@@ -163,6 +163,94 @@ test('cross-environment binding, provider secrets and unknown policies stop with
   ]) { const f = await fixture(); await f.run(); f.api.calls = []; alter(f); await assert.rejects(f.run()); assert.equal(f.api.calls.length, 0); }
 });
 
+test('an active or unreadable external recovery lock blocks plan and apply before mutation', async () => {
+  for (const environment of ['staging', 'production']) {
+    for (const binding of [
+      { name: 'RECOVERY_LOCK', type: 'plain_text', text: 'synthetic-incident-lock' },
+      { name: 'RECOVERY_LOCK', type: 'plain_text', text: ' ' },
+      { name: 'RECOVERY_LOCK', type: 'secret_text' },
+    ]) {
+      const f = await fixture(environment); await f.run();
+      f.api.settings[f.state.workerName].bindings.push(binding);
+      // Add otherwise repairable drift to prove the guard prevents reconciliation.
+      f.api.subdomains[f.state.workerName].enabled = true;
+      f.api.calls = []; const checkpoints = f.checkpoints.length;
+      for (const mode of ['plan', 'apply']) {
+        await assert.rejects(f.run(mode), error => error.code === 'recovery_locked' && !error.message.includes('synthetic-incident-lock'));
+      }
+      assert.equal(f.api.calls.length, 0); assert.equal(f.checkpoints.length, checkpoints);
+    }
+  }
+});
+
+test('an absent, empty or explicitly clear recovery lock permits an idempotent apply', async () => {
+  const f = await fixture(); await f.run(); f.api.calls = [];
+  await f.run();
+  f.api.settings[f.state.workerName].bindings.push({ name: 'RECOVERY_LOCK', type: 'plain_text', text: '' });
+  const report = await f.run();
+  assert.deepEqual(report.actions, []); assert.equal(f.api.calls.length, 0);
+  f.api.settings[f.state.workerName].bindings.at(-1).text = 'clear';
+  assert.deepEqual((await f.run()).actions, []); assert.equal(f.api.calls.length, 0);
+});
+
+const machineConfig = { ...config, serviceTokenClientId: 'synthetic-machine.access.example.test' };
+const machineToken = { id: 'service-token-synthetic', client_id: machineConfig.serviceTokenClientId, enabled: true, expires_at: '2099-01-01T00:00:00Z' };
+
+test('machine policy uses only the exact existing token and remains idempotent without exposing its identity', async () => {
+  const f = await fixture(); f.api.serviceTokens = [copy(machineToken), { ...machineToken, id: 'other-token-synthetic', client_id: 'other.access.example.test' }];
+  const report = await f.run('apply', { config: machineConfig });
+  const policies = f.api.policies[f.state.access.applicationId];
+  assert.equal(policies.length, 2);
+  assert.deepEqual(policies[1], { id: f.state.access.servicePolicyId, name: `${f.state.workerName}-machine`, decision: 'non_identity', precedence: 2,
+    include: [{ service_token: { token_id: machineToken.id } }], exclude: [], require: [] });
+  assert.ok(!f.api.calls.some(call => call.path.includes('/access/service_tokens')));
+  for (const privateValue of [machineToken.id, machineToken.client_id, config.email]) {
+    assert.ok(!JSON.stringify(f.state).includes(privateValue)); assert.ok(!JSON.stringify(report).includes(privateValue));
+  }
+  f.api.calls = []; assert.deepEqual((await f.run('apply', { config: machineConfig })).actions, []);
+  assert.equal(f.api.calls.length, 0);
+  // Updating app settings must preserve both attached, owned policies.
+  f.api.apps[0].session_duration = '24h'; await f.run('apply', { config: machineConfig });
+  assert.deepEqual(f.api.calls[0].body.policies, [{ id: f.state.access.policyId, precedence: 1 }, { id: f.state.access.servicePolicyId, precedence: 2 }]);
+});
+
+test('machine configuration cannot silently disappear, admit another token or adopt an unrecorded policy', async () => {
+  const f = await fixture(); f.api.serviceTokens = [copy(machineToken)]; await f.run('apply', { config: machineConfig }); f.api.calls = [];
+  await assert.rejects(f.run(), error => error.code === 'missing_service_token'); assert.equal(f.api.calls.length, 0);
+  f.api.policies[f.state.access.applicationId].push({ id: 'unrecorded-policy', decision: 'non_identity', include: [{ any_valid_service_token: {} }] });
+  await assert.rejects(f.run('apply', { config: machineConfig }), error => error.code === 'access_conflict'); assert.equal(f.api.calls.length, 0);
+});
+
+test('missing, ambiguous, disabled, expired or leaked service token stops before mutation', async () => {
+  for (const tokens of [[], [copy(machineToken), copy(machineToken)], [{ ...machineToken, enabled: false }], [{ ...machineToken, enabled: undefined }],
+    [{ ...machineToken, expires_at: '2000-01-01T00:00:00Z' }], [{ ...machineToken, leak_reported_at: '2026-01-01T00:00:00Z' }]]) {
+    const f = await fixture(); f.api.serviceTokens = tokens;
+    await assert.rejects(f.run('apply', { config: machineConfig }), error => /^service_token_/.test(error.code)); assert.equal(f.api.calls.length, 0);
+  }
+});
+
+test('machine policy drift narrows to exact token and failed readback prevents hostname attachment', async () => {
+  const f = await fixture(); f.api.serviceTokens = [copy(machineToken)]; await f.run('apply', { config: machineConfig }); f.api.calls = [];
+  f.api.policies[f.state.access.applicationId][1].include = [{ any_valid_service_token: {} }];
+  await f.run('apply', { config: machineConfig }); assert.equal(f.api.calls.length, 1);
+  assert.deepEqual(f.api.calls[0].body.include, [{ service_token: { token_id: machineToken.id } }]);
+  const broken = await fixture(); broken.api.serviceTokens = [copy(machineToken)];
+  const write = broken.api.write.bind(broken.api);
+  broken.api.write = async (method, path, body) => {
+    const result = await write(method, path, body);
+    if (body?.decision === 'non_identity') broken.api.policies[broken.state.access.applicationId].at(-1).include = [{ any_valid_service_token: {} }];
+    return result;
+  };
+  await assert.rejects(broken.run('apply', { config: machineConfig }), error => error.code === 'readback_failed'); assert.equal(broken.api.domains.length, 0);
+});
+
+test('legacy v1 manifest loads without inventing a machine policy and rejects duplicate policy identity', () => {
+  const state = emptyManifest('staging'); delete state.access.servicePolicyId;
+  assert.equal(validateManifest(state, 'staging').access.servicePolicyId, null);
+  state.access.applicationId = 'application-synthetic'; state.access.policyId = state.access.servicePolicyId = 'policy-synthetic';
+  assert.throws(() => validateManifest(state, 'staging'), error => error.code === 'invalid_manifest');
+});
+
 test('manifest rejects private extras and cross-environment identifiers', () => {
   const state = emptyManifest('staging');
   assert.throws(() => validateManifest({ ...state, accountId: config.accountId }, 'staging'), /schema/);
@@ -183,6 +271,26 @@ test('403 organization inventory is not treated as missing or permitted enrollme
   const f = await fixture();
   f.api.optional = async () => { throw new InfraError('cloudflare_error', 'Permission denied', 403); };
   await assert.rejects(f.run(), e => e.status === 403); assert.equal(f.api.calls.length, 0);
+});
+
+test('permission failures identify only a fixed endpoint category without private IDs, paths or API messages', async () => {
+  const cases = [
+    [`/zones/${config.zoneId}`, 'zone details'], [`${prefix}/subscriptions`, 'account subscriptions'],
+    [`${prefix}/workers/scripts/private-worker/settings`, 'Workers scripts'],
+    [`${prefix}/access/apps/private-app/policies`, 'Access policies'],
+    [`${prefix}/access/service_tokens`, 'Access service token inventory'],
+  ];
+  const rejected = new CloudflareAPI(config.token, async () => new Response(JSON.stringify({ success: false,
+    errors: [{ code: 10000, message: `${config.email} ${config.token}` }] }), { status: 403 }));
+  for (const [path, category] of cases) {
+    assert.equal(endpointCategory(path), category);
+    await assert.rejects(rejected.get(path), error => {
+      assert.ok(error.message.includes(category)); assert.ok(error.message.includes('HTTP 403; codes 10000'));
+      for (const value of [config.accountId, config.zoneId, config.email, config.token, path, 'private-worker', 'private-app']) assert.ok(!error.message.includes(value));
+      return true;
+    });
+  }
+  assert.equal(endpointCategory('/private-sensitive-path'), 'unclassified Cloudflare endpoint');
 });
 
 test('readiness requires managed certificate, DNS, TLS-valid Access redirects on frontend/API/assets', async () => {

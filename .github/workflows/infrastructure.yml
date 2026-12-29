@@ -42,6 +42,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}
           TALLYMAN_ACCESS_EMAILS: ${{ secrets.TALLYMAN_ACCESS_EMAILS }}
+          ACCESS_SERVICE_TOKEN_ID: ${{ secrets.ACCESS_SERVICE_TOKEN_ID }}
         run: |
           if [ "$APPLY" = true ]; then
             node scripts/infra/bootstrap.mjs --apply --environment "$TARGET_ENVIRONMENT"
