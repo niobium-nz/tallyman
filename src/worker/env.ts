@@ -16,7 +16,8 @@ export interface Env {
   DATAFORSEO_PASSWORD?: string;
   DATAFORSEO_APIKEY_BASE64?: string;
 }
-export interface JobMessage { version: 1; jobId: string; scanId: string }
+export type JobMessage = { version: 1; jobId: string; scanId: string } |
+  { version: 2; jobId: string; scanId: string; publicationId: string };
 
 export const recoveryLocked = (env: Pick<Env, 'RECOVERY_LOCK'>): boolean => Boolean(env.RECOVERY_LOCK && env.RECOVERY_LOCK !== 'clear');
 

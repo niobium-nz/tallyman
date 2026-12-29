@@ -5,6 +5,7 @@ import { buildFixtureActivation, prepareFixtureControl } from './activation.mjs'
 import { validateClaimPreparation } from './claimed-profile.mjs';
 import { resolveFixtureRelease } from './release-record.mjs';
 import { CPU_RECORD_ID } from '../../src/worker/usage.ts';
+import { parseLostHintArm, lostHintArmId, LOST_HINT_ARM_EVENT } from '../../src/db/lost-hint.ts';
 import { gateError } from './private-files.mjs';
 const check = (value, code = 'repair_state_mismatch') => { if (!value) gateError(code); };
 const integer = value => Number.isSafeInteger(value) && value >= 0;
@@ -28,6 +29,8 @@ function snapshotQuery(batch, prepared, claims, activation, source, now) {
   const scans = 'IN(SELECT value FROM wanted_scans)', configs = 'IN(SELECT value FROM wanted_configs)';
   const queries = {
     markers: rows('audit_events', fields.audit, 'id IN(SELECT value FROM json_each(?)) OR (subject_id=? AND event_type IN(\'staging_fixture_prepared\',\'staging_fixture_claims_prepared\',\'staging_fixture_profile\',\'staging_fixture_activated\'))'),
+    lossArms: rows('audit_events', fields.audit, `id=? OR (event_type='${LOST_HINT_ARM_EVENT}' AND
+      (subject_id=? OR json_extract(details_json,'$.jobId') IN(SELECT id FROM jobs WHERE scan_id ${scans})))`),
     releases: rows('audit_events', fields.audit, "event_type='release_record' AND subject_id='release' AND (id=? OR (json_extract(details_json,'$.deployedVersion')=? AND json_extract(details_json,'$.restoration.originalReleaseId')=?))"),
     businesses: rows('businesses', fields.businesses, 'id IN(SELECT value FROM wanted_businesses)'),
     configs: rows('configs', fields.configs, `id ${configs}`), keywords: rows('keywords', fields.keywords, `config_id ${configs}`),
@@ -56,10 +59,11 @@ function snapshotQuery(batch, prepared, claims, activation, source, now) {
     wanted_businesses AS(SELECT value FROM json_each(?)) SELECT json_object(${Object.entries(queries)
     .map(([key, query]) => `'${key}',${query}`).join(',')}) AS snapshot`, params: [JSON.stringify(batch.scanIds), JSON.stringify(batch.configIds),
     JSON.stringify(batch.businessIds), JSON.stringify([batch.approvalId, claims.claimReceipt.claimApprovalId, claims.profile.journalId, activation.approvalId]),
-    batch.approvalId, source.originalId, prepared.request.release.versionId, source.originalId, batch.statements[0].params[3], CPU_RECORD_ID,
+    batch.approvalId, lostHintArmId(prepared.approvalId), prepared.approvalId,
+    source.originalId, prepared.request.release.versionId, source.originalId, batch.statements[0].params[3], CPU_RECORD_ID,
     day, day + 86400, day, day + 86400] };
 }
-function budgets(snapshot) {
+export function validateRepairBudgets(snapshot) {
   const phases = new Map(snapshot.phases.map(row => [row.id, row])), months = new Map(snapshot.months.map(row => [row.month, row]));
   check(phases.size === 2 && phases.get('development')?.enabled === 1 && phases.get('production')?.enabled === 0 &&
     integer(phases.get('development')?.cumulative_cap_microusd) && phases.get('development').cumulative_cap_microusd <= 1000000,
@@ -80,7 +84,7 @@ function budgets(snapshot) {
   for (const [key, amount] of phaseHeld) check(phases.has(key) && (phases.get(key).cumulative_cap_microusd === null ||
     amount <= phases.get(key).cumulative_cap_microusd), 'repair_budget_mismatch');
 }
-function canonicalRows(batch, prepared, publications) {
+export function canonicalRepairRows(batch, prepared, publications) {
   const expected = { businesses: [], configs: [], keywords: [], points: [], scans: [], jobs: [] };
   for (const scan of batch.expected.scans) {
     const statement = prefix => batch.statements.find(item => item.sql.startsWith(prefix) && item.params[0] === scan.configId);
@@ -148,7 +152,7 @@ export async function inspectRepairReady({ operator, prepared, claims, activatio
     snapshot.recovery[0].blocked_before < prepared.request.scheduledAt && snapshot.enabledBusinesses === 2, 'repair_controls_mismatch');
   for (const key of ['schedules', 'summaries', 'unrelatedJobs', 'unrelatedScans', 'recoveredJobs', 'recoveredSlots']) check(snapshot[key] === 0, 'repair_unrelated_work');
   check(same(snapshot.triggers.map(row => row.name), [...JSON.parse(batch.statements[0].params[3])].sort()), 'repair_schema_mismatch');
-  check(integer(snapshot.paidToday) && snapshot.paidToday + 100 <= 245, 'repair_daily_cap'); budgets(snapshot);
+  check(integer(snapshot.paidToday) && snapshot.paidToday + 100 <= 245, 'repair_daily_cap'); validateRepairBudgets(snapshot);
   const recovered = new Map(), publications = new Map(), jobIds = new Set(snapshot.jobs.map(row => row.id));
   const originals = new Map(claims.claimReceipt.claims.map(claim => [claim.jobId, claim]));
   for (const row of snapshot.cohortAudits) {
@@ -174,10 +178,31 @@ export async function inspectRepairReady({ operator, prepared, claims, activatio
     const publication = publications.get(claim.jobId);
     check(publication?.length && publication.every(row => row.created_at >= recovered.get(claim.jobId).created_at), 'repair_publication_missing');
   }
-  const expected = canonicalRows(batch, prepared, publications);
+  const expected = canonicalRepairRows(batch, prepared, publications);
   for (const [key, values] of Object.entries(expected)) {
     const sortKey = key === 'points' ? 'config_id' : 'id';
     check(same(sorted(snapshot[key], sortKey), sorted(values, sortKey)), 'repair_cohort_mismatch');
+  }
+  check(snapshot.lossArms.length <= 1, 'repair_loss_probe_mismatch');
+  let lossProbe = null;
+  if (snapshot.lossArms.length) {
+    const row = snapshot.lossArms[0];
+    let arm;
+    try { arm = parseLostHintArm(JSON.parse(row.details_json)); } catch { gateError('repair_loss_probe_mismatch'); }
+    const jobId = [...originals.keys()].sort()[0], job = snapshot.jobs.find(item => item.id === jobId);
+    const published = publications.get(jobId), scan = snapshot.scans.find(item => item.id === job?.scan_id);
+    check(row.id === lostHintArmId(prepared.approvalId) && row.event_type === LOST_HINT_ARM_EVENT &&
+      row.subject_id === prepared.approvalId && row.created_at === arm.armedAt &&
+      arm.runId === prepared.request.runId && arm.preparedApprovalId === prepared.approvalId &&
+      arm.activationApprovalId === activation.approvalId && arm.profileJournalId === claims.profile.journalId &&
+      arm.commit === prepared.request.release.commit && arm.artifactDigest === prepared.artifactDigest &&
+      arm.bytesDigest === prepared.bytesDigest && arm.sourceVersion === prepared.request.release.versionId &&
+      arm.activatedVersion === activation.activatedVersion && arm.jobId === jobId && arm.scanId === job?.scan_id &&
+      published?.length === 1 && arm.publicationId === published[0].id && arm.publishedAt === published[0].created_at &&
+      arm.armedAt >= activation.completedAt && arm.armedAt <= now && arm.until > now &&
+      arm.until === Math.min(activation.until, scan.deadline_at) && arm.until - arm.armedAt > 7200,
+    'repair_loss_probe_mismatch');
+    lossProbe = { armId: row.id, arm };
   }
   const recoveryTimes = [...recovered.values()].map(row => row.created_at), publicationTimes = [...publications.values()].flat().map(row => row.created_at);
   const proof = { schemaVersion: 1, runId: prepared.request.runId, stage: 'oversized', preparedApprovalId: prepared.approvalId,
@@ -185,7 +210,7 @@ export async function inspectRepairReady({ operator, prepared, claims, activatio
     activatedAt: activation.expected.activatedAt, until: activation.until, jobs: 100, recoveredClaims: 25, publishedRecoveredClaims: 25,
     publishedJobs: publications.size, publicationCount: publicationTimes.length, firstRecoveredAt: Math.min(...recoveryTimes),
     lastRecoveredAt: Math.max(...recoveryTimes), firstPublishedAt: Math.min(...publicationTimes), lastPublishedAt: Math.max(...publicationTimes),
-    queueContents: 'unknown', snapshotDigest: createHash('sha256').update(raw).digest('hex') };
+    queueContents: 'unknown', lossProbe, snapshotDigest: createHash('sha256').update(raw).digest('hex') };
   return { proof, cpuSnapshot: snapshot.cpuRaw,
     guard: { sql: `SELECT CASE WHEN (${query.sql}) IS ? THEN 1 ELSE json_extract('repair_state_changed','$') END AS repaired`,
       params: [...query.params, raw] } };

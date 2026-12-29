@@ -7,6 +7,7 @@ import { SCENARIOS } from './contract.mjs';
 import { sha256 } from './evaluate.mjs';
 import { gateError, privatePath, readPrivateJSON, writePrivateJSON } from './private-files.mjs';
 const DAY = 86400000, PAGE_LIMIT = 2000, MAX_PAGES = 5;
+const observedCount = scenario => SCENARIOS[scenario.id] === 'queue' && scenario.expectedInvocations === 'observed';
 
 export function handlerMatches(value, scenarioId) {
   return SCENARIOS[scenarioId] === 'scheduled' ? ['scheduled', 'cron'].includes(value) : value === SCENARIOS[scenarioId];
@@ -26,7 +27,7 @@ export function validatePlan(plan, now = Date.now()) {
     if (!scenario || Object.keys(scenario).sort().join(',') !== 'expectedInvocations,from,id,to,versionId,workerName' ||
       !Object.hasOwn(SCENARIOS, scenario.id) || ids.has(scenario.id) ||
       !/^tallyman-staging$/.test(scenario.workerName) || typeof scenario.versionId !== 'string' || !/^[a-zA-Z0-9-]{8,128}$/.test(scenario.versionId) ||
-      !Number.isSafeInteger(scenario.expectedInvocations) || scenario.expectedInvocations < 100 || scenario.expectedInvocations > 2000 ||
+      (!observedCount(scenario) && (!Number.isSafeInteger(scenario.expectedInvocations) || scenario.expectedInvocations < 100 || scenario.expectedInvocations > 2000)) ||
       !Number.isSafeInteger(scenario.from) || !Number.isSafeInteger(scenario.to) || scenario.from < now - 7 * DAY || scenario.to > now || scenario.to <= scenario.from) gateError('invalid_collection_plan');
     ids.add(scenario.id);
   }
@@ -43,7 +44,11 @@ async function boundedBody(response, maximum = 8 * 1024 ** 2) {
 
 export function normalizeInvocations(events, scenario) {
   const invocations = events.filter(event => event.$metadata?.type === 'cf-worker-event');
-  if (invocations.length !== scenario.expectedInvocations) gateError('invocation_count_mismatch');
+  // Count every invocation only after complete pagination. Console/workload records
+  // are retained in raw evidence but are not additional Worker invocations.
+  if (observedCount(scenario)
+    ? invocations.length < 100 || invocations.length > 2000
+    : invocations.length !== scenario.expectedInvocations) gateError('invocation_count_mismatch');
   return invocations.map(event => {
     const worker = event.$workers;
     if (worker?.scriptName !== scenario.workerName || worker?.scriptVersion?.id !== scenario.versionId || !handlerMatches(worker?.eventType, scenario.id) || worker?.truncated === true ||
@@ -79,8 +84,9 @@ export function capturedEvents(raw, now = Date.now()) {
 
 export function verifyCapturedScenario(raw, scenario, now = Date.now()) {
   const events = capturedEvents(raw, now);
-  if (['id', 'from', 'to', 'expectedInvocations'].some(key => raw.scenario[key] !== scenario[key])) gateError('telemetry_proof_mismatch');
   const samples = normalizeInvocations(events, raw.scenario);
+  if (['id', 'from', 'to'].some(key => raw.scenario[key] !== scenario[key]) ||
+    scenario.expectedInvocations !== samples.length) gateError('telemetry_proof_mismatch');
   const canonical = rows => rows.map(row => [row.id, row.versionId, row.at, row.cpuMs, row.wallMs, row.outcome]).sort((a, b) => a[0].localeCompare(b[0]));
   if (JSON.stringify(canonical(samples)) !== JSON.stringify(canonical(scenario.samples))) gateError('telemetry_samples_mismatch');
   return true;
@@ -88,6 +94,9 @@ export function verifyCapturedScenario(raw, scenario, now = Date.now()) {
 
 export async function collectScenario(scenario, { accountId, token, fetcher = fetch, now = Date.now(), recordDiagnostic }) {
   validatePlan({ schemaVersion: 1, scenarios: [scenario] }, now);
+  // Freeze the requested window and count mode across asynchronous page reads.
+  // The raw capture keeps this original plan, including the literal observed mode.
+  scenario = structuredClone(scenario);
   if (!/^[a-f0-9]{32}$/i.test(accountId ?? '') || typeof token !== 'string' || !token.trim()) gateError('missing_protected_credentials');
   if (recordDiagnostic !== undefined && typeof recordDiagnostic !== 'function') gateError('invalid_diagnostic_recorder');
   const pages = [], events = [], seen = new Set(); let cursor, total, bytes = 0;
@@ -129,7 +138,7 @@ export async function collectScenario(scenario, { accountId, token, fetcher = fe
   const raw = { source: 'cloudflare_workers_logs', capturedAt: now, scenario, pages };
   const rawBytes = `${JSON.stringify(raw, null, 2)}\n`, digest = sha256(rawBytes);
   return { rawBytes, digest, partial: { id: scenario.id, handler: SCENARIOS[scenario.id], from: scenario.from, to: scenario.to,
-    expectedInvocations: scenario.expectedInvocations, complete: true, rawProofSha256: digest, cpuPrecision: 'floor-ms', samples } };
+    expectedInvocations: samples.length, complete: true, rawProofSha256: digest, cpuPrecision: 'floor-ms', samples } };
   } catch (error) {
     if (recordDiagnostic && pages.length) await recordDiagnostic({ schemaVersion: 1,
       source: 'cloudflare_workers_logs_diagnostic', eligibleForGate: false, capturedAt: now, scenario, pages });
@@ -138,22 +147,39 @@ export async function collectScenario(scenario, { accountId, token, fetcher = fe
 }
 
 export async function main(argv = process.argv.slice(2), env = process.env) {
-  if (argv.length !== 5 || argv[0] !== '--collect' || argv[1] !== '--plan' || argv[3] !== '--output-dir') gateError('invalid_arguments');
+  if (![5, 7].includes(argv.length) || argv[0] !== '--collect' || argv[1] !== '--plan' || argv[3] !== '--output-dir' ||
+    (argv.length === 7 && (argv[5] !== '--queue-loss-facts' || !argv[6]))) gateError('invalid_arguments');
   const plan = validatePlan((await readPrivateJSON(argv[2], 100000)).value);
+  const facts = argv.length === 7 ? await readPrivateJSON(argv[6], 4 * 1024 ** 2) : null;
+  if (facts && !plan.scenarios.some(scenario => scenario.id === 'queue_over_limit')) gateError('queue_loss_scenario_required');
   const output = await privatePath(resolve(argv[4], 'telemetry.json'), { createParent: true });
   // Never overwrite an earlier capture or silently retry a query.
   const proofDirectory = resolve(argv[4], 'proofs'); await mkdir(proofDirectory, { recursive: false, mode: 0o700 });
   const scenarios = [], proofs = [], workloadCapture = [];
+  const factsDigest = facts ? sha256(facts.bytes) : null;
+  if (facts) {
+    await writeFile(await privatePath(resolve(proofDirectory, `${factsDigest}.json`)), facts.bytes, { mode: 0o600, flag: 'wx' });
+    proofs.push({ sha256: factsDigest, file: `proofs/${factsDigest}.json` });
+  }
   for (const scenario of plan.scenarios) {
     const captured = await collectScenario(scenario, { accountId: env.CLOUDFLARE_ACCOUNT_ID, token: env.CLOUDFLARE_API_TOKEN,
       recordDiagnostic: value => writePrivateJSON(resolve(argv[4], 'diagnostics', `${scenario.id}.json`), value) });
     const path = await privatePath(resolve(proofDirectory, `${captured.digest}.json`));
     await writeFile(path, captured.rawBytes, { mode: 0o600, flag: 'wx' });
     proofs.push({ sha256: captured.digest, file: `proofs/${captured.digest}.json` });
-    if (SCENARIOS[scenario.id] === 'scheduled') {
-      const { deriveScheduledWorkload } = await import('./workload.mjs');
+    if (SCENARIOS[scenario.id] === 'scheduled' || scenario.id === 'queue_over_limit') {
       let workload;
-      try { workload = deriveScheduledWorkload(JSON.parse(captured.rawBytes), { rawProofSha256: captured.digest }); }
+      try {
+        if (scenario.id === 'queue_over_limit') {
+          if (!facts) gateError('queue_loss_facts_required');
+          const { deriveQueueWorkload } = await import('./queue-workload.mjs');
+          workload = await deriveQueueWorkload(JSON.parse(captured.rawBytes), facts.value,
+            { rawProofSha256: captured.digest, factsProofSha256: factsDigest });
+        } else {
+          const { deriveScheduledWorkload } = await import('./workload.mjs');
+          workload = deriveScheduledWorkload(JSON.parse(captured.rawBytes), { rawProofSha256: captured.digest });
+        }
+      }
       catch {
         // Failed/missing completion records never erase the raw CPU/error capture or become idle samples.
         workloadCapture.push({ scenarioId: scenario.id, status: 'unavailable' });
@@ -162,7 +188,9 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         const bytes = `${JSON.stringify(workload, null, 2)}\n`, digest = sha256(bytes);
         await writeFile(await privatePath(resolve(proofDirectory, `${digest}.json`)), bytes, { mode: 0o600, flag: 'wx' });
         proofs.push({ sha256: digest, file: `proofs/${digest}.json` });
-        captured.partial.workloadProofSha256 = digest; captured.partial.workload = workload.workload;
+        captured.partial.workloadProofSha256 = digest;
+        captured.partial.workload = Object.fromEntries(['maximumInvocations', 'partialInvocations', 'idleInvocations']
+          .map(key => [key, workload.workload[key]]));
         workloadCapture.push({ scenarioId: scenario.id, status: 'verified' });
       }
     }

@@ -121,3 +121,119 @@ test('received invalid pages remain private diagnostic data and cannot be promot
       error => error.code === 'invalid_telemetry_proof');
   }
 });
+
+test('only Queue plans permit observed count, while numeric Queue and scheduled plans remain compatible', () => {
+  for (const id of ['queue_results_100', 'queue_near_limit', 'queue_over_limit']) {
+    const plan = { schemaVersion: 1, scenarios: [{ ...scenario, id, expectedInvocations: 'observed' }] };
+    assert.deepEqual(validatePlan(plan, NOW), plan);
+  }
+  for (const id of ['scheduled_dispatch_25', 'scheduled_repair_25', 'scheduled_operations', 'fetch_cold_auth', 'fetch_protected_assets', 'fetch_max_grid']) {
+    assert.throws(() => validatePlan({ schemaVersion: 1, scenarios: [{ ...scenario, id, expectedInvocations: 'observed' }] }, NOW),
+      { code: 'invalid_collection_plan' });
+    assert.doesNotThrow(() => validatePlan({ schemaVersion: 1, scenarios: [{ ...scenario, id }] }, NOW));
+  }
+  for (const count of ['100', 'Observed', 'auto', null, 0, 99, 2001]) {
+    assert.throws(() => validatePlan({ schemaVersion: 1, scenarios: [{ ...scenario, expectedInvocations: count }] }, NOW));
+  }
+});
+
+test('observed capture retains all invocation kinds and original plan, deriving the count independently of log records', async () => {
+  const planned = { ...scenario, id: 'queue_over_limit', expectedInvocations: 'observed' }, invocations = [...events(), event(100), event(101)];
+  invocations[100].source = { classification: 'deliberate_drop', jobId: 'same-synthetic-job' };
+  invocations[101].source = { classification: 'duplicate_ack', jobId: 'same-synthetic-job' };
+  invocations[101].$workers.outcome = 'exceededCpu'; invocations[101].$workers.cpuTimeMs = 10;
+  const rows = invocations.flatMap((value, index) => [value, { ...structuredClone(value), source: { event: 'SYNTHETIC WORKLOAD' },
+    $metadata: { ...value.$metadata, id: `synthetic-log-${index}`, type: 'cf-worker-log' } }]);
+  let calls = 0, queryId;
+  const captured = await collectScenario(planned, { ...credentials, fetcher: async (_url, options) => {
+    const body = JSON.parse(options.body); calls++;
+    assert.deepEqual(body.timeframe, { from: scenario.from, to: scenario.to });
+    assert.deepEqual(body.parameters.filters, [
+      { key: '$workers.scriptName', operation: 'eq', type: 'string', value: scenario.workerName },
+      { key: '$workers.scriptVersion.id', operation: 'eq', type: 'string', value: scenario.versionId },
+      { key: '$workers.eventType', operation: 'eq', type: 'string', value: 'queue' },
+    ]);
+    if (calls === 1) { queryId = body.queryId; return response(rows.slice(0, 120), rows.length); }
+    assert.equal(body.queryId, queryId); assert.equal(body.offset, 'synthetic-log-59');
+    return response(rows.slice(120), rows.length);
+  } });
+  assert.equal(calls, 2); assert.equal(planned.expectedInvocations, 'observed');
+  assert.equal(captured.partial.expectedInvocations, 102); assert.equal(captured.partial.samples.length, 102);
+  assert.equal(captured.partial.samples.at(-1).outcome, 'exceededCpu'); assert.equal(captured.partial.samples.at(-1).cpuMs, 10);
+  const raw = JSON.parse(captured.rawBytes);
+  assert.deepEqual(raw.scenario, planned); assert.equal(raw.pages.reduce((sum, page) => sum + page.result.events.events.length, 0), 204);
+  assert.equal(verifyCapturedScenario(raw, captured.partial, NOW), true);
+  const edited = structuredClone(captured.partial); edited.expectedInvocations = 100; edited.samples = edited.samples.slice(0, 100);
+  assert.throws(() => verifyCapturedScenario(raw, edited, NOW), { code: 'telemetry_proof_mismatch' });
+  assert.throws(() => verifyCapturedScenario(raw, { ...captured.partial, expectedInvocations: 'observed' }, NOW), { code: 'telemetry_proof_mismatch' });
+});
+
+test('observed counts enforce 100 through 2000 actual invocations rather than total records', async () => {
+  const planned = { ...scenario, expectedInvocations: 'observed' };
+  for (const count of [100, 2000]) {
+    const captured = await collectScenario(planned, { ...credentials, fetcher: async () => response(Array.from({ length: count }, (_, index) => event(index))) });
+    assert.equal(captured.partial.expectedInvocations, count);
+    assert.equal(verifyCapturedScenario(JSON.parse(captured.rawBytes), captured.partial, NOW), true);
+  }
+  for (const count of [99, 2001]) {
+    const rows = Array.from({ length: count }, (_, index) => event(index));
+    if (count === 99) rows.push({ ...event(100), $metadata: { id: 'synthetic-extra-log', type: 'cf-worker-log' } });
+    let calls = 0; const diagnostics = [];
+    await assert.rejects(collectScenario(planned, { ...credentials, fetcher: async () => {
+      const offset = calls++ * 2000; return response(rows.slice(offset, offset + 2000), rows.length);
+    }, recordDiagnostic: value => diagnostics.push(value) }), { code: 'invocation_count_mismatch' });
+    assert.equal(diagnostics.length, 1); assert.equal(diagnostics[0].eligibleForGate, false);
+    assert.equal(diagnostics[0].scenario.expectedInvocations, 'observed');
+    assert.equal(diagnostics[0].pages.reduce((sum, page) => sum + page.result.events.events.length, 0), rows.length);
+  }
+});
+
+test('observed mode preserves failure diagnostics for missing metrics, duplicate records, sampling and unstable totals', async () => {
+  const planned = { ...scenario, expectedInvocations: 'observed' };
+  for (const kind of ['metrics', 'duplicate', 'sampled', 'unstable']) {
+    const rows = [...events(), event(100)], diagnostics = []; let calls = 0;
+    if (kind === 'metrics') delete rows[100].$workers.cpuTimeMs;
+    if (kind === 'duplicate') rows[100] = rows[0];
+    await assert.rejects(collectScenario(planned, { ...credentials, fetcher: async () => {
+      calls++;
+      const envelope = await response(kind === 'unstable' ? calls === 1 ? rows.slice(0, 50) : rows.slice(50) : rows,
+        kind === 'unstable' && calls === 2 ? 102 : 101).json();
+      if (kind === 'sampled') envelope.result.statistics = { abr_level: 2 };
+      return new Response(JSON.stringify(envelope));
+    }, recordDiagnostic: value => diagnostics.push(value) }));
+    assert.equal(calls, kind === 'unstable' ? 2 : 1); assert.equal(diagnostics.length, 1);
+    assert.equal(diagnostics[0].eligibleForGate, false); assert.equal(diagnostics[0].scenario.expectedInvocations, 'observed');
+    assert.throws(() => verifyCapturedScenario(diagnostics[0], { ...scenario, expectedInvocations: 101, samples: [] }, NOW),
+      { code: 'invalid_telemetry_proof' });
+  }
+});
+
+test('verification rederives observed count and metrics instead of accepting edited evidence or fixed-count substitutions', async () => {
+  const captured = await collectScenario({ ...scenario, expectedInvocations: 'observed' },
+    { ...credentials, fetcher: async () => response([...events(), event(100)]) });
+  const raw = JSON.parse(captured.rawBytes);
+  const altered = structuredClone(captured.partial); altered.samples[100].cpuMs = 9;
+  assert.throws(() => verifyCapturedScenario(raw, altered, NOW), { code: 'telemetry_samples_mismatch' });
+  for (const changes of [{ expectedInvocations: 100 }, { from: scenario.from + 1 }, { to: scenario.to - 1 }]) {
+    assert.throws(() => verifyCapturedScenario(raw, { ...captured.partial, ...changes }, NOW), { code: 'telemetry_proof_mismatch' });
+  }
+  raw.scenario.expectedInvocations = 100;
+  assert.throws(() => verifyCapturedScenario(raw, captured.partial, NOW), { code: 'invocation_count_mismatch' });
+});
+
+test('asynchronous page reads cannot replace the original fixed window or observed count mode', async () => {
+  const planned = { ...scenario, expectedInvocations: 'observed' }, original = structuredClone(planned);
+  const rows = [...events(), event(100)]; let calls = 0;
+  const captured = await collectScenario(planned, { ...credentials, fetcher: async (_url, options) => {
+    calls++; const body = JSON.parse(options.body);
+    assert.deepEqual(body.timeframe, { from: original.from, to: original.to });
+    if (calls === 1) {
+      planned.expectedInvocations = 100; planned.from++; planned.to--;
+      return response(rows.slice(0, 50), 101);
+    }
+    return response(rows.slice(50), 101);
+  } });
+  const raw = JSON.parse(captured.rawBytes);
+  assert.deepEqual(raw.scenario, original); assert.equal(captured.partial.expectedInvocations, 101);
+  assert.equal(verifyCapturedScenario(raw, captured.partial, NOW), true);
+});

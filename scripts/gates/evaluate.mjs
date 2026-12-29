@@ -7,7 +7,7 @@ const sameSet = (items, expected) => items.length === expected.length && new Set
 const percentile = (values, p) => [...values].sort((a, b) => a - b)[Math.max(0, Math.ceil(values.length * p) - 1)];
 const statuses = () => Object.fromEntries(['schema', 'provenance', 'artifact', 'telemetry', 'cpu', 'completion', 'controls', 'headroom', 'proofs'].map(key => [key, 'failed']));
 
-export function assessScenario(scenario, deploymentIds, now) {
+export function assessScenario(scenario, deploymentIds, now, verifiedQueueLoss = false) {
   const samples = scenario.samples;
   const complete = scenario.handler === SCENARIOS[scenario.id] && scenario.complete === true &&
     scenario.expectedInvocations >= 100 && scenario.expectedInvocations === samples.length &&
@@ -17,8 +17,11 @@ export function assessScenario(scenario, deploymentIds, now) {
     (!scenario.cold.reproducible || scenario.cold.observedInvocations > 0) &&
     (scenario.id !== 'fetch_cold_auth' || scenario.cold.observedInvocations > 0);
   const load = scenario.workload;
+  const mixture = scenario.id === 'queue_over_limit'
+    ? verifiedQueueLoss && load.maximumInvocations === 100 && load.partialInvocations >= 1 && load.idleInvocations === 0
+    : scenario.handler === 'scheduled' || load.maximumInvocations === samples.length;
   const workload = load.maximumInvocations + load.partialInvocations + load.idleInvocations === samples.length &&
-    load.maximumInvocations > 0 && (scenario.handler === 'scheduled' || load.maximumInvocations === samples.length);
+    load.maximumInvocations > 0 && mixture;
   // Logs floor CPU to whole ms: 9 proves <10; 10 does not prove <=10.
   // This is precision handling, not a voluntary p95/p99 CPU budget.
   const cpu = samples.every(sample => Number.isInteger(sample.cpuMs) && sample.cpuMs < 10 && sample.outcome === 'ok');
@@ -30,7 +33,8 @@ export function assessScenario(scenario, deploymentIds, now) {
     operations: scenario.operations };
 }
 
-export function evaluate(evidence, release, { now = Date.now(), verifiedProofs = new Set(), verifiedTelemetry = new Set(), verifiedWorkloads = new Set() } = {}) {
+export function evaluate(evidence, release, { now = Date.now(), verifiedProofs = new Set(), verifiedTelemetry = new Set(),
+  verifiedWorkloads = new Set(), verifiedQueueWorkloads = new Map() } = {}) {
   const checks = statuses(), advisories = [], detail = { scenarios: {}, failures: [] };
   const finish = () => ({ public: { gate: 'deployed_cloudflare_free', status: Object.values(checks).every(status => status === 'passed') ? 'passed' : 'failed', checks, advisories }, private: detail });
   if (!matchesSchema(evidence)) { detail.failures.push('invalid_evidence_schema'); return finish(); }
@@ -44,7 +48,7 @@ export function evaluate(evidence, release, { now = Date.now(), verifiedProofs =
   const ids = new Set(evidence.deployments.map(deployment => deployment.versionId));
   const samples = evidence.scenarios.flatMap(scenario => scenario.samples);
   for (const scenario of evidence.scenarios) {
-    const result = assessScenario(scenario, ids, now); detail.scenarios[scenario.id] = result;
+    const result = assessScenario(scenario, ids, now, verifiedQueueWorkloads.has(scenario.workloadProofSha256)); detail.scenarios[scenario.id] = result;
     if (scenario.id === 'fetch_max_grid' && result.wallP95ReportedMs > 5000) advisories.push('http_api_p95_over_5_seconds');
   }
   checks.telemetry = evidence.telemetry.invocationLogs && evidence.telemetry.samplingRate === 1 &&
@@ -72,6 +76,9 @@ export function evaluate(evidence, release, { now = Date.now(), verifiedProofs =
   const references = [];
   function refs(value) { if (!value || typeof value !== 'object') return; for (const [key, item] of Object.entries(value)) { if (key.endsWith('ProofSha256') || key === 'proofSha256') references.push(item); else if (key !== 'proofs') refs(item); } }
   refs(evidence);
+  for (const scenario of evidence.scenarios) if (scenario.id === 'queue_over_limit' && verifiedQueueWorkloads.has(scenario.workloadProofSha256)) {
+    references.push(verifiedQueueWorkloads.get(scenario.workloadProofSha256));
+  }
   checks.proofs = sameSet(evidence.proofs.map(proof => proof.sha256), [...new Set(references)]) &&
     evidence.proofs.every(proof => proof.file === `proofs/${proof.sha256}.json` && verifiedProofs.has(proof.sha256)) ? 'passed' : 'failed';
   for (const [key, status] of Object.entries(checks)) if (status !== 'passed') detail.failures.push(`${key}_not_established`);

@@ -1,6 +1,9 @@
 import type { D1Database, D1PreparedStatement, D1Result } from '@cloudflare/workers-types';
 import { claimJobStatement } from './claim';
 import { expiredClaimRecoveryStatements } from './claim-recovery';
+import { LOST_HINT_ARM_EVENT, LOST_HINT_DROP_EVENT, LOST_HINT_ACK_EVENT, LOST_HINT_CLAIM_GUARD,
+  lostHintArmId, lostHintDropId, lostHintAckId, parseLostHintArm, publicationIdValid,
+  type LostHintRecord, type LostHintDrop, type LostHintAck } from './lost-hint';
 import {
   APPLICATION_MONTHLY_CAP_MICROUSD, DEVELOPMENT_CAP_MICROUSD, MAX_DAILY_PAID_ATTEMPTS,
   prepareConfig, type PreparedConfig, type TrackerConfig,
@@ -208,6 +211,64 @@ export class TallymanRepository {
   async claimJob(id: string, token: string, now: number): Promise<JobRow | null> {
     const { sql, params } = claimJobStatement({ id, token, now });
     return this.statement(sql, params).first<JobRow>();
+  }
+  /** Staging consumer guard is part of the claim write, so a concurrent arm cannot be bypassed. */
+  async claimPublishedJob(id: string, token: string, now: number, publicationId: string | null): Promise<JobRow | null> {
+    if (publicationId !== null && !publicationIdValid(publicationId)) throw new Error('invalid_publication_id');
+    const { sql, params } = claimJobStatement({ id, token, now });
+    return this.statement(sql.replace(' RETURNING *', ` AND ${LOST_HINT_CLAIM_GUARD} RETURNING *`),
+      [...params, publicationId, publicationId, publicationId]).first<JobRow>();
+  }
+  async getLostHintArm(jobId: string): Promise<LostHintRecord | null> {
+    const rows = await this.statement(`SELECT id,subject_id,details_json FROM audit_events
+      WHERE event_type=? AND json_extract(details_json,'$.jobId')=? LIMIT 2`, [LOST_HINT_ARM_EVENT, jobId])
+      .all<{ id: string; subject_id: string; details_json: string }>();
+    if (!rows.results.length) return null;
+    if (rows.results.length !== 1) throw new Error('ambiguous_lost_hint_arm');
+    const row = rows.results[0]!;
+    const arm = parseLostHintArm(JSON.parse(row.details_json));
+    if (row.id !== lostHintArmId(arm.preparedApprovalId) || row.subject_id !== arm.preparedApprovalId || arm.jobId !== jobId)
+      throw new Error('invalid_lost_hint_arm');
+    return { id: row.id, raw: row.details_json, arm };
+  }
+  /** Intent is durable before ack; its unique key elects one owner without changing the job. */
+  async beginLostHintDrop(record: LostHintRecord, deliveryId: string, token: string, now: number): Promise<LostHintDrop | null> {
+    timestamp(now);
+    if (!publicationIdValid(deliveryId) || !publicationIdValid(token)) throw new Error('invalid_lost_hint_delivery');
+    const arm = parseLostHintArm(record.arm), id = lostHintDropId(record.id);
+    const drop: LostHintDrop = { schemaVersion: 1, armId: record.id, publicationId: arm.publicationId, deliveryId, token, attemptedAt: now };
+    const result = await this.statement(`INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json)
+      SELECT ?,?,j.id,?,? FROM jobs j JOIN scans s ON s.id=j.scan_id JOIN businesses b ON b.id=s.business_id
+      JOIN spending_phases f ON f.id=s.spend_phase
+      WHERE j.id=? AND j.scan_id=? AND j.state='pending' AND j.paid_attempts=0 AND j.claim_token IS NULL AND j.lease_until IS NULL
+      AND s.deadline_at>? AND b.enabled=1 AND f.enabled=1 AND s.spend_phase='development'
+      AND ?>=? AND ?<? AND EXISTS(SELECT 1 FROM operational_control WHERE id=1 AND scans_paused=0) AND ${RECOVERY_INACTIVE}
+      AND EXISTS(SELECT 1 FROM audit_events WHERE id=? AND event_type=? AND subject_id=? AND details_json=?)
+      AND EXISTS(SELECT 1 FROM audit_events WHERE id=? AND event_type='queue_publication' AND subject_id=j.id AND created_at=?
+        AND json_extract(details_json,'$.estimatedOps')=3 AND json_extract(details_json,'$.status')='published')
+      AND EXISTS(SELECT 1 FROM audit_events WHERE id=? AND event_type='queue_delivery' AND subject_id=j.id
+        AND json_extract(details_json,'$.estimatedOps')=2 AND json_extract(details_json,'$.publicationId')=?)
+      ON CONFLICT(id) DO NOTHING`, [id, LOST_HINT_DROP_EVENT, now, JSON.stringify(drop), arm.jobId, arm.scanId,
+      now, now, arm.armedAt, now, arm.until, record.id, LOST_HINT_ARM_EVENT, arm.preparedApprovalId, record.raw,
+      arm.publicationId, arm.publishedAt, deliveryId, arm.publicationId]).run();
+    return success(result) ? drop : null;
+  }
+  /** Called only after ack returned. Missing this guarded pending-state observation means no drop proof. */
+  async recordLostHintAck(record: LostHintRecord, drop: LostHintDrop, now: number): Promise<boolean> {
+    timestamp(now);
+    const ack: LostHintAck = { schemaVersion: 1, armId: record.id, dropId: lostHintDropId(record.id),
+      publicationId: drop.publicationId, deliveryId: drop.deliveryId, token: drop.token, ackedAt: now };
+    const result = await this.statement(`INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json)
+      SELECT ?,?,j.id,?,? FROM jobs j JOIN scans s ON s.id=j.scan_id WHERE j.id=? AND j.scan_id=?
+      AND j.state='pending' AND j.paid_attempts=0 AND j.claim_token IS NULL AND j.lease_until IS NULL
+      AND s.deadline_at>? AND ?>=? AND ?<? AND ${RECOVERY_INACTIVE}
+      AND EXISTS(SELECT 1 FROM operational_control WHERE id=1 AND scans_paused=0)
+      AND EXISTS(SELECT 1 FROM audit_events WHERE id=? AND event_type=? AND subject_id=j.id AND details_json=?)
+      AND EXISTS(SELECT 1 FROM audit_events WHERE id=? AND event_type=? AND subject_id=? AND details_json=?)
+      ON CONFLICT(id) DO NOTHING`, [lostHintAckId(record.id), LOST_HINT_ACK_EVENT, now, JSON.stringify(ack), record.arm.jobId, record.arm.scanId,
+      now, now, drop.attemptedAt, now, record.arm.until, ack.dropId, LOST_HINT_DROP_EVENT, JSON.stringify(drop),
+      record.id, LOST_HINT_ARM_EVENT, record.arm.preparedApprovalId, record.raw]).run();
+    return success(result);
   }
   async startPaidAttempt(id: string, token: string, now: number, hardEnabled: boolean): Promise<JobRow | null> {
     timestamp(now);

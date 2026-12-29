@@ -5,13 +5,15 @@ export const DAILY_QUEUE_ENVELOPE = 7_500;
 const DAY_SECONDS = 86_400;
 const queueEvents = "('queue_publication','queue_delivery')";
 
-export async function reserveDeliveryOperations(repository: TallymanRepository, jobId: string, now: number): Promise<boolean> {
+export async function reserveDeliveryOperations(repository: TallymanRepository, jobId: string, now: number,
+  publicationId: string | null = null): Promise<string | null> {
   const day = Math.floor(now / DAY_SECONDS) * DAY_SECONDS;
+  const deliveryId = crypto.randomUUID();
   const result = await repository.db.prepare(`INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json)
     SELECT ?,'queue_delivery',?,?,? WHERE COALESCE((SELECT SUM(json_extract(details_json,'$.estimatedOps'))
       FROM audit_events WHERE event_type IN ${queueEvents} AND created_at>=? AND created_at<?),0)+2<=?`)
-    .bind(crypto.randomUUID(), jobId, now, JSON.stringify({ estimatedOps: 2 }), day, day + DAY_SECONDS, DAILY_QUEUE_ENVELOPE).run();
-  return result.success && result.meta.changes === 1;
+    .bind(deliveryId, jobId, now, JSON.stringify({ estimatedOps: 2, publicationId }), day, day + DAY_SECONDS, DAILY_QUEUE_ENVELOPE).run();
+  return result.success && result.meta.changes === 1 ? deliveryId : null;
 }
 
 /** Reserve a conservative queue envelope before publishing; an ambiguous send remains counted. */
@@ -44,7 +46,7 @@ export async function dispatchPending(repository: TallymanRepository, env: Pick<
       .bind(publicationId, now, JSON.stringify({ estimatedOps: 3, status: 'intent' }), candidate.id,
         now, now - 3600, now - 60, day, day + DAY_SECONDS, DAILY_QUEUE_ENVELOPE).run();
     if (admitted.success && admitted.meta.changes === 1) {
-      reserved.push({ publicationId, message: { version: 1, jobId: candidate.id, scanId: candidate.scan_id } });
+      reserved.push({ publicationId, message: { version: 2, jobId: candidate.id, scanId: candidate.scan_id, publicationId } });
     }
   }
   if (!reserved.length) return 0;

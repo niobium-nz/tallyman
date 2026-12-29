@@ -2,6 +2,8 @@ import { TallymanRepository, type StoredOutcome } from '../db/repository';
 import { buildLiveTask, collectLive, createFixtureTransport, credentialsValid, type ProviderCredentials, type ProviderJob, type ProviderResult } from '../provider';
 import { reserveDeliveryOperations } from './dispatcher';
 import { recoveryLocked, stagingBenchmarkExpired, validateEnvironment, type Env, type JobMessage } from './env';
+import { lostHintAckId, lostHintDropId, publicationIdValid, type LostHintRecord } from '../db/lost-hint';
+import { emitQueueWorkload, queueWorkload, type QueueWorkloadKind } from './queue-workload';
 
 export interface ConsumerOptions {
   now?: () => number;
@@ -12,9 +14,11 @@ export interface ConsumerOptions {
 
 function isMessage(value: unknown): value is JobMessage {
   if (typeof value !== 'object' || value === null) return false;
-  const body = value as Partial<JobMessage>;
-  return body.version === 1 && typeof body.jobId === 'string' && /^[A-Za-z0-9:_-]{1,512}$/.test(body.jobId)
-    && typeof body.scanId === 'string' && /^[A-Za-z0-9:_-]{1,160}$/.test(body.scanId);
+  const body = value as Record<string, unknown>;
+  return typeof body.jobId === 'string' && /^[A-Za-z0-9:_-]{1,512}$/.test(body.jobId)
+    && typeof body.scanId === 'string' && /^[A-Za-z0-9:_-]{1,160}$/.test(body.scanId)
+    && (body.version === 1 && Object.keys(body).length === 3 ||
+      body.version === 2 && Object.keys(body).length === 4 && publicationIdValid(body.publicationId));
 }
 
 function storedOutcome(result: ProviderResult): StoredOutcome {
@@ -37,37 +41,95 @@ function storedOutcome(result: ProviderResult): StoredOutcome {
 /** One provider operation maximum per invocation, even if queue settings drift. */
 export async function consumeBatch(batch: MessageBatch<JobMessage>, env: Env, options: ConsumerOptions = {}): Promise<void> {
   validateEnvironment(env);
-  if (recoveryLocked(env) || stagingBenchmarkExpired(env)) {
-    for (const message of batch.messages) message.ack();
-    return;
-  }
+  const workload = queueWorkload(env, batch.messages.length);
   const clock = options.now ?? (() => Math.floor(Date.now() / 1000));
   const repository = options.repository ?? new TallymanRepository(env.DB);
   const [message, ...extra] = batch.messages;
-  for (const item of extra) item.retry({ delaySeconds: 60 });
-  if (!message) return;
-  const now = clock();
-  if (!isMessage(message.body)) { message.ack(); return; }
-  const body = message.body;
+  let acknowledged = false;
+  const ack = (kind: QueueWorkloadKind, completed: boolean, reason: string | null = null): void => {
+    message!.ack(); acknowledged = true;
+    workload.kind = kind; workload.completed = completed; workload.reason = reason;
+  };
+  const retry = (delaySeconds: number, reason: string): void => {
+    if (!acknowledged) message!.retry({ delaySeconds });
+    workload.kind = acknowledged ? 'other_ack' : 'retry'; workload.completed = false; workload.reason = reason;
+  };
+  const expired = (): boolean => {
+    if (!stagingBenchmarkExpired(env)) return false;
+    if (!acknowledged) ack('other_ack', false, 'benchmark_expired');
+    else { workload.kind = 'other_ack'; workload.completed = false; workload.reason = 'benchmark_expired'; }
+    return true;
+  };
   try {
-    if (stagingBenchmarkExpired(env)) { message.ack(); return; }
-    if (!await reserveDeliveryOperations(repository, body.jobId, now)) { message.ack(); return; }
-    if (stagingBenchmarkExpired(env)) { message.ack(); return; }
+    if (recoveryLocked(env) || stagingBenchmarkExpired(env)) {
+      for (const item of batch.messages) item.ack();
+      workload.reason = recoveryLocked(env) ? 'recovery_locked' : 'benchmark_expired'; return;
+    }
+    for (const item of extra) item.retry({ delaySeconds: 60 });
+    if (!message) { workload.reason = 'empty_batch'; return; }
+    if (!isMessage(message.body)) { ack('other_ack', false, 'invalid_message'); return; }
+    const body = message.body, publicationId = body.version === 2 ? body.publicationId : null;
+    workload.jobId = body.jobId; workload.scanId = body.scanId; workload.publicationId = publicationId;
+    if (expired()) return;
+    workload.deliveryId = await reserveDeliveryOperations(repository, body.jobId, clock(), publicationId);
+    if (expired()) return;
+    if (!workload.deliveryId) { ack('other_ack', false, 'delivery_budget'); return; }
     const existing = await repository.getJob(body.jobId);
-    if (stagingBenchmarkExpired(env)) { message.ack(); return; }
-    if (!existing || existing.scan_id !== body.scanId) { message.ack(); return; }
-    if (['succeeded', 'failed', 'unknown', 'cancelled'].includes(existing.state)) { message.ack(); return; }
-    if (existing.state === 'request_started') { message.retry({ delaySeconds: 120 }); return; }
-    if (existing.state === 'claimed') { message.retry({ delaySeconds: 65 }); return; }
-    if (env.SCANS_ENABLED !== 'true') { message.ack(); return; }
+    if (expired()) return;
+    if (!existing || existing.scan_id !== body.scanId) { ack('other_ack', false, 'missing_or_mismatched_job'); return; }
+    const suppress = async (record: LostHintRecord | null): Promise<boolean> => {
+      if (!record) return false;
+      workload.armId = record.id;
+      if (publicationId !== null && publicationId !== record.arm.publicationId) return false;
+      if (publicationId === null) { ack('suppressed_legacy_ack', false, 'legacy_armed_job'); return true; }
+      // Suppression has no expiry/profile condition. Only creating new fault evidence is restricted.
+      const eligible = env.ENVIRONMENT === 'staging' && env.PROVIDER_MODE === 'fixture' && env.FIXTURE_SCENARIO === 'oversized' &&
+        env.SCANS_ENABLED === 'true' && env.APPLICATION_VERSION === record.arm.commit && record.arm.scanId === body.scanId &&
+        Number(env.STAGING_BENCHMARK_UNTIL) >= record.arm.until && clock() >= record.arm.armedAt && clock() < record.arm.until;
+      if (!eligible) { ack('suppressed_original_ack', true); return true; }
+      if (expired()) return true;
+      let drop;
+      try { drop = await repository.beginLostHintDrop(record, workload.deliveryId!, crypto.randomUUID(), clock()); }
+      catch { ack('other_ack', false, 'drop_intent_unverified'); return true; }
+      if (expired()) return true;
+      if (!drop) { ack('suppressed_original_ack', true); return true; }
+      workload.dropId = lostHintDropId(record.id);
+      // ack has no remote receipt. Never treat the intent alone as acknowledgement evidence.
+      ack('other_ack', false, 'post_ack_pending_unverified');
+      if (expired()) return true;
+      let observed = false;
+      try { observed = await repository.recordLostHintAck(record, drop, clock()); } catch { /* The ack cannot be rolled back. */ }
+      if (expired()) return true;
+      if (observed) { workload.ackId = lostHintAckId(record.id); workload.kind = 'loss_probe_ack'; workload.completed = true; workload.reason = null; }
+      return true;
+    };
+    if (env.ENVIRONMENT === 'staging') {
+      const arm = await repository.getLostHintArm(body.jobId);
+      if (expired()) return;
+      if (await suppress(arm)) return;
+    }
+    if (['succeeded', 'failed', 'unknown', 'cancelled'].includes(existing.state)) { ack('terminal_ack', true); return; }
+    if (existing.state === 'request_started') { retry(120, 'paid_intent_in_progress'); return; }
+    if (existing.state === 'claimed') { retry(65, 'claim_in_progress'); return; }
+    if (env.SCANS_ENABLED !== 'true') { ack('other_ack', false, 'collection_disabled'); return; }
     const token = crypto.randomUUID();
-    if (stagingBenchmarkExpired(env)) { message.ack(); return; }
-    const claimed = await repository.claimJob(body.jobId, token, now);
-    if (stagingBenchmarkExpired(env)) { message.ack(); return; }
-    if (!claimed) { message.retry({ delaySeconds: 65 }); return; }
+    if (expired()) return;
+    const claimed = env.ENVIRONMENT === 'staging'
+      ? await repository.claimPublishedJob(body.jobId, token, clock(), publicationId)
+      : await repository.claimJob(body.jobId, token, clock());
+    if (expired()) return;
+    if (!claimed) {
+      // An arm may have won after our earlier read. Its original must still be ack-only.
+      if (env.ENVIRONMENT === 'staging') {
+        const arm = await repository.getLostHintArm(body.jobId);
+        if (expired()) return;
+        if (await suppress(arm)) return;
+      }
+      retry(65, 'claim_unavailable'); return;
+    }
     const input = await repository.loadJobInput(body.jobId);
-    if (stagingBenchmarkExpired(env)) { message.ack(); return; }
-    if (!input) { message.retry({ delaySeconds: 65 }); return; }
+    if (expired()) return;
+    if (!input) { retry(65, 'job_input_unavailable'); return; }
     const job: ProviderJob = {
       jobId: body.jobId, attemptId: token, keyword: input.keyword, target: input.config.business.target,
       latitude: input.latitude, longitude: input.longitude, languageCode: input.config.search.languageCode,
@@ -80,16 +142,18 @@ export async function consumeBatch(batch: MessageBatch<JobMessage>, env: Env, op
       : env.DATAFORSEO_APIKEY_BASE64 ? { apiKeyBase64: env.DATAFORSEO_APIKEY_BASE64 }
       : { login: env.DATAFORSEO_LOGIN ?? '', password: env.DATAFORSEO_PASSWORD ?? '' };
     if (!credentialsValid(credentials)) {
-      await repository.setPaused(true, 'Provider credentials unavailable', clock()); message.ack(); return;
+      await repository.setPaused(true, 'Provider credentials unavailable', clock()); ack('other_ack', false, 'credentials_unavailable'); return;
     }
-    if (stagingBenchmarkExpired(env)) { message.ack(); return; }
+    if (expired()) return;
     await repository.db.prepare("UPDATE scans SET state='running' WHERE id=? AND state='planned'").bind(body.scanId).run();
-    if (stagingBenchmarkExpired(env)) { message.ack(); return; }
+    if (expired()) return;
     const intent = await repository.startPaidAttempt(body.jobId, token, clock(), env.SCANS_ENABLED === 'true');
-    if (stagingBenchmarkExpired(env)) { message.ack(); return; }
-    if (!intent) { message.ack(); return; }
+    if (expired()) return;
+    if (!intent) { ack('other_ack', false, 'paid_intent_denied'); return; }
+    workload.attemptId = token;
     let result: ProviderResult;
     try {
+      if (!options.collect) workload.providerCalls = 1;
       result = options.collect ? await options.collect(job) : await collectLive(job, {
         credentials,
         ...(env.PROVIDER_MODE === 'fixture' ? { fetch: createFixtureTransport(job, env.FIXTURE_SCENARIO) } : {}),
@@ -103,20 +167,22 @@ export async function consumeBatch(batch: MessageBatch<JobMessage>, env: Env, op
         organicCount: 0, pauseCollection: false, pauseReason: null,
       };
     }
-    if (stagingBenchmarkExpired(env)) { message.ack(); return; }
+    workload.resultState = result.state; workload.errorCode = result.errorCode;
+    if (expired()) return;
     const saved = await repository.recordOutcome(body.jobId, token, storedOutcome(result), clock());
-    if (stagingBenchmarkExpired(env)) { message.ack(); return; }
+    workload.outcomeSaved = saved;
+    if (expired()) return;
     if (!saved) {
       const current = await repository.getJob(body.jobId);
-      if (stagingBenchmarkExpired(env)) { message.ack(); return; }
+      if (expired()) return;
       if (!current || !['succeeded', 'failed', 'unknown', 'cancelled'].includes(current.state)) {
-        message.retry({ delaySeconds: 120 }); return;
+        retry(120, 'result_unconfirmed'); return;
       }
     }
-    message.ack();
+    ack(saved && !options.collect ? 'provider_result' : 'other_ack', saved && !options.collect,
+      !saved ? 'result_unconfirmed' : options.collect ? 'test_injected_transport' : null);
   } catch {
     // A failed/ambiguous DB acknowledgement never authorizes a provider replay.
-    if (stagingBenchmarkExpired(env)) message.ack();
-    else message.retry({ delaySeconds: 120 });
-  }
+    if (message && !expired()) retry(120, 'consumer_error');
+  } finally { emitQueueWorkload(env, workload); }
 }

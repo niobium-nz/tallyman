@@ -61,6 +61,24 @@ test('scheduled workload hashes require semantic verification, not only matching
   assert.equal(run(f).public.checks.telemetry, 'failed');
   assert.equal(run(f).public.checks.proofs, 'passed');
 });
+test('the loss probe requires verified durable facts, 100 full jobs and at least one classified extra invocation', () => {
+  for (const alter of [
+    f => f.options.verifiedQueueWorkloads.clear(),
+    f => { const s = f.evidence.scenarios.find(s => s.id === 'queue_over_limit'); s.workload.maximumInvocations = 99; s.workload.partialInvocations = 2; },
+    f => { const s = f.evidence.scenarios.find(s => s.id === 'queue_over_limit'); s.workload.maximumInvocations = 101; s.workload.partialInvocations = 0; },
+    f => { const s = f.evidence.scenarios.find(s => s.id === 'queue_over_limit'); s.workload.partialInvocations = 0; s.workload.idleInvocations = 1; },
+  ]) { const f = syntheticFixture(); alter(f); assert.equal(run(f).public.checks.telemetry, 'failed'); }
+  const f = syntheticFixture(), s = f.evidence.scenarios.find(s => s.id === 'queue_over_limit');
+  f.options.verifiedQueueWorkloads.set(s.workloadProofSha256, 'f'.repeat(64));
+  assert.equal(run(f).public.checks.proofs, 'failed');
+});
+test('extra loss-probe invocations remain subject to the unchanged CPU and outcome check', () => {
+  for (const metrics of [{ cpuMs: 10 }, { outcome: 'exceededCpu' }, { outcome: 'exception' }]) {
+    const f = syntheticFixture(), s = f.evidence.scenarios.find(s => s.id === 'queue_over_limit');
+    Object.assign(s.samples.at(-1), metrics);
+    assert.equal(run(f).public.checks.cpu, 'failed');
+  }
+});
 test('HTTP API p95 above five seconds adds only an advisory', () => {
   const f = syntheticFixture(); f.evidence.scenarios.find(s => s.id === 'fetch_max_grid').samples.forEach(s => { s.wallMs = 6000; });
   const report = run(f); assert.deepEqual(report.public.advisories, ['http_api_p95_over_5_seconds']);
