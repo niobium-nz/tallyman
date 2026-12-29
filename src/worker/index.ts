@@ -1,20 +1,20 @@
-import { isLocalIdentity, validateEnvironment, type Env, type JobMessage } from './env';
-function error(status: number, code: string): Response {
-  return Response.json({ error: { code, message: code, requestId: crypto.randomUUID() } }, { status, headers: { 'Cache-Control': 'private, no-store' } });
-}
+import { validateEnvironment, type Env, type JobMessage } from './env';
+import { authenticate } from './auth';
+import { readApi } from './api';
+import { apiError, privateResponse } from './http';
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    try { validateEnvironment(env); } catch { return error(503, 'configuration_unavailable'); }
-    if (!isLocalIdentity(request, env)) return error(401, 'authentication_required');
+    try { validateEnvironment(env); } catch { return apiError(503, 'configuration_unavailable'); }
+    if (!await authenticate(request, env)) return apiError(401, 'authentication_required');
     const url = new URL(request.url);
-    if (url.pathname === '/api/v1/status') {
-      return Response.json({ service: 'paused', applicationVersion: env.APPLICATION_VERSION, schemaVersion: '0', scansEnabled: false, lastDispatcherAt: null, staleBusinesses: 0, unknownJobs: 0, unfinishedScans: 0, checkedAt: new Date().toISOString() }, { headers: { 'Cache-Control': 'private, no-store' } });
-    }
-    if (url.pathname.startsWith('/api/')) return error(404, 'not_found');
-    const asset = await env.ASSETS.fetch(request);
-    const response = new Response(asset.body, asset);
-    response.headers.set('Cache-Control', 'private, no-store');
-    return response;
+    if (url.pathname === '/api' || url.pathname.startsWith('/api/')) return readApi(request, env);
+    if (!['GET', 'HEAD'].includes(request.method)) return apiError(405, 'method_not_allowed');
+    try {
+      const response = privateResponse(await env.ASSETS.fetch(request));
+      // Vite's loopback development server injects inline HMR scripts.
+      if (env.ENVIRONMENT === 'local') response.headers.delete('Content-Security-Policy');
+      return response;
+    } catch { return apiError(503, 'assets_unavailable'); }
   },
   async scheduled(_event, env): Promise<void> { validateEnvironment(env); },
   async queue(batch, env): Promise<void> {

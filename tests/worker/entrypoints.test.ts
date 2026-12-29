@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import worker from '../../src/worker';
 import type { Env, JobMessage } from '../../src/worker/env';
-const env = { ENVIRONMENT: 'local', PROVIDER_MODE: 'fixture', LOCAL_IDENTITY: 'true', SCANS_ENABLED: 'false', APPLICATION_VERSION: 'test', ASSETS: { fetch: vi.fn(async () => new Response('<html>fixture</html>')) } } as unknown as Env;
+import { SqliteD1 } from '../db/sqlite-d1';
+const env = { DB: new SqliteD1().asD1(), ENVIRONMENT: 'local', PROVIDER_MODE: 'fixture', LOCAL_IDENTITY: 'true', SCANS_ENABLED: 'false', APPLICATION_VERSION: 'test', ASSETS: { fetch: vi.fn(async () => new Response('<html>fixture</html>')) } } as unknown as Env;
 describe('foundation Worker', () => {
   it('serves a paused synthetic status without outbound network access', async () => {
     const outbound = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('network forbidden'));

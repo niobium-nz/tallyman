@@ -10,7 +10,7 @@ export default defineConfig(({ mode }) => {
     name: 'tallyman-local', entrypoint: './src/worker/index.ts', compatibilityDate: '2026-12-17',
     env: {
       ASSETS: bindings.assets(),
-      DB: bindings.d1({ name: 'tallyman-local', dev: { remote: false } }),
+      DB: bindings.d1({ id: '00000000-0000-4000-8000-000000000001', name: 'tallyman-local', dev: { remote: false } }),
       JOBS: bindings.queue({ name: 'tallyman-local-jobs' }),
       ENVIRONMENT: bindings.text('local'), PROVIDER_MODE: bindings.text('fixture'),
       LOCAL_IDENTITY: bindings.text('true'), SCANS_ENABLED: bindings.text('false'),

@@ -1154,13 +1154,38 @@
           },
           "summary": {
             "$ref": "#/components/schemas/Summary"
+          },
+          "gridSize": {
+            "type": "integer",
+            "enum": [
+              3,
+              5,
+              7,
+              9
+            ]
+          },
+          "spacingMetres": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 2000
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "fixture",
+              "dataforseo"
+            ],
+            "description": "Synthetic environments are always fixture; production rejects fixture mode and synthetic seed imports."
           }
         },
         "required": [
           "scan",
           "keyword",
           "points",
-          "summary"
+          "summary",
+          "gridSize",
+          "spacingMetres",
+          "source"
         ]
       },
       "TrendPoint": {
