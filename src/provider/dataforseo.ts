@@ -94,6 +94,14 @@ function echoedSettingsMatch(data: unknown, task: LiveTask, job: ProviderJob): b
   for (const [key, expected] of Object.entries(task)) {
     if (!(key in data)) continue;
     if (key === 'keyword' && (data[key] === expected || data[key] === job.keyword)) continue;
+    if (key === 'location_coordinate' && typeof data[key] === 'string') {
+      const parts = data[key].split(',');
+      if (parts.length !== 3 || !/^-?\d+(?:\.\d{1,7})?$/.test(parts[0]!)
+          || !/^-?\d+(?:\.\d{1,7})?$/.test(parts[1]!) || parts[2] !== `${job.zoom}z`
+          || Number(parts[0]).toFixed(7) !== job.latitude.toFixed(7)
+          || Number(parts[1]).toFixed(7) !== job.longitude.toFixed(7)) return false;
+      continue;
+    }
     if (data[key] !== expected) return false;
   }
   return (!('se' in data) || data.se === 'google')
@@ -147,7 +155,9 @@ function parseBoundedLiveResponse(text: string, job: ProviderJob): ProviderResul
   const result = task.result[0];
   provenance.observedAt = observedTime(result.datetime);
   if (!provenance.observedAt || result.type !== 'maps' || !Array.isArray(result.items)
-      || result.items.length > 100 || result.items_count !== result.items.length) {
+      // Paid entries may coexist with the requested organic depth. Their count
+      // is independently bounded; valid organic rank groups remain 1..100.
+      || result.items.length > 200 || result.items_count !== result.items.length) {
     return failure('invalid_response', 'unknown', provenance);
   }
   if ((result.keyword !== undefined && result.keyword !== job.keyword)

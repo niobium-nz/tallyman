@@ -1,0 +1,92 @@
+import { TallymanRepository } from '../db/repository';
+import { dispatchPending } from './dispatcher';
+import { validateEnvironment, type Env } from './env';
+import { maintainCollector } from './maintenance';
+
+const auckland = new Intl.DateTimeFormat('en-NZ', {
+  timeZone: 'Pacific/Auckland', year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+});
+function localParts(epoch: number): Record<string, number> {
+  return Object.fromEntries(auckland.formatToParts(new Date(epoch * 1000))
+    .filter(({ type }) => type !== 'literal').map(({ type, value }) => [type, Number(value)]));
+}
+function localNoonToEpoch(date: Date): number {
+  const wall = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate(), 12) / 1000;
+  let candidate = wall;
+  // Noon on Wednesday is unambiguous across Auckland's Sunday DST transition.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const p = localParts(candidate);
+    const rendered = Date.UTC(p.year!, p.month! - 1, p.day!, p.hour!, p.minute!, p.second!) / 1000;
+    const difference = wall - rendered;
+    candidate += difference;
+    if (difference === 0) return candidate;
+  }
+  throw new Error('schedule_timezone_unavailable');
+}
+
+export function nextWeeklySlot(after: number): { slot: string; dueAt: number } {
+  if (!Number.isSafeInteger(after) || after < 0) throw new TypeError('Invalid schedule clock');
+  const parts = localParts(after);
+  const date = new Date(Date.UTC(parts.year!, parts.month! - 1, parts.day!));
+  date.setUTCDate(date.getUTCDate() + (3 - date.getUTCDay() + 7) % 7);
+  let dueAt = localNoonToEpoch(date);
+  if (dueAt <= after) {
+    date.setUTCDate(date.getUTCDate() + 7);
+    dueAt = localNoonToEpoch(date);
+  }
+  return { slot: date.toISOString().slice(0, 10), dueAt };
+}
+
+export interface ScheduledOptions { now?: number; repository?: TallymanRepository }
+export interface ScheduledResult { admission: string; published: number }
+
+/** A scheduled event never backfills old weeks or performs provider network calls. */
+export async function runScheduled(env: Env, options: ScheduledOptions = {}): Promise<ScheduledResult> {
+  validateEnvironment(env);
+  const now = options.now ?? Math.floor(Date.now() / 1000);
+  const repository = options.repository ?? new TallymanRepository(env.DB);
+  await repository.db.prepare(`INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json)
+    VALUES ('dispatcher-heartbeat','dispatcher_heartbeat','dispatcher',?,'{}')
+    ON CONFLICT(id) DO UPDATE SET created_at=excluded.created_at`).bind(now).run();
+  await maintainCollector(repository, now);
+  const due = await repository.db.prepare(`SELECT q.business_id,q.active_config_id,q.next_slot,q.next_due_at
+    FROM schedules q JOIN businesses b ON b.id=q.business_id WHERE q.next_due_at<=? AND b.enabled=1
+    ORDER BY COALESCE((SELECT a.created_at FROM audit_events a WHERE a.id='schedule-check:'||q.business_id),0),
+      q.next_due_at,q.business_id LIMIT 1`).bind(now)
+    .first<{ business_id: string; active_config_id: string; next_slot: string; next_due_at: number }>();
+  let admission = 'none_due';
+  if (due) {
+    const next = nextWeeklySlot(now);
+    await repository.db.prepare(`INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json)
+      VALUES (?,'schedule_checked',?,?,'{}') ON CONFLICT(id) DO UPDATE SET created_at=excluded.created_at`)
+      .bind(`schedule-check:${due.business_id}`, due.business_id, now).run();
+    if (now >= due.next_due_at + 86400) {
+      await repository.db.batch([
+        repository.db.prepare(`INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json)
+          VALUES (?,'missed_schedule',?,?,'{}') ON CONFLICT(id) DO NOTHING`)
+          .bind(`missed:${due.business_id}:${due.next_slot}`, due.business_id, now),
+        repository.db.prepare(`UPDATE schedules SET next_slot=?,next_due_at=? WHERE business_id=? AND next_slot=? AND next_due_at=?`)
+          .bind(next.slot, next.dueAt, due.business_id, due.next_slot, due.next_due_at),
+      ]);
+      admission = 'missed_schedule';
+    } else {
+      const result = await repository.admitScan({
+        id: crypto.randomUUID(), businessId: due.business_id, configId: due.active_config_id,
+        phase: env.ENVIRONMENT === 'production' ? 'production' : 'development', now,
+        scheduledAt: due.next_due_at, scheduleSlot: due.next_slot, hardEnabled: env.SCANS_ENABLED === 'true',
+        mode: { kind: 'scheduled', nextSlot: next.slot, nextDueAt: next.dueAt },
+      });
+      admission = result.admitted ? 'admitted' : result.reason;
+      if (!result.admitted && result.reason === 'duplicate') {
+        await repository.db.prepare(`UPDATE schedules SET next_slot=?,next_due_at=?
+          WHERE business_id=? AND next_slot=? AND next_due_at=?`)
+          .bind(next.slot, next.dueAt, due.business_id, due.next_slot, due.next_due_at).run();
+      }
+      await repository.db.prepare(`INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json)
+        VALUES (?,'scan_admission',?,?,?) ON CONFLICT(id) DO UPDATE SET created_at=excluded.created_at,details_json=excluded.details_json`)
+        .bind(`admission:${due.business_id}:${due.next_slot}`, due.business_id, now, JSON.stringify({ result: admission })).run();
+    }
+  }
+  return { admission, published: await dispatchPending(repository, env, now) };
+}

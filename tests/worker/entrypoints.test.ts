@@ -12,8 +12,10 @@ describe('foundation Worker', () => {
       expect(await response.json()).toMatchObject({ service: 'paused', scansEnabled: false });
       await worker.scheduled({} as ScheduledController, env);
       const retry = vi.fn();
-      await worker.queue({ messages: [{ retry }] } as unknown as MessageBatch<JobMessage>, env);
-      expect(retry).toHaveBeenCalledOnce();
+      const ack = vi.fn();
+      await worker.queue({ messages: [{ retry, ack, body: { version: 1, jobId: 'missing-job', scanId: 'missing-scan' } }] } as unknown as MessageBatch<JobMessage>, env);
+      expect(ack).toHaveBeenCalledOnce();
+      expect(retry).not.toHaveBeenCalled();
       expect(outbound).not.toHaveBeenCalled();
     } finally { outbound.mockRestore(); }
   });

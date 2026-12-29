@@ -10,7 +10,10 @@
     "test:design": "python3 scripts/validate_design.py",
     "contracts:generate": "python3 scripts/generate_contracts.py",
     "test:infra": "node --test tests/infra/*.test.mjs",
-    "check": "npm run typecheck && npm test && npm run test:infra && npm run test:design && npm run build"
+    "test:runtime": "vitest run --config vitest.runtime.config.ts",
+    "db:local": "cf d1 migrations apply 00000000-0000-4000-8000-000000000001 --local --mode fixture",
+    "seed:local": "node scripts/seed-local.mjs",
+    "check": "npm run typecheck && npm test && npm run test:runtime && npm run test:infra && npm run test:design && npm run build"
   },
   "dependencies": { "jose": "6.3.1", "react": "19.3.1", "react-dom": "19.3.1" },
   "devDependencies": {

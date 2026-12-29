@@ -32,6 +32,8 @@ For application development, use the Node version in `.node-version`:
 ```sh
 npm ci --ignore-scripts
 npm run check
+npm run db:local
+npm run seed:local
 npm run dev
 ```
 

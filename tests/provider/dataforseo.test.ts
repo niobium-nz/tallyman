@@ -76,6 +76,14 @@ describe('organic rank and result quality', () => {
     expect(parseItems(items)).toMatchObject({ state: 'succeeded', outcome: 'ranked', rank: 3, organicCount: 3 });
   });
 
+  it('accepts100 organic entries with additional paid entries within the byte envelope', () => {
+    const items = [
+      { type: 'maps_paid_item', rank_group: 1, place_id: job.target.value },
+      ...Array.from({ length: 100 }, (_, index) => organic(index + 1)),
+    ];
+    expect(parseItems(items)).toMatchObject({ state: 'succeeded', outcome: 'not_found', organicCount: 100 });
+  });
+
   it.each([1, 3, 10, 20])('preserves an observed rank %s in a short result', (rank) => {
     expect(parseItems([organic(rank, job.target.value)])).toMatchObject({ outcome: 'ranked', rank });
   });
@@ -189,6 +197,15 @@ describe('provider response and provenance', () => {
     const corrected = document(fullGrid()) as unknown as { tasks: Array<{ result: Array<Record<string, unknown>> }> };
     corrected.tasks[0]!.result[0]!.spell = { keyword: 'different search', type: 'showing_results_for' };
     expect(parseLiveResponse(JSON.stringify(corrected), job)).toMatchObject({ errorCode: 'search_corrected', outcome: null });
+  });
+
+  it('accepts equivalent echoed coordinate formatting but rejects a different search location', () => {
+    const input = { ...job, latitude: -36.9, longitude: 174.75 };
+    const raw = document([organic(1, job.target.value)], input);
+    raw.tasks[0]!.data.location_coordinate = '-36.9,174.75,17z';
+    expect(parseLiveResponse(JSON.stringify(raw), input)).toMatchObject({ outcome: 'ranked' });
+    raw.tasks[0]!.data.location_coordinate = '-36.91,174.75,17z';
+    expect(parseLiveResponse(JSON.stringify(raw), input)).toMatchObject({ errorCode: 'unexpected_response' });
   });
 });
 
