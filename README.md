@@ -2,7 +2,7 @@
 
 Private Google Maps geo-grid rank tracking, designed for low maintenance and Cloudflare's free tier.
 
-**Status: approved design, implementation pending.** This repository contains the architecture, detailed contracts, MVP-first delivery plan, infrastructure and operating procedures. The only active workflow validates these design artifacts; it does not provision services or call a ranking provider. The production frontend and API will share `tallyman.niobium.co.nz`.
+**Status: MVP implementation in progress.** The credential-free TypeScript Worker and React/Vite foundation is runnable locally. CI checks code, tests, contracts and builds without deploying or calling a ranking provider. The production frontend and API will share `tallyman.niobium.co.nz`; no production deployment is active yet.
 
 Start with [the architecture](docs/design/architecture.md), then review:
 
@@ -26,5 +26,17 @@ Validate the design locally with Python 3.11 or newer:
 ```sh
 python3 scripts/validate_design.py
 ```
+
+For application development, use the Node version in `.node-version`:
+
+```sh
+npm ci --ignore-scripts
+npm run check
+npm run dev
+```
+
+The local dashboard listens on `http://127.0.0.1:5173`. Bindings are local, collection starts paused and provider mode is synthetic. Local identity is accepted only on loopback. `npm run build` creates a local artifact with an explicit `fixture` mode. Production and staging builds require reviewed environment configuration; the foundation rejects those modes rather than guessing settings. No deployment command runs during install, tests or builds.
+
+Shared response types and runtime schemas come from OpenAPI. After changing the contract, run `npm run contracts:generate` and commit the generated files. The D1 migration and provider tickets add their own tests as implementation progresses.
 
 The public repository must contain only source, synthetic test data and public business reference information. Provider credentials, Access identities, operational logs, backups and real ranking history stay outside Git.

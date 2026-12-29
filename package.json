@@ -1,0 +1,21 @@
+{
+  "name": "tallyman", "version": "0.1.0", "private": true, "type": "module",
+  "engines": { "node": ">=24.0.0 <25" },
+  "packageManager": "npm@11.19.1",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "vite build --mode fixture",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:design": "python3 scripts/validate_design.py",
+    "contracts:generate": "python3 scripts/generate_contracts.py",
+    "check": "npm run typecheck && npm test && npm run test:design && npm run build"
+  },
+  "dependencies": { "jose": "6.3.1", "react": "19.3.1", "react-dom": "19.3.1" },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "2.2.3", "@cloudflare/vitest-plugin": "1.13.2",
+    "@cloudflare/workers-types": "5.20261225.1", "@types/node": "24.19.5",
+    "@types/react": "19.3.4", "@types/react-dom": "19.3.0", "@vitejs/plugin-react": "6.4.0",
+    "cf": "1.4.0", "typescript": "7.1.2", "vite": "8.4.6", "vitest": "5.1.2"
+  }
+}

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import os
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -69,7 +70,12 @@ def heading_anchors(text: str) -> set[str]:
 
 
 def check_documents() -> None:
-    for path in ROOT.rglob("*"):
+    excluded = {'.git', 'node_modules', '.cloudflare', '.wrangler', 'dist', 'coverage', 'private', 'test-results', '__pycache__'}
+    paths = []
+    for directory, folders, files in os.walk(ROOT):
+        folders[:] = [name for name in folders if name not in excluded]
+        paths.extend(Path(directory) / name for name in files)
+    for path in paths:
         if not path.is_file() or ".git" in path.parts:
             continue
         if path.suffix not in {".md", ".json", ".sql", ".py", ".yml", ".yaml"}:

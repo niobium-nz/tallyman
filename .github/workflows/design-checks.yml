@@ -20,3 +20,22 @@ jobs:
           persist-credentials: false
       - name: Validate design contracts without network access
         run: python3.12 scripts/validate_design.py
+
+  application-checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      # Verified actions/setup-node v6.1.0 release commit.
+      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run contracts:generate
+      - run: git diff --exit-code -- src/shared/contracts.ts src/shared/schemas.json
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build

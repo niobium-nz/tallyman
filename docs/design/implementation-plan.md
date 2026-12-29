@@ -1,6 +1,6 @@
 # Implementation plan and acceptance criteria
 
-Status: approved MVP-first work plan, updated after owner review on 2026-12-29. This repository currently contains a design package, not an application. The earlier Azure prototype has not been imported, ported or rerun here. The active design-check workflow validates documents and contracts only.
+Status: approved MVP-first work plan, updated after owner review on 2026-12-29. MVP implementation is in progress. The local TypeScript Worker and React/Vite foundation is available; CI validates source, synthetic tests, builds and design contracts. No deployed gates or live collection have passed yet. The earlier Azure prototype has not been imported, ported or rerun here.
 
 Implement against [the architecture](architecture.md), [detailed design](detailed-design.md), [operations plan](operations.md), [cost model](cost-model.md), and [contracts](contracts/). Each phase produces evidence before the next phase introduces a wider operating scope. Completing this document does not enable a schedule, create infrastructure or authorize provider charges.
 
@@ -35,7 +35,7 @@ The issue roadmap above is the execution order for agents. Phases describe valid
 
 Use React, Vite and TypeScript for the dashboard, with one TypeScript Worker implementing `fetch`, `scheduled` and `queue`. Share validated response types between browser and server. Prefer small modules and direct D1 SQL over a second server framework, ORM or orchestration service.
 
-The following is a proposed tree. Except for the design artifacts and their validator, these files do not exist yet:
+The following is the intended layout. Current source groups reusable persistence and provider modules under `src/db` and `src/provider`; worker entrypoints compose those modules. Deployment and operations work is tracked by the linked tickets:
 
 ```text
 tallyman/
