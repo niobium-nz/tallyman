@@ -1,5 +1,6 @@
 import type { D1Database, D1PreparedStatement, D1Result } from '@cloudflare/workers-types';
 import { claimJobStatement } from './claim';
+import { expiredClaimRecoveryStatements } from './claim-recovery';
 import {
   APPLICATION_MONTHLY_CAP_MICROUSD, DEVELOPMENT_CAP_MICROUSD, MAX_DAILY_PAID_ATTEMPTS,
   prepareConfig, type PreparedConfig, type TrackerConfig,
@@ -284,15 +285,9 @@ export class TallymanRepository {
     timestamp(now);
     await this.db.batch(this.finalizationStatements('?', id, now));
   }
-  /** Only expired unspent claims become pending. Started requests become unknown and retain their token. */
-  async recoverExpiredClaims(now: number, limit = 25): Promise<void> {
-    timestamp(now);
-    if (!Number.isInteger(limit) || limit < 1 || limit > 25) throw new Error('invalid_recovery_limit');
-    await this.db.batch([
-      this.statement(`UPDATE jobs SET state='pending',claim_token=NULL,lease_until=NULL WHERE ${RECOVERY_INACTIVE} AND id IN
-        (SELECT id FROM jobs WHERE state='claimed' AND paid_attempts=0 AND lease_until<=? ORDER BY lease_until,id LIMIT ?)`, [now, limit]),
-      this.statement(`UPDATE jobs SET state='unknown',finished_at=?,error_code='stale_paid_intent' WHERE ${RECOVERY_INACTIVE} AND id IN
-        (SELECT id FROM jobs WHERE state='request_started' AND lease_until<=? ORDER BY lease_until,id LIMIT ?)`, [now, now, limit]),
-    ]);
+  /** Audit and reset the same expired unpaid claims atomically. Paid intents retain their token and become unknown. */
+  async recoverExpiredClaims(now: number, limit = 25): Promise<{ unpaidRecovered: number; paidUnknown: number }> {
+    const results = await this.db.batch(expiredClaimRecoveryStatements(now, limit).map(({ sql, params }) => this.statement(sql, params)));
+    return { unpaidRecovered: results[1]!.meta.changes, paidUnknown: results[2]!.meta.changes };
   }
 }

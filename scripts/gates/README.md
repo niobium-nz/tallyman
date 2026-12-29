@@ -43,6 +43,14 @@ For current `cf` 1.4.0 discovery, run `cf cli search "query Workers observabilit
 
 Current response shape is `result.events.events`, total `result.events.count`, classifier `$metadata.type=cf-worker-event`, timing/outcome/version under `$workers`. UI docs also mention `$cloudflare.$metadata.type`; the collector uses the documented API shape and fails on missing fields.
 
+### Scheduled workload records
+
+The scheduled handler emits `tallyman_scheduled_workload` once after obtaining an observed result. Its schema version is 1, with `branch` (`collector` or `operations`), `status`, `completed`, and eight integer counts: `unpaidClaimsRecovered`, `paidClaimsUnknown`, `deadlineJobsCancelled`, `deadlinePaidUnknown`, `publishedJobs`, `deletedJobs`, `deletedSummaries`, and `deletedAuditEvents`. Recovery/deletion counts come from successful D1 mutation metadata; publication counts require a resolved Queue send. An ambiguous send is not a confirmed publication. Expiry can retain counts for work completed before the handler stopped. Unexpected exceptions propagate without a successful completion record.
+
+`worked` and `idle` refer only to these tracked counters. Heartbeat, admission, finalization, alerts and reads can still do work when all eight are zero. `benchmark_expired` and `recovery_locked` explicitly set `completed=false`. Do not classify the entire invocation from the status alone, infer missing fields as zero, or use these counters as D1/Queue billing totals. A resolved send also does not replace the durable `status=published` audit required by the repair-resume command.
+
+Before assembling workload proof, verify the actual deployed console-event representation and its Cloudflare-provided invocation/version correlation. Retain the raw records privately, match every scheduled sample, and reconcile recovery/publication/retention counts with D1 evidence. No synthetic invocation ID, timestamp proximity or heartbeat may substitute for a supported association. The telemetry collector still produces partial evidence; console extraction and final workload-proof assembly require deployed verification. Include this instrumentation in the sealed artifact before starting any measured cohort.
+
 ## Quotas and review
 
 All `QUOTAS` entries require actual Cloudflare source, scope, observation window, measured usage and planned additional usage. Daily windows start at current UTC midnight; observations/window ends must be within one hour. Storage/seats use current inventory. Missing metrics are unknown, never zero.
@@ -240,7 +248,23 @@ node scripts/gates/start.mjs start --apply --environment staging --prepared /pri
 
 This path verifies the existing profile version and its exact D1 journal instead of configuring the profile again. The activation transaction accepts only the 25 expired claims and 75 untouched pending jobs. It enables the Worker and cohort, then installs dispatcher Cron **after** activation: ordinary maintenance can repair leases even while scans are paused, so installing Cron earlier would consume this workload before activation. Queue delivery remains paused. The next actual scheduled invocation can repair the claims and publish work through the ordinary scheduler. Capture its real workload counts and CPU; the setup receipt is not recovery evidence.
 
-The ordinary stop command accepts this activation receipt. Queue pause is intentionally retained by stop. A controlled delivery-resume step, lost-publication simulation and the evidence capture runner remain outstanding. Do not improvise a Queue purge or treat an approximate zero backlog as quiescence. Keep all claim tokens, Queue metadata and receipts private. Never edit lease timestamps, reset paid intents or replay claims to create more benchmark samples.
+Each actual unpaid recovery now inserts `claim_recovered` with the original token, lease and real recovery time in the same D1 batch that clears the claim. The command below requires all 25 original recovery events and genuine `queue_publication` records marked `published`, with matching job timestamps. Heartbeats, pending states or publication intents alone are insufficient.
+
+### Resume the repaired cohort
+
+Use the successful activation result and its matching claim-preparation result, with newly reviewed headroom:
+
+```sh
+node scripts/gates/resume.mjs resume --apply --environment staging --activation /private/gate/start-repair/result.json --claims /private/gate/prepare-claims/result.json --artifact-dir /private/release/artifact --headroom /private/gate/resume-headroom.json --headroom-reviewed --output-dir /private/gate/resume-repair
+```
+
+Resume verifies the sealed artifact and durable source/profile/activation journals, the actual active/latest Worker version and bindings, Free eligibility and Access routing, owned paused Queue, dispatcher-only Cron, reviewed CPU state, normal budgets and remaining daily intent capacity. A bounded D1 snapshot requires all 100 canonical jobs still pending and unpaid, the 25 genuine recoveries and their completed publications, no cohort delivery records and no unrelated unfinished work. Later legitimate publications for the other cohort jobs are allowed. These checks do not establish exactly which messages the Queue contains or prove lost-publication repair.
+
+The existing scan deadlines and benchmark expiry must leave **more than two hours** at the last pre-resume check. That reserve covers the remaining three dispatch ticks, bounded consumer work, waits and margin; it is not a delivery guarantee. There is no deadline override. Private intent files and an insert-only D1 resume-intent journal precede the single Queue change. A compare-and-swap assertion rejects changed evidence, controls, CPU or accounting before recording that journal. Resume changes only delivery pause; jobs may progress immediately once delivery is enabled, so postchecks retain the pre-resume evidence rather than demanding unchanged pending rows.
+
+An ambiguous mutation or lost response is not permission to retry. Preserve the private and durable intents, inspect ownership and the actual Queue/deployment state, then use the ordinary stop command with the original activation receipt if containment is needed. Stop leaves Queue delivery unchanged; after both pauses and zero Cron are verified, the Queue pause command can re-pause that owned Queue. Neither command establishes quiescence. Never run concurrent operations sessions.
+
+Lost-publication simulation, console-event correlation and final workload/CPU evidence remain outstanding. Do not improvise a Queue purge or treat an approximate zero backlog as quiescence. Keep all claim tokens, Queue metadata and receipts private. Never edit lease timestamps, reset paid intents or replay claims to create more benchmark samples.
 
 ## Same-artifact restoration between cohorts
 

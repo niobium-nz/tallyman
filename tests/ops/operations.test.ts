@@ -36,6 +36,27 @@ function usage(change: Partial<Record<UsageMetricName | 'observedAt', number>> =
 }
 
 describe('bounded operational maintenance', () => {
+  it('retains verbose claim audits through 90 days and protects active/unknown evidence beyond the cutoff', async () => {
+    const { db, repository, ids } = await fixture();
+    db.sqlite.prepare("UPDATE jobs SET state='pending' WHERE id=?").run(ids[0]!);
+    db.sqlite.prepare("UPDATE jobs SET state='claimed',claim_token='active',lease_until=? WHERE id=?").run(OLD + 60, ids[1]!);
+    db.sqlite.prepare("UPDATE jobs SET state='request_started',paid_attempts=1,started_at=? WHERE id=?").run(OLD, ids[2]!);
+    db.sqlite.prepare("UPDATE jobs SET state='unknown',paid_attempts=1,started_at=? WHERE id=?").run(OLD, ids[3]!);
+    const insert = db.sqlite.prepare('INSERT INTO audit_events VALUES(?,?,?,?,?)');
+    for (const days of [89, 90, 91]) {
+      insert.run(`terminal-claim-${days}`, 'claim_recovered', ids[4]!, NOW - days * 86400, '{}');
+      insert.run(`terminal-delivery-${days}`, 'queue_delivery', 'removed-job', NOW - days * 86400, '{}');
+    }
+    for (let index = 0; index < 4; index++) insert.run(`protected-claim-${index}`, 'claim_recovered', ids[index]!, NOW - 91 * 86400, '{}');
+    insert.run('administrative-recovery', 'recovery_completed', 'incident', OLD, '{}');
+    insert.run('administrative-config', 'configuration_imported', 'configuration', OLD, '{}');
+    const summary = await runOperations(repository, NOW, usage());
+    expect(summary.deletedAuditEvents).toBe(2);
+    expect(db.sqlite.prepare("SELECT id FROM audit_events WHERE id LIKE 'terminal-%' ORDER BY id").all().map(row => row.id))
+      .toEqual(['terminal-claim-89', 'terminal-claim-90', 'terminal-delivery-89', 'terminal-delivery-90']);
+    expect(db.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE id LIKE 'protected-claim-%'").get()!.n).toBe(4);
+    expect(db.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE id LIKE 'administrative-%'").get()!.n).toBe(2);
+  });
   it('expires detail in bounded batches while preserving accounting, unresolved intent and active publication evidence', async () => {
     const { db, repository, ids } = await fixture();
     db.sqlite.prepare("UPDATE jobs SET state='unknown',paid_attempts=1,started_at=?,finished_at=? WHERE id=?").run(OLD, OLD + 100, ids[0]!);

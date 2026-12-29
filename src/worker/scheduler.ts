@@ -3,6 +3,7 @@ import { dispatchPending } from './dispatcher';
 import { recoveryLocked, stagingBenchmarkExpired, validateEnvironment, type Env } from './env';
 import { maintainCollector } from './maintenance';
 import { runOperations } from './operations';
+import { addCompletedWork, emptyWorkloadCounts, scheduledWorkload, type ScheduledWorkloadCounts, type ScheduledWorkloadEvent } from './scheduled-workload';
 
 export const OPERATIONS_CRON = '45 * * * *';
 const RECOVERY_INACTIVE = 'EXISTS(SELECT 1 FROM recovery_control WHERE id=1 AND active=0)';
@@ -12,17 +13,26 @@ const benchmarkGuard = (env: Env): (() => void) => () => {
   if (stagingBenchmarkExpired(env)) throw new BenchmarkExpired('benchmark_expired');
 };
 /** Retention runs separately from dispatch so one invocation cannot combine both workloads. */
-export async function runCron(cron: string, env: Env, options: ScheduledOptions = {}): Promise<void> {
+export async function runCron(cron: string, env: Env, options: ScheduledOptions = {}): Promise<ScheduledWorkloadEvent> {
   validateEnvironment(env);
-  if (recoveryLocked(env) || stagingBenchmarkExpired(env)) return;
+  const branch = cron === OPERATIONS_CRON ? 'operations' : 'collector', counts = emptyWorkloadCounts();
+  if (recoveryLocked(env)) return scheduledWorkload(branch, counts, 'recovery_locked');
+  if (stagingBenchmarkExpired(env)) return scheduledWorkload(branch, counts, 'benchmark_expired');
   if (cron === OPERATIONS_CRON) {
     try {
-      await runOperations(options.repository ?? new TallymanRepository(env.DB), options.now ?? Math.floor(Date.now() / 1000), undefined, benchmarkGuard(env));
+      const operations = await runOperations(options.repository ?? new TallymanRepository(env.DB), options.now ?? Math.floor(Date.now() / 1000), undefined, benchmarkGuard(env));
+      addCompletedWork(counts, 'deletedJobs', operations.deletedJobs);
+      addCompletedWork(counts, 'deletedSummaries', operations.deletedSummaries);
+      addCompletedWork(counts, 'deletedAuditEvents', operations.deletedAuditEvents);
+      return scheduledWorkload(branch, counts, operations.recoveryActive ? 'recovery_locked' : undefined);
     } catch (error) {
       if (!(error instanceof BenchmarkExpired)) throw error;
+      return scheduledWorkload(branch, counts, 'benchmark_expired');
     }
   } else {
-    await runScheduled(env, options);
+    const result = await runScheduled(env, { ...options, workload: counts });
+    return scheduledWorkload(branch, counts,
+      result.admission === 'recovery_locked' || result.admission === 'benchmark_expired' ? result.admission : undefined);
   }
 }
 
@@ -61,7 +71,7 @@ export function nextWeeklySlot(after: number): { slot: string; dueAt: number } {
   return { slot: date.toISOString().slice(0, 10), dueAt };
 }
 
-export interface ScheduledOptions { now?: number; repository?: TallymanRepository }
+export interface ScheduledOptions { now?: number; repository?: TallymanRepository; workload?: ScheduledWorkloadCounts }
 export interface ScheduledResult { admission: string; published: number }
 
 /** A scheduled event never backfills old weeks or performs provider network calls. */
@@ -84,7 +94,7 @@ async function runScheduledActive(env: Env, options: ScheduledOptions, beforeOpe
   await repository.db.prepare(`INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json)
     VALUES ('dispatcher-heartbeat','dispatcher_heartbeat','dispatcher',?,'{}')
     ON CONFLICT(id) DO UPDATE SET created_at=excluded.created_at`).bind(now).run();
-  await maintainCollector(repository, now, beforeOperation);
+  await maintainCollector(repository, now, beforeOperation, options.workload);
   beforeOperation();
   const due = await repository.db.prepare(`SELECT q.business_id,q.active_config_id,q.next_slot,q.next_due_at
     FROM schedules q JOIN businesses b ON b.id=q.business_id WHERE q.next_due_at<=? AND b.enabled=1 AND ${RECOVERY_INACTIVE}
@@ -133,5 +143,7 @@ async function runScheduledActive(env: Env, options: ScheduledOptions, beforeOpe
   beforeOperation();
   const recovery = await repository.db.prepare('SELECT active FROM recovery_control WHERE id=1').first<{ active: number }>();
   if (recovery?.active !== 0) return { admission: 'recovery_locked', published: 0 };
-  return { admission, published: await dispatchPending(repository, env, now, beforeOperation) };
+  return { admission, published: await dispatchPending(repository, env, now, beforeOperation, count => {
+    if (options.workload) addCompletedWork(options.workload, 'publishedJobs', count);
+  }) };
 }

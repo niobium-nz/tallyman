@@ -1,6 +1,7 @@
 import type { TallymanRepository } from '../db/repository';
 import { assessUsage, CPU_RECORD_ID, nextCpuSignal, parseCpuSignal, parseUsageObservation, sameUsageTarget, USAGE_MAX_BYTES, USAGE_RECORD_ID } from './usage';
 import type { CpuSignal, UsageObservation } from './usage';
+import { completedCount } from './scheduled-workload';
 export type { UsageObservation } from './usage';
 export interface OperationAlert { code: string; severity: 'warning' | 'stop' }
 export interface OperationSummary {
@@ -15,7 +16,7 @@ function cutoffMonths(now: number, months: number): number {
   cutoff.setUTCDate(Math.min(date.getUTCDate(), new Date(Date.UTC(cutoff.getUTCFullYear(), cutoff.getUTCMonth() + 1, 0)).getUTCDate()));
   return Math.floor(cutoff.valueOf() / 1000);
 }
-const EPHEMERAL_AUDIT = "('queue_publication','queue_delivery','scan_admission','schedule_checked','missed_schedule','scan_deadline','operation_observation')";
+const EPHEMERAL_AUDIT = "('queue_publication','queue_delivery','claim_recovered','scan_admission','schedule_checked','missed_schedule','scan_deadline','operation_observation')";
 const RECOVERY_INACTIVE = 'EXISTS(SELECT 1 FROM recovery_control WHERE id=1 AND active=0)';
 /** Bounded retention and alert evaluation. No network, notifications, or provider submissions. */
 export async function runOperations(repository: TallymanRepository, now: number, usage?: UsageObservation,
@@ -96,7 +97,7 @@ export async function runOperations(repository: TallymanRepository, now: number,
       JOIN scans s ON s.id=z.scan_id WHERE s.scheduled_at<? AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.scan_id=z.scan_id AND j.keyword_id=z.keyword_id)
       ORDER BY s.scheduled_at,z.scan_id,z.keyword_id LIMIT 25)`).bind(cutoff),
     repository.db.prepare(`DELETE FROM audit_events WHERE ${RECOVERY_INACTIVE} AND id IN(SELECT id FROM audit_events WHERE event_type IN ${EPHEMERAL_AUDIT}
-      AND created_at<? AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.id=audit_events.subject_id AND j.state IN ('pending','claimed','request_started','unknown')) ORDER BY created_at,id LIMIT 100)`).bind(now - 30 * 86400),
+      AND created_at<? AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.id=audit_events.subject_id AND j.state IN ('pending','claimed','request_started','unknown')) ORDER BY created_at,id LIMIT 100)`).bind(now - 90 * 86400),
     repository.db.prepare(`INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json)
       SELECT 'operations-latest','operation_observation','operations',?,? WHERE ${RECOVERY_INACTIVE}
       ON CONFLICT(id) DO UPDATE SET created_at=excluded.created_at,details_json=excluded.details_json WHERE ${RECOVERY_INACTIVE}`)
@@ -108,8 +109,8 @@ export async function runOperations(repository: TallymanRepository, now: number,
   const current = results.at(-1)?.results[0] as { scans_paused: number; active: number } | undefined;
   if (!current) throw new Error('operations_control_missing');
   summary.paused = current.scans_paused === 1; summary.recoveryActive = current.active === 1;
-  summary.deletedJobs = results[retentionIndex]?.meta.changes ?? 0;
-  summary.deletedSummaries = results[retentionIndex + 1]?.meta.changes ?? 0;
-  summary.deletedAuditEvents = results[retentionIndex + 2]?.meta.changes ?? 0;
+  summary.deletedJobs = completedCount(results[retentionIndex]?.meta.changes);
+  summary.deletedSummaries = completedCount(results[retentionIndex + 1]?.meta.changes);
+  summary.deletedAuditEvents = completedCount(results[retentionIndex + 2]?.meta.changes);
   return summary;
 }

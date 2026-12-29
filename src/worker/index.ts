@@ -18,7 +18,11 @@ export default {
       return response;
     } catch { return apiError(503, 'assets_unavailable'); }
   },
-  async scheduled(event, env): Promise<void> { await runCron(event.cron, env); },
+  async scheduled(event, env): Promise<void> {
+    const workload = await runCron(event.cron, env);
+    // Emit once after an observed result. Exceptions remain failures without a fabricated completion event.
+    console.log(JSON.stringify(workload));
+  },
   async queue(batch, env): Promise<void> {
     await consumeBatch(batch, env);
   },

@@ -16,7 +16,7 @@ export async function reserveDeliveryOperations(repository: TallymanRepository, 
 
 /** Reserve a conservative queue envelope before publishing; an ambiguous send remains counted. */
 export async function dispatchPending(repository: TallymanRepository, env: Pick<Env, 'JOBS' | 'SCANS_ENABLED'>, now: number,
-  beforeOperation: () => void = () => {}): Promise<number> {
+  beforeOperation: () => void = () => {}, onPublished: (count: number) => void = () => {}): Promise<number> {
   if (env.SCANS_ENABLED !== 'true') return 0;
   beforeOperation();
   const candidates = await repository.db.prepare(`SELECT j.id,j.scan_id FROM jobs j JOIN scans s ON s.id=j.scan_id
@@ -51,6 +51,8 @@ export async function dispatchPending(repository: TallymanRepository, env: Pick<
   // A thrown send can still have accepted messages. Leave counted intents for bounded repair.
   beforeOperation();
   await env.JOBS.sendBatch(reserved.map(({ message }) => ({ body: message, contentType: 'json' as const })));
+  // Only a resolved Queue send confirms acceptance. An intent or thrown send is never a completed publication metric.
+  onPublished(reserved.length);
   beforeOperation();
   await repository.db.batch(reserved.flatMap(({ publicationId, message }) => [
     repository.db.prepare("UPDATE jobs SET last_enqueued_at=? WHERE id=? AND state='pending'").bind(now, message.jobId),
