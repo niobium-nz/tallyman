@@ -1,7 +1,20 @@
 import { TallymanRepository } from '../db/repository';
 import { dispatchPending } from './dispatcher';
-import { validateEnvironment, type Env } from './env';
+import { recoveryLocked, validateEnvironment, type Env } from './env';
 import { maintainCollector } from './maintenance';
+import { runOperations } from './operations';
+
+export const OPERATIONS_CRON = '45 * * * *';
+/** Retention runs separately from dispatch so one invocation cannot combine both workloads. */
+export async function runCron(cron: string, env: Env, options: ScheduledOptions = {}): Promise<void> {
+  validateEnvironment(env);
+  if (recoveryLocked(env)) return;
+  if (cron === OPERATIONS_CRON) {
+    await runOperations(options.repository ?? new TallymanRepository(env.DB), options.now ?? Math.floor(Date.now() / 1000));
+  } else {
+    await runScheduled(env, options);
+  }
+}
 
 const auckland = new Intl.DateTimeFormat('en-NZ', {
   timeZone: 'Pacific/Auckland', year: 'numeric', month: '2-digit', day: '2-digit',
@@ -44,6 +57,7 @@ export interface ScheduledResult { admission: string; published: number }
 /** A scheduled event never backfills old weeks or performs provider network calls. */
 export async function runScheduled(env: Env, options: ScheduledOptions = {}): Promise<ScheduledResult> {
   validateEnvironment(env);
+  if (recoveryLocked(env)) return { admission: 'recovery_locked', published: 0 };
   const now = options.now ?? Math.floor(Date.now() / 1000);
   const repository = options.repository ?? new TallymanRepository(env.DB);
   await repository.db.prepare(`INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json)

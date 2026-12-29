@@ -1,0 +1,36 @@
+import { check, isMain, reportError, trustedContext } from './common.mjs';
+
+export async function verifyProtection({ environment, token, fetcher = fetch, context = process.env }) {
+  trustedContext(context);
+  check(['staging', 'production'].includes(environment) && token, 'missing_environment_protection_input');
+  const get = async path => {
+    let response;
+    try { response = await fetcher(`https://api.github.com/repos/niobium-nz/tallyman/${path}`, {
+      headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' },
+      redirect: 'error', signal: AbortSignal.timeout(15000) }); } catch { check(false, 'environment_protection_unavailable'); }
+    check(response.ok, 'environment_protection_unavailable');
+    try { return await response.json(); } catch { check(false, 'environment_protection_unavailable'); }
+  };
+  const config = await get(`environments/${environment}`);
+  check(config.name === environment && config.deployment_branch_policy, 'environment_not_protected');
+  if (config.deployment_branch_policy.custom_branch_policies === true) {
+    const branches = await get(`environments/${environment}/deployment-branch-policies?per_page=100`);
+    check(branches.total_count === 1 && branches.branch_policies?.length === 1 &&
+      branches.branch_policies[0].name === 'main' && branches.branch_policies[0].type === 'branch', 'environment_branch_policy');
+  } else {
+    check(config.deployment_branch_policy.protected_branches === true, 'environment_branch_policy');
+    check((await get('branches/main')).protected === true, 'environment_branch_policy');
+  }
+  if (environment === 'production') {
+    const review = config.protection_rules?.find(rule => rule.type === 'required_reviewers');
+    check(review?.reviewers?.length > 0, 'production_reviewer_missing');
+    check(review.prevent_self_review !== true, 'production_owner_cannot_review');
+  }
+  return true;
+}
+if (isMain(import.meta)) {
+  try {
+    await verifyProtection({ environment: process.env.TARGET_ENVIRONMENT, token: process.env.GH_TOKEN });
+    console.log('Environment protection verified.');
+  } catch (error) { reportError(error); }
+}

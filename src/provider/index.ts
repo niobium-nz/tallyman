@@ -1,5 +1,5 @@
 export {
-  buildLiveTask, collectLive, parseLiveResponse,
+  buildLiveTask, collectLive, credentialsValid, parseLiveResponse,
   LIVE_ENDPOINT, MAX_RESPONSE_BYTES, PROVIDER_TIMEOUT_MS, PARSER_VERSION,
 } from './dataforseo';
 export { collectFixture, createFixtureTransport } from './fixture';

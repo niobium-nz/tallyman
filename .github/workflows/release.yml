@@ -1,0 +1,163 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'migrations/**'
+      - 'public/**'
+      - 'tests/**'
+      - 'scripts/**'
+      - 'infra/environments/**'
+      - 'package*.json'
+      - '*.config.ts'
+      - 'tsconfig.json'
+      - 'index.html'
+      - '.node-version'
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: tallyman-cloudflare
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'niobium-nz/tallyman' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run contracts:generate
+      - run: git diff --exit-code -- src/shared/contracts.ts src/shared/schemas.json
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run test:runtime
+      - run: npm run test:infra
+      - run: npm run test:ops
+      - run: npm run test:release
+      - run: npm run test:gates
+      - run: npm run test:design
+      - run: npx playwright install --with-deps chromium
+      - run: npm run db:local
+      - run: npm run seed:local
+      - run: npm run test:browser
+      - name: Build once and seal tested source, output and migrations
+        run: |
+          npm run build
+          node scripts/release/artifact.mjs seal
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tallyman-release-${{ github.sha }}-${{ github.run_attempt }}
+          path: .cloudflare/release/artifact/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+
+  staging:
+    needs: build
+    environment: staging
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read # GET environment and deployment branch-policy protection.
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - name: Verify protected main-only environment before cloud access
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_ENVIRONMENT: staging
+        run: node scripts/release/protection.mjs
+      - run: npm ci --ignore-scripts
+      # Verified actions/download-artifact v4.3.0. No cross-run/repository input.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: tallyman-release-${{ github.sha }}-${{ github.run_attempt }}
+          path: .cloudflare/release/artifact
+      - name: Pause, migrate, deploy sealed artifact and verify private reads
+        env:
+          TARGET_ENVIRONMENT: staging
+          GH_TOKEN: ${{ github.token }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TALLYMAN_ACCESS_EMAILS: ${{ secrets.TALLYMAN_ACCESS_EMAILS }}
+          ACCESS_SERVICE_TOKEN_ID: ${{ secrets.ACCESS_SERVICE_TOKEN_ID }}
+          ACCESS_SERVICE_TOKEN_SECRET: ${{ secrets.ACCESS_SERVICE_TOKEN_SECRET }}
+        run: node scripts/release/deploy.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tallyman-staging-${{ github.sha }}-${{ github.run_attempt }}
+          path: .cloudflare/release/staging/receipt.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+
+  production:
+    needs: [build, staging]
+    # Required reviewer and main restriction must exist in GitHub settings.
+    # The script verifies them; an environment name alone is not a gate.
+    environment: production
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read # GET environment and deployment branch-policy protection.
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - name: Verify production review and branch protection
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_ENVIRONMENT: production
+        run: node scripts/release/protection.mjs
+      - run: npm ci --ignore-scripts
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: tallyman-release-${{ github.sha }}-${{ github.run_attempt }}
+          path: .cloudflare/release/artifact
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: tallyman-staging-${{ github.sha }}-${{ github.run_attempt }}
+          path: .cloudflare/release/staging
+      - name: Promote identical bytes, remain paused and verify private reads
+        env:
+          TARGET_ENVIRONMENT: production
+          GH_TOKEN: ${{ github.token }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TALLYMAN_ACCESS_EMAILS: ${{ secrets.TALLYMAN_ACCESS_EMAILS }}
+          ACCESS_SERVICE_TOKEN_ID: ${{ secrets.ACCESS_SERVICE_TOKEN_ID }}
+          ACCESS_SERVICE_TOKEN_SECRET: ${{ secrets.ACCESS_SERVICE_TOKEN_SECRET }}
+        run: node scripts/release/deploy.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tallyman-production-${{ github.sha }}-${{ github.run_attempt }}
+          path: .cloudflare/release/production/receipt.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7

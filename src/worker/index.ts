@@ -2,7 +2,7 @@ import { validateEnvironment, type Env, type JobMessage } from './env';
 import { authenticate } from './auth';
 import { readApi } from './api';
 import { apiError, privateResponse } from './http';
-import { runScheduled } from './scheduler';
+import { runCron } from './scheduler';
 import { consumeBatch } from './consumer';
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -18,7 +18,7 @@ export default {
       return response;
     } catch { return apiError(503, 'assets_unavailable'); }
   },
-  async scheduled(_event, env): Promise<void> { await runScheduled(env); },
+  async scheduled(event, env): Promise<void> { await runCron(event.cron, env); },
   async queue(batch, env): Promise<void> {
     await consumeBatch(batch, env);
   },

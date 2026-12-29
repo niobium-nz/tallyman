@@ -233,6 +233,16 @@ async function readBoundedBody(response: Response, signal: AbortSignal, maxBytes
 }
 
 function authorization(credentials: LiveOptions['credentials']): string | null {
+  if (object(credentials) && 'apiKeyBase64' in credentials) {
+    const value = credentials.apiKeyBase64;
+    if (typeof value !== 'string' || value.length > 4096 || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) return null;
+    try {
+      const decoded = atob(value);
+      const separator = decoded.indexOf(':');
+      if (separator < 1 || separator === decoded.length - 1 || /[\u0000-\u001f\u007f]/.test(decoded)) return null;
+      return `Basic ${value}`;
+    } catch { return null; }
+  }
   if (!object(credentials) || typeof credentials.login !== 'string' || typeof credentials.password !== 'string'
       || credentials.login.length < 1 || credentials.login.length > 512 || credentials.login.includes(':')
       || credentials.password.length < 1 || credentials.password.length > 512
@@ -242,6 +252,9 @@ function authorization(credentials: LiveOptions['credentials']): string | null {
   for (const byte of bytes) binary += String.fromCharCode(byte);
   return `Basic ${btoa(binary)}`;
 }
+
+/** Validate configuration before recording a paid intent; never return credentials to callers. */
+export const credentialsValid = (credentials: LiveOptions['credentials']): boolean => authorization(credentials) !== null;
 
 /**
  * Call only after the durable ledger commits paid intent and its reservation.

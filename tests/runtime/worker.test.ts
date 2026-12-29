@@ -12,7 +12,7 @@ describe('actual local workerd and D1 bindings', () => {
     const response = await worker.fetch(new Request('http://localhost/api/v1/status'), runtime);
     expect(response.status).toBe(200);
     expect(response.headers.get('Cache-Control')).toBe('private, no-store');
-    expect(await response.json()).toMatchObject({ service: 'paused', scansEnabled: false, schemaVersion: '2' });
+    expect(await response.json()).toMatchObject({ service: 'paused', scansEnabled: false, schemaVersion: '3' });
   });
   it('imports immutable configuration atomically and reads it without spending', async () => {
     const repository = new TallymanRepository(runtime.DB);

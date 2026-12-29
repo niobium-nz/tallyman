@@ -1,0 +1,82 @@
+# Owner operations and recovery
+
+These commands are implementation tooling, tested with synthetic SQLite/API fixtures. They have not exercised live D1 Time Travel or proved Cloudflare Free CPU behavior. They never call DataForSEO, reset paid attempts, release reservations, or enable a paid plan. Run trusted code with the approved protected account token; use the same serialized deployment/operations lock as release CI. Do not run a deployment concurrently with these commands.
+
+The committed environment manifest selects the Worker/database. Inject `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` privately. The token needs the selected D1 database and Worker settings permissions. Never put credential values on command lines or enable shell tracing. Worker settings changes inherit every existing binding except the explicit scan switch and incident recovery lock; after each change the tool verifies the DB binding, environment, and switch again.
+
+## Routine controls
+
+```sh
+node scripts/ops/cli.mjs status --environment production
+node scripts/ops/cli.mjs pause --environment production --reason owner_pause --apply
+node scripts/ops/cli.mjs unknown --environment production --out /owner-private/tallyman/unknown-review.json
+```
+
+`unknown` reads a bounded page of 100 records. It prints counts only; the optional private file contains job/task IDs and a cursor. Pass that cursor with `--cursor` for the next page. Files must be outside this public checkout, mode 0600, and at most 10 MB. New output refuses to overwrite an existing file. Neither raw provider responses nor secrets are included.
+
+Pause verifies the Worker hard switch is false and D1's operational pause is set. It attempts both stops even when one fails; incomplete confirmation exits nonzero. Up to two requests already past durable intent may finish. A pause does not rewrite their results. Resume requires an enabled phase and an existing matching `release_approved` (production) or `calibration_approved` (development) audit record written by the protected approval/release step. Supplying a CLI flag does not create either approval or enable a phase.
+
+```sh
+node scripts/ops/cli.mjs resume --environment production --phase production --approval-id APPROVED_RELEASE_ID --acknowledge-alerts --apply
+```
+
+Review outstanding alerts first. Resume checks D1 recovery is inactive and the external `RECOVERY_LOCK` binding is absent, empty, or literal `clear`, enables the Worker switch while D1 remains paused, then conditionally clears the D1 pause. A failed final update therefore leaves collection stopped. The owner-facing web API remains read-only.
+
+## Retention and measured limits
+
+`runOperations(repository, nowSeconds, usageObservation?)` performs one bounded maintenance pass. It deletes at most 100 terminal job rows older than 13 calendar months, 100 expired summaries whose detail has gone, and 100 known-ephemeral audit events older than 30 days. It preserves scans/reservations, configuration, unknown or in-flight paid evidence, recovery records, release/configuration events, current-day paid evidence, and publication audit records attached to unresolved work. It does nothing during active recovery.
+
+Use the distinct operations Cron Trigger `45 * * * *` for one operations-only invocation each hour, separate from the dispatcher Cron Trigger. Route by the event's cron expression and use actual time for deadlines and retention. The operations branch must not admit or dispatch work. Cron activation follows the release proofs; this source does not establish deployed CPU behavior. Measure the combined handler on Free before activation. At the pilot's weekly data volume, hourly batches exceed routine retention needs. The function returns aggregate alerts and deleted-row counts; it sends no messages.
+
+Fresh optional usage observations activate the reviewed stop thresholds: any CPU-limit termination, 50,000 daily D1 writes, 2.5 million daily D1 reads, or 350 MB database size. Earlier warnings are 25,000 writes, 1 million reads, and 250 MB. Queue estimates warn at 5,000 and pause at 7,500 daily operations. Monthly held reservations warn at USD 4; development reservations warn at USD 0.80. These include recovery accounting. Old or absent usage observations generate an explicit warning; missing telemetry is never treated as zero. Cloudflare usage ingestion remains an integration task, and local metrics do not establish account-wide headroom.
+
+For the daily read-only health job, inject the approved service-token credentials as `ACCESS_SERVICE_TOKEN_ID` and `ACCESS_SERVICE_TOKEN_SECRET`, plus `TALLYMAN_ENVIRONMENT`. Run `node scripts/ops/health.mjs`. It checks private status, exits nonzero on stale/unknown/degraded state, and prints generic categories only. It follows no login redirects, caps its response, and sends no email itself. Configure ordinary GitHub failed-workflow notifications for the already designated owner and verify delivery during deployment. The committed [health workflow](../../.github/workflows/health.yml) runs daily only when repository variable `TALLYMAN_RELEASED` is `true`; its default is inactive. A manual main-branch dispatch can check staging or production during rollout. Create a separate GitHub `monitoring` environment, restricted to main, with only those two read-only service credentials and no deployment approval requirement; it must contain no Cloudflare mutation token or provider credential. The separate Access machine policy authorizes one exact service-token identity for read access to the full private application hostname, including assets and ranking data. Release smoke needs those reads; the health script itself requests only status. Treat this credential as access to all private application data. The HTTP read API provides no mutation path. After release, an unexpected pause also fails health so a cost/quota stop reaches the owner. For an intentional long pause, either accept the expected failure notifications or set the release variable false and record when to re-enable it. Notification delivery is an unverified deployment gate until the designated owner observes an intentional failure.
+
+Private `/status` degrades at the held budget warnings and for fresh operational alerts, including missing/stale usage observations. Account-wide Cloudflare usage ingestion is not implemented here: these alerts make the coverage gap visible instead of claiming zero usage. Human account-dashboard review remains necessary until a measured usage source is integrated.
+
+## Seven-day Time Travel procedure
+
+D1 Free Time Travel can restore within the previous seven days. It does not provide independent account-loss recovery. No independent backup service or scheduled export is required. An incident does require a small **private recovery checkpoint outside the database being restored**, so restoring an older database cannot erase knowledge of reservations and paid slots. This is an incident control record, not a backup of rankings or a new storage service.
+
+Use an existing owner-controlled durable private directory. A Cloud task workspace or ephemeral CI runner alone is not a durable checkpoint destination. Retain the checkpoint on that existing private storage before invoking restoration. Its digest detects accidental changes, not a malicious replacement; protect its ownership and permissions. Do not upload it to public Actions artifacts, issues, source control, or chat. If no durable incident checkpoint can be retained, stop at pause/inspection and do not restore or resume automatically.
+
+1. Pause, wait for recent in-flight requests to settle, and capture effective monthly/development reservations, permanent slot identities, and recent/unresolved paid-intent metadata:
+
+   ```sh
+   node scripts/ops/cli.mjs recovery-prepare --environment production --checkpoint /owner-private/tallyman/incident.json --apply
+   ```
+
+   The command sets the external Worker switch false before inspection, sets a separate `RECOVERY_LOCK` Worker binding, then sets D1 recovery active. The lock contains the incident ID and checkpoint digest; it survives a database restore. All deployments/bootstrap and background collection must refuse an active lock. An absent, empty, or literal `clear` binding is inactive; any other value is active. The operations tool writes literal `clear` when completing recovery. It refuses a checkpoint while a paid request started within the previous two minutes. It does not sleep or resend a provider request. After the wait, rerun with a fresh private filename if needed. A file-write failure keeps collection stopped. A failed checkpoint capture can leave the lock in a `preparing` state. Do not clear that lock or recapture automatically: inspect the incident and recover the trusted checkpoint first; the tool intentionally refuses a second preparation under an existing lock.
+
+2. Inspect the incident privately, choose a good UTC restore timestamp within seven days, and retain the checkpoint durably. The next command is destructive. `--checkpoint-retained` attests that the owner has retained the incident record outside the database and ephemeral runner:
+
+   ```sh
+   node scripts/ops/cli.mjs recovery-restore --environment production --checkpoint /owner-private/tallyman/incident.json --timestamp 2027-01-06T00:00:00Z --checkpoint-retained --apply
+   ```
+
+   Replace the example timestamp with the reviewed incident target. The tool calls the official D1 Time Travel API once, never automatically retries an ambiguous restore, and immediately reasserts the D1 pause. D1 restoration does not restore Worker settings, so the independently verified hard stop and incident lock survive. Resume checks the external lock even if restoring D1 reverted its recovery flag to inactive. A lost response requires inspection, not blindly running restore again.
+
+3. Inspect the restored database while keeping both stops active, then install its recovery barrier:
+
+   ```sh
+   node scripts/ops/cli.mjs recovery-inspect --environment production --checkpoint /owner-private/tallyman/incident.json --apply
+   node scripts/ops/cli.mjs recovery-barrier --environment production --checkpoint /owner-private/tallyman/incident.json --apply
+   ```
+
+   The barrier step applies migration 0003 if restoring a compatible earlier schema that lacks all recovery tables. A partial/unrecognized recovery schema stops for review. It holds any lost reservation amounts in immutable recovery accounting, restores permanent business/slot blocks, preserves paid evidence (including today's distinct intents for the 245-attempt UTC-day limit), cancels old unspent work, changes unresolved started work to unknown, and advances old schedules to the next future Wednesday. Each operation is idempotent; failures leave recovery active. It does not reconstruct rankings or resubmit lost calls.
+
+4. Compare the checkpoint, available provider task/charge records, restored schema, foreign keys, budgets, and read-only dashboard samples. Old messages must either address terminal jobs or encounter the permanent paid-slot barrier. The tool checks accounting/evidence completeness and integrity; provider/account review and authenticated dashboard checks still require the owner. Record the review, without claiming an unknown result is known:
+
+   ```sh
+   node scripts/ops/cli.mjs recovery-complete --environment production --checkpoint /owner-private/tallyman/incident.json --reviewed --apply
+   ```
+
+   Completion marks preserved incident evidence as reviewed but unknown, leaves all reservations held and past slots blocked, and clears recovery-active mode. Only after that completion is read back does it set the external incident lock to `clear`. Both normal collection stops remain on. Resume separately using the correct approved phase/release command. Never reset an old job, reuse a lost calibration approval ID, delete accounting, or backfill a historic paid slot.
+
+A new recovery checkpoint includes prior recovery offsets, slots, and evidence, so repeating restoration cannot replenish development or monthly capacity. If the live database is too corrupt to capture trustworthy accounting, or the target predates the supported schema, leave the Worker hard-off. Reconstruct accounting through a reviewed incident process before any resume; the tooling does not guess a free budget.
+
+## References
+
+- [D1 Time Travel](https://developers.cloudflare.com/d1/reference/time-travel/).
+- [D1 database API](https://developers.cloudflare.com/api/resources/d1/subresources/database/).
+- [Worker settings API](https://developers.cloudflare.com/api/resources/workers/subresources/scripts/subresources/settings/).

@@ -2,7 +2,7 @@
 
 Private Google Maps geo-grid rank tracking, designed for low maintenance and Cloudflare's free tier.
 
-**Status: MVP implementation in progress.** The credential-free TypeScript Worker and React/Vite foundation is runnable locally. CI checks code, tests, contracts and builds without deploying or calling a ranking provider. The production frontend and API will share `tallyman.niobium.co.nz`; no production deployment is active yet.
+**Status: MVP implementation in progress.** The private dashboard, read API, durable collector, spending ledger and synthetic provider adapter are implemented and tested locally. CI checks source, contracts, local workerd/D1 behavior and desktop/mobile browsers. The production frontend and API will share `tallyman.niobium.co.nz`; no production deployment or live collection is active yet.
 
 Start with [the architecture](docs/design/architecture.md), then review:
 
@@ -39,6 +39,8 @@ npm run dev
 
 The local dashboard listens on `http://127.0.0.1:5173`. Bindings are local, collection starts paused and provider mode is synthetic. Local identity is accepted only on loopback. `npm run build` creates a local artifact with an explicit `fixture` mode. Production and staging builds require reviewed environment configuration; the foundation rejects those modes rather than guessing settings. No deployment command runs during install, tests or builds.
 
-Shared response types and runtime schemas come from OpenAPI. After changing the contract, run `npm run contracts:generate` and commit the generated files. The D1 migration and provider tickets add their own tests as implementation progresses.
+`seed:local` loads clearly labeled synthetic complete/partial grids into the local emulator. It cannot target a remote database. To run browser checks, install Chromium with `npx playwright install chromium` (or set `PLAYWRIGHT_CHROMIUM_PATH` to an installed binary), then run `npm run test:browser` after local migration and seeding.
+
+Shared response types and runtime schemas come from OpenAPI. After changing the contract, run `npm run contracts:generate` and commit the generated files. See [infrastructure setup](scripts/infra/README.md) for protected inputs, [release promotion](scripts/release/README.md) for CI/CD, and [owner operations](scripts/ops/README.md) for pause, retention and recovery. Deployed Free CPU, Access routing, recovery, live calibration and launch remain separate issue gates.
 
 The public repository must contain only source, synthetic test data and public business reference information. Provider credentials, Access identities, operational logs, backups and real ranking history stay outside Git.

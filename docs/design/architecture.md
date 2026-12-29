@@ -1,6 +1,6 @@
 # Architecture
 
-Status: approved baseline with owner review comments incorporated, 2026-12-29. Implementation and deployed validation remain future work.
+Status: approved baseline with owner review comments incorporated, 2026-12-29. Implementation is tracked in the linked GitHub issues; deployed validation remains a separate release gate.
 
 ## Recommendation
 

@@ -1,0 +1,75 @@
+import { createHash } from 'node:crypto';
+import { SCENARIOS, CHECKS, QUOTAS, matchesSchema } from './contract.mjs';
+export const sha256 = value => createHash('sha256').update(value).digest('hex');
+const hour = 3600000, day = 24 * hour;
+const recent = (at, now, age = 7 * day) => at <= now && at >= now - age;
+const sameSet = (items, expected) => items.length === expected.length && new Set(items).size === expected.length && expected.every(id => items.includes(id));
+const percentile = (values, p) => [...values].sort((a, b) => a - b)[Math.max(0, Math.ceil(values.length * p) - 1)];
+const statuses = () => Object.fromEntries(['schema', 'provenance', 'artifact', 'telemetry', 'cpu', 'completion', 'controls', 'headroom', 'proofs'].map(key => [key, 'failed']));
+
+export function assessScenario(scenario, deploymentIds, now) {
+  const samples = scenario.samples;
+  const complete = scenario.handler === SCENARIOS[scenario.id] && scenario.complete === true &&
+    scenario.expectedInvocations >= 100 && scenario.expectedInvocations === samples.length &&
+    scenario.to > scenario.from && scenario.to - scenario.from <= 7 * day && recent(scenario.from, now) && scenario.to <= now &&
+    samples.every(sample => deploymentIds.has(sample.versionId) && sample.at >= scenario.from && sample.at <= scenario.to);
+  const cold = scenario.cold.observedInvocations <= samples.length &&
+    (!scenario.cold.reproducible || scenario.cold.observedInvocations > 0) &&
+    (scenario.id !== 'fetch_cold_auth' || scenario.cold.observedInvocations > 0);
+  // Logs floor CPU to whole ms: 9 proves <10; 10 does not prove <=10.
+  // This is precision handling, not a voluntary p95/p99 CPU budget.
+  const cpu = samples.every(sample => Number.isInteger(sample.cpuMs) && sample.cpuMs < 10 && sample.outcome === 'ok');
+  return { complete: complete && cold, cpu, invocationCount: samples.length,
+    cpuMaxReportedMs: Math.max(...samples.map(sample => sample.cpuMs)),
+    cpuP95ReportedMs: percentile(samples.map(sample => sample.cpuMs), .95),
+    wallP95ReportedMs: percentile(samples.map(sample => sample.wallMs), .95),
+    cpuLimitFailures: samples.filter(sample => sample.outcome === 'exceededCpu').length,
+    operations: scenario.operations };
+}
+
+export function evaluate(evidence, release, { now = Date.now(), verifiedProofs = new Set(), verifiedTelemetry = new Set() } = {}) {
+  const checks = statuses(), advisories = [], detail = { scenarios: {}, failures: [] };
+  const finish = () => ({ public: { gate: 'deployed_cloudflare_free', status: Object.values(checks).every(status => status === 'passed') ? 'passed' : 'failed', checks, advisories }, private: detail });
+  if (!matchesSchema(evidence)) { detail.failures.push('invalid_evidence_schema'); return finish(); }
+  checks.schema = 'passed';
+  checks.provenance = evidence.origin === 'deployed_cloudflare' && evidence.freePlanConfirmed && recent(evidence.capturedAt, now) ? 'passed' : 'failed';
+  const { artifactDigest, ...unsigned } = release ?? {};
+  checks.artifact = release?.schemaVersion === 1 && artifactDigest === sha256(JSON.stringify(unsigned)) &&
+    ['commit', 'artifactDigest', 'bytesDigest'].every(key => release[key] === evidence.artifact[key]) &&
+    evidence.deployments.every(deployment => deployment.artifactDigest === artifactDigest && deployment.bytesDigest === release.bytesDigest) &&
+    new Set(evidence.deployments.map(deployment => deployment.versionId)).size === evidence.deployments.length ? 'passed' : 'failed';
+  const ids = new Set(evidence.deployments.map(deployment => deployment.versionId));
+  const samples = evidence.scenarios.flatMap(scenario => scenario.samples);
+  for (const scenario of evidence.scenarios) {
+    const result = assessScenario(scenario, ids, now); detail.scenarios[scenario.id] = result;
+    if (scenario.id === 'fetch_max_grid' && result.wallP95ReportedMs > 5000) advisories.push('http_api_p95_over_5_seconds');
+  }
+  checks.telemetry = evidence.telemetry.invocationLogs && evidence.telemetry.samplingRate === 1 &&
+    sameSet(evidence.scenarios.map(s => s.id), Object.keys(SCENARIOS)) &&
+    evidence.scenarios.every(scenario => verifiedTelemetry.has(scenario.rawProofSha256)) &&
+    new Set(samples.map(sample => sample.id)).size === samples.length &&
+    Object.values(detail.scenarios).every(result => result.complete) ? 'passed' : 'failed';
+  checks.cpu = Object.values(detail.scenarios).every(result => result.cpu) ? 'passed' : 'failed';
+  const run = evidence.syntheticRun;
+  checks.completion = run.planned === 245 && run.completed === 245 && run.failed === 0 && run.unknown === 0 &&
+    run.duplicateAttempts === 0 && run.externalProviderCalls === 0 && run.maxDispatchBatch === 25 &&
+    run.maxQueueBatch === 1 && run.maxQueueConcurrency >= 1 && run.maxQueueConcurrency <= 2 ? 'passed' : 'failed';
+  checks.controls = sameSet(evidence.checks.map(check => check.id), CHECKS) && evidence.checks.every(check => check.result === 'passed' && recent(check.observedAt, now)) ? 'passed' : 'failed';
+  checks.headroom = sameSet(evidence.quotas.map(quota => quota.id), Object.keys(QUOTAS)) &&
+    evidence.forecast.queueRetryRepairMultiplier >= 10 && evidence.forecast.plannedJobs === 245 &&
+    evidence.quotas.every(quota => {
+      const expected = QUOTAS[quota.id];
+      return quota.scope === expected.scope && recent(quota.observedAt, now, hour) && quota.windowEnd <= quota.observedAt &&
+        quota.windowEnd >= quota.observedAt - hour && quota.windowStart <= quota.windowEnd &&
+        (!expected.daily || quota.windowStart === Math.floor(now / day) * day) &&
+        quota.used + quota.plannedAdditional < expected.limit &&
+        (!quota.id.endsWith('queue_operations') || quota.plannedAdditional >= 245 * 3 * evidence.forecast.queueRetryRepairMultiplier);
+    }) ? 'passed' : 'failed';
+  const references = [];
+  function refs(value) { if (!value || typeof value !== 'object') return; for (const [key, item] of Object.entries(value)) { if (key.endsWith('ProofSha256') || key === 'proofSha256') references.push(item); else if (key !== 'proofs') refs(item); } }
+  refs(evidence);
+  checks.proofs = sameSet(evidence.proofs.map(proof => proof.sha256), [...new Set(references)]) &&
+    evidence.proofs.every(proof => proof.file === `proofs/${proof.sha256}.json` && verifiedProofs.has(proof.sha256)) ? 'passed' : 'failed';
+  for (const [key, status] of Object.entries(checks)) if (status !== 'passed') detail.failures.push(`${key}_not_established`);
+  return finish();
+}

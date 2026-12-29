@@ -1,6 +1,6 @@
 # Infrastructure, delivery, and operations
 
-Status: approved baseline; implementation pending. The owner has confirmed Free-plan eligibility, the selected business identity and settings, opening hours, provider terms, 13-month retention, and alert ownership. These decisions do not need to be requested again. No Cloudflare resources, provider requests, production secrets, or deployment workflows have been activated by this design package. The repository's design validation workflow checks documents and contracts only. Runtime scripts and deployment automation described below are implementation requirements.
+Status: approved baseline; implementation in progress. The owner has confirmed Free-plan eligibility, the selected business identity and settings, opening hours, provider terms, 13-month retention, and alert ownership. These decisions do not need to be requested again. No Cloudflare resources, provider requests, production secrets, or deployment workflows have been activated by this design package. The repository now has application CI, local runtime/browser checks and an explicit infrastructure workflow. See the README and linked issue evidence for implemented scripts; deployed gates and live activation remain pending.
 
 Read this with [the architecture](architecture.md), [detailed design](detailed-design.md), [cost model](cost-model.md), and [implementation plan](implementation-plan.md). Limits and product behavior were checked against official documentation on 2026-12-29; recheck them before provisioning.
 
@@ -49,9 +49,9 @@ The Worker validates `Cf-Access-Jwt-Assertion` using a maintained JWT library, a
 |---|---|
 | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_ZONE_ID` | Protected GitHub environment secrets; never public configuration, issues, or logs |
 | `CLOUDFLARE_API_TOKEN` | Protected environment secret for trusted release/infrastructure jobs, with necessary account/zone-scoped permissions |
-| `TALLYMAN_ACCESS_EMAILS` | Protected environment secret containing exactly the approved owner identity; used only for Access policy reconciliation |
-| `DATAFORSEO_LOGIN`, `DATAFORSEO_PASSWORD` | Supplied through the protected production GitHub environment when needed; a restricted trusted job synchronizes them to production Worker secret bindings |
-| Access service-token credentials | Protected environment secrets for narrow read-only smoke/health checks if implemented; never browser code |
+| `TALLYMAN_ACCESS_EMAILS` | Protected environment secret containing exactly the approved owner identity; used for Access reconciliation and exact-policy deployment verification |
+| `DATAFORSEO_APIKEY_BASE64` | Owner-supplied Base64 `login:password` credential; a restricted trusted job synchronizes it to the production Worker only after the deployed checks pass and bounded calibration is ready |
+| `ACCESS_SERVICE_TOKEN_ID`, `ACCESS_SERVICE_TOKEN_SECRET` | Protected credentials for the exact machine identity used by read-only release and health checks; never browser code. The ID is its client ID, not its resource UUID |
 | Database/queue IDs, Access issuer and audience, hostname | Reviewed environment manifest, excluding private account and zone identifiers |
 
 The provider secret-sync job runs only from the trusted release commit, after the production environment gate, and passes secrets directly to the Worker secret API. That protected environment may host the bounded development calibration before launch; the spending phase remains `development` and the weekly schedule remains absent until release. Disable shell tracing, mask values, and do not echo command arguments or raw responses. The build job never receives provider credentials. Do not place them in frontend variables, bundles, artifacts, caches, logs, staging, or fixtures. Supply them once when implementation reaches that step; this design update does not require another credential request. Rotate credentials through the same protected sync path.

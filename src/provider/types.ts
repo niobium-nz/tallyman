@@ -13,10 +13,10 @@ export interface ProviderJob {
   reservationMicrousd: number;
 }
 
-export interface ProviderCredentials {
+export type ProviderCredentials = {
   login: string;
   password: string;
-}
+} | { apiKeyBase64: string };
 
 export type ProviderErrorCode =
   | 'invalid_request'

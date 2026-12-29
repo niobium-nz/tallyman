@@ -24,16 +24,23 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write # Only validated resource ownership manifests are written.
+      actions: read # Verify environment protection before applying mutations.
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: main
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f
         with:
           node-version-file: .node-version
       - name: Validate infrastructure tooling
         run: node --test tests/infra/*.test.mjs
+      - name: Verify environment protection before applying changes
+        if: inputs.apply
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_ENVIRONMENT: ${{ inputs.environment }}
+        run: node scripts/release/protection.mjs
       - name: Reconcile approved Free infrastructure
         env:
           TARGET_ENVIRONMENT: ${{ inputs.environment }}

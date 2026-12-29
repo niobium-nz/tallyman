@@ -140,9 +140,15 @@ async function grid(db: D1Database, scanId: string, query: URLSearchParams, cuto
 }
 async function status(db: D1Database, env: Env, now: number): Promise<Response> {
   const seconds = Math.floor(now / 1000);
+  const monthParts = Object.fromEntries(new Intl.DateTimeFormat('en-NZ', { timeZone: 'Pacific/Auckland', year: 'numeric', month: '2-digit' }).formatToParts(new Date(now)).map(part => [part.type, part.value]));
+  const budgetMonth = `${monthParts.year}-${monthParts.month}`;
   const row = await db.prepare(`SELECT c.scans_paused,
+    (SELECT active FROM recovery_control WHERE id=1) AS recovery_active,
+    COALESCE((SELECT SUM(reserved_microusd) FROM scans WHERE budget_month=?),0)+COALESCE((SELECT SUM(amount_microusd) FROM recovery_reservations WHERE kind='month' AND group_key=?),0) AS monthly_reserved,
+    COALESCE((SELECT SUM(reserved_microusd) FROM scans WHERE spend_phase='development'),0)+COALESCE((SELECT SUM(amount_microusd) FROM recovery_reservations WHERE kind='phase' AND group_key='development'),0) AS development_reserved,
+    (SELECT COUNT(*) FROM audit_events a,json_each(a.details_json,'$.alerts') alerts WHERE a.id='operations-latest' AND a.created_at>=? AND json_extract(alerts.value,'$.severity') IN ('warning','stop')) AS operation_alerts,
     (SELECT created_at FROM audit_events WHERE subject_id='dispatcher' AND event_type='dispatcher_heartbeat' ORDER BY created_at DESC LIMIT 1) AS heartbeat,
-    (SELECT COUNT(*) FROM jobs WHERE state='unknown') AS unknown_jobs,
+    (SELECT COUNT(*) FROM (SELECT id FROM jobs WHERE state='unknown' UNION SELECT job_id FROM recovery_evidence WHERE review_state='unreviewed')) AS unknown_jobs,
     (SELECT COUNT(*) FROM scans WHERE state IN ('planned','running')) AS unfinished,
     (SELECT COUNT(*) FROM scans WHERE state IN ('planned','running') AND scheduled_at<?) AS overdue,
     (SELECT COUNT(*) FROM schedules) AS scheduled_businesses,
@@ -151,15 +157,15 @@ async function status(db: D1Database, env: Env, now: number): Promise<Response> 
       OR (NOT EXISTS(SELECT 1 FROM scans s WHERE s.business_id=b.id AND s.state='complete') AND (
         EXISTS(SELECT 1 FROM schedules q WHERE q.business_id=b.id AND q.next_due_at<?)
         OR EXISTS(SELECT 1 FROM scans s WHERE s.business_id=b.id AND s.scheduled_at<?))))) AS stale_businesses,
-    (SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN ('scan_no_delete','job_initial_state','protect_development_ceiling')) AS schema_guards
-    FROM operational_control c WHERE c.id=1`).bind(seconds - 21600, seconds, seconds - 8 * 86400, seconds - 86400, seconds - 86400)
-    .first<{ scans_paused: number; heartbeat: number | null; unknown_jobs: number; unfinished: number; overdue: number; scheduled_businesses: number; stale_businesses: number; schema_guards: number }>();
-  if (!row || row.schema_guards !== 3 || !['true', 'false'].includes(env.SCANS_ENABLED)) throw new UnavailableError();
-  const scansEnabled = env.SCANS_ENABLED === 'true' && row.scans_paused === 0;
+    (SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN ('scan_no_delete','job_initial_state','protect_development_ceiling','recovery_scan_guard','recovery_paid_intent_guard')) AS schema_guards
+    FROM operational_control c WHERE c.id=1`).bind(budgetMonth, budgetMonth, seconds - 7200, seconds - 21600, seconds, seconds - 8 * 86400, seconds - 86400, seconds - 86400)
+    .first<{ scans_paused: number; recovery_active: number; monthly_reserved: number; development_reserved: number; operation_alerts: number; heartbeat: number | null; unknown_jobs: number; unfinished: number; overdue: number; scheduled_businesses: number; stale_businesses: number; schema_guards: number }>();
+  if (!row || row.schema_guards !== 5 || !['true', 'false'].includes(env.SCANS_ENABLED)) throw new UnavailableError();
+  const scansEnabled = env.SCANS_ENABLED === 'true' && row.scans_paused === 0 && row.recovery_active === 0;
   const heartbeatStale = row.scheduled_businesses > 0 && (row.heartbeat === null || row.heartbeat < seconds - 3600);
-  const degraded = row.unknown_jobs > 0 || row.stale_businesses > 0 || row.overdue > 0 || heartbeatStale;
+  const degraded = row.unknown_jobs > 0 || row.stale_businesses > 0 || row.overdue > 0 || heartbeatStale || row.monthly_reserved >= 4_000_000 || row.development_reserved >= 800_000 || row.operation_alerts > 0;
   const response: Status = { service: !scansEnabled ? 'paused' : degraded ? 'degraded' : 'healthy',
-    applicationVersion: env.APPLICATION_VERSION, schemaVersion: '2', scansEnabled, lastDispatcherAt: optionalIso(row.heartbeat),
+    applicationVersion: env.APPLICATION_VERSION, schemaVersion: '3', scansEnabled, lastDispatcherAt: optionalIso(row.heartbeat),
     staleBusinesses: row.stale_businesses, unknownJobs: row.unknown_jobs, unfinishedScans: row.unfinished, checkedAt: new Date(now).toISOString() };
   if (!validateContract('Status', response)) throw new UnavailableError();
   return json(response);

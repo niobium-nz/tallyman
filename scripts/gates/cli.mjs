@@ -1,0 +1,52 @@
+#!/usr/bin/env node
+import { dirname, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { readFile } from 'node:fs/promises';
+import { verifyArtifact } from '../release/artifact.mjs';
+import { evaluate, sha256 } from './evaluate.mjs';
+import { matchesSchema } from './contract.mjs';
+import { verifyCapturedScenario } from './collect.mjs';
+import { gateError, readPrivateJSON, writePrivateJSON } from './private-files.mjs';
+
+export function argumentsFor(argv) {
+  const result = {};
+  for (let index = 0; index < argv.length; index += 2) {
+    const key = argv[index];
+    if (!['--evidence', '--artifact-dir', '--lockfile', '--commit', '--private-report'].includes(key) || Object.hasOwn(result, key) || !argv[index + 1] || argv[index + 1].startsWith('--')) gateError('invalid_arguments');
+    result[key] = argv[index + 1];
+  }
+  if (!['--evidence', '--artifact-dir', '--lockfile', '--commit'].every(key => result[key]) || !/^[a-f0-9]{40}$/.test(result['--commit'])) gateError('invalid_arguments');
+  return result;
+}
+export async function main(argv = process.argv.slice(2)) {
+  const args = argumentsFor(argv), input = await readPrivateJSON(args['--evidence']);
+  const releasePath = resolve(args['--artifact-dir'], 'release.json');
+  const identity = JSON.parse(await readFile(releasePath, 'utf8'));
+  // Verify every sealed build/migration byte, not merely a user-supplied digest string.
+  const release = await verifyArtifact({ artifactDir: args['--artifact-dir'], lockfile: args['--lockfile'],
+    context: { commit: args['--commit'], runId: identity.runId, runAttempt: identity.runAttempt } });
+  const verifiedProofs = new Set(), verifiedTelemetry = new Set(), proofValues = new Map();
+  if (matchesSchema(input.value)) {
+    for (const proof of input.value.proofs) {
+      const file = await readPrivateJSON(resolve(dirname(input.path), proof.file));
+      if (sha256(file.bytes) !== proof.sha256) gateError('proof_digest_mismatch');
+      verifiedProofs.add(proof.sha256);
+      proofValues.set(proof.sha256, file.value);
+    }
+    for (const scenario of input.value.scenarios) {
+      verifyCapturedScenario(proofValues.get(scenario.rawProofSha256), scenario);
+      verifiedTelemetry.add(scenario.rawProofSha256);
+    }
+  }
+  const report = evaluate(input.value, release, { verifiedProofs, verifiedTelemetry });
+  if (args['--private-report']) await writePrivateJSON(args['--private-report'], report);
+  console.log(JSON.stringify(report.public));
+  return report.public.status === 'passed' ? 0 : 1;
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  main().then(code => { process.exitCode = code; }).catch(() => {
+    // No exception text, paths, identity, artifact digest or raw response reaches public output.
+    console.log(JSON.stringify({ gate: 'deployed_cloudflare_free', status: 'failed', checks: { inputs: 'failed' }, advisories: [] }));
+    process.exitCode = 1;
+  });
+}

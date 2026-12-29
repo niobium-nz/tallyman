@@ -40,6 +40,9 @@ jobs:
       - run: npm test
       - run: npm run test:runtime
       - run: npm run test:infra
+      - run: npm run test:ops
+      - run: npm run test:release
+      - run: npm run test:gates
       - run: npm run build
       - run: npx playwright install --with-deps chromium
       - run: npm run db:local

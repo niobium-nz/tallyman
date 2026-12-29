@@ -1,7 +1,7 @@
 import { TallymanRepository, type StoredOutcome } from '../db/repository';
-import { buildLiveTask, collectLive, createFixtureTransport, type ProviderJob, type ProviderResult } from '../provider';
+import { buildLiveTask, collectLive, createFixtureTransport, credentialsValid, type ProviderCredentials, type ProviderJob, type ProviderResult } from '../provider';
 import { reserveDeliveryOperations } from './dispatcher';
-import { validateEnvironment, type Env, type JobMessage } from './env';
+import { recoveryLocked, validateEnvironment, type Env, type JobMessage } from './env';
 
 export interface ConsumerOptions {
   now?: () => number;
@@ -37,6 +37,10 @@ function storedOutcome(result: ProviderResult): StoredOutcome {
 /** One provider operation maximum per invocation, even if queue settings drift. */
 export async function consumeBatch(batch: MessageBatch<JobMessage>, env: Env, options: ConsumerOptions = {}): Promise<void> {
   validateEnvironment(env);
+  if (recoveryLocked(env)) {
+    for (const message of batch.messages) message.ack();
+    return;
+  }
   const clock = options.now ?? (() => Math.floor(Date.now() / 1000));
   const repository = options.repository ?? new TallymanRepository(env.DB);
   const [message, ...extra] = batch.messages;
@@ -65,7 +69,11 @@ export async function consumeBatch(batch: MessageBatch<JobMessage>, env: Env, op
       reservationMicrousd: input.config.limits.reservationPerJobMicrousd,
     };
     buildLiveTask(job); // Validate before the irreversible paid-intent boundary.
-    if (env.PROVIDER_MODE === 'live' && (!env.DATAFORSEO_LOGIN || !env.DATAFORSEO_PASSWORD)) {
+    const credentials: ProviderCredentials = env.PROVIDER_MODE === 'fixture'
+      ? { login: 'synthetic-fixture', password: 'synthetic-fixture-only' }
+      : env.DATAFORSEO_APIKEY_BASE64 ? { apiKeyBase64: env.DATAFORSEO_APIKEY_BASE64 }
+      : { login: env.DATAFORSEO_LOGIN ?? '', password: env.DATAFORSEO_PASSWORD ?? '' };
+    if (!credentialsValid(credentials)) {
       await repository.setPaused(true, 'Provider credentials unavailable', clock()); message.ack(); return;
     }
     await repository.db.prepare("UPDATE scans SET state='running' WHERE id=? AND state='planned'").bind(body.scanId).run();
@@ -74,10 +82,8 @@ export async function consumeBatch(batch: MessageBatch<JobMessage>, env: Env, op
     let result: ProviderResult;
     try {
       result = options.collect ? await options.collect(job) : await collectLive(job, {
-        credentials: env.PROVIDER_MODE === 'fixture'
-          ? { login: 'synthetic-fixture', password: 'synthetic-fixture-only' }
-          : { login: env.DATAFORSEO_LOGIN!, password: env.DATAFORSEO_PASSWORD! },
-        ...(env.PROVIDER_MODE === 'fixture' ? { fetch: createFixtureTransport(job) } : {}),
+        credentials,
+        ...(env.PROVIDER_MODE === 'fixture' ? { fetch: createFixtureTransport(job, env.FIXTURE_SCENARIO) } : {}),
         maxResponseBytes: input.config.limits.maxProviderResponseBytes,
         timeoutMs: input.config.limits.providerTimeoutSeconds * 1000,
       });

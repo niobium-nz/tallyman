@@ -1,0 +1,576 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Private deployed Cloudflare Free validation evidence",
+  "type": "object",
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "origin": {
+      "type": "string",
+      "enum": [
+        "deployed_cloudflare",
+        "synthetic_test"
+      ]
+    },
+    "capturedAt": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "environment": {
+      "type": "string",
+      "enum": [
+        "staging"
+      ]
+    },
+    "freePlanConfirmed": {
+      "type": "boolean"
+    },
+    "artifact": {
+      "type": "object",
+      "properties": {
+        "commit": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{40}$"
+        },
+        "artifactDigest": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "bytesDigest": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      },
+      "required": [
+        "commit",
+        "artifactDigest",
+        "bytesDigest"
+      ],
+      "additionalProperties": false
+    },
+    "deployments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "versionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "artifactDigest": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "bytesDigest": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "readbackProofSha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          }
+        },
+        "required": [
+          "versionId",
+          "artifactDigest",
+          "bytesDigest",
+          "readbackProofSha256"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 1,
+      "maxItems": 20
+    },
+    "telemetry": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string",
+          "enum": [
+            "cloudflare_workers_logs"
+          ]
+        },
+        "samplingRate": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "invocationLogs": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "source",
+        "samplingRate",
+        "invocationLogs"
+      ],
+      "additionalProperties": false
+    },
+    "scenarios": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "enum": [
+              "fetch_cold_auth",
+              "fetch_protected_assets",
+              "fetch_max_grid",
+              "scheduled_dispatch_25",
+              "scheduled_repair_25",
+              "scheduled_operations",
+              "queue_results_100",
+              "queue_near_limit",
+              "queue_over_limit"
+            ]
+          },
+          "handler": {
+            "type": "string",
+            "enum": [
+              "fetch",
+              "scheduled",
+              "queue"
+            ]
+          },
+          "from": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "to": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "expectedInvocations": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "complete": {
+            "type": "boolean"
+          },
+          "rawProofSha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "workloadProofSha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "cpuPrecision": {
+            "type": "string",
+            "enum": [
+              "floor-ms"
+            ]
+          },
+          "cold": {
+            "type": "object",
+            "properties": {
+              "reproducible": {
+                "type": "boolean"
+              },
+              "observedInvocations": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "proofSha256": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              }
+            },
+            "required": [
+              "reproducible",
+              "observedInvocations",
+              "proofSha256"
+            ],
+            "additionalProperties": false
+          },
+          "operations": {
+            "type": "object",
+            "properties": {
+              "source": {
+                "type": "string",
+                "enum": [
+                  "cloudflare_d1_meta_and_queue_usage"
+                ]
+              },
+              "d1RowsRead": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "d1RowsWritten": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "queueOperations": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "proofSha256": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              }
+            },
+            "required": [
+              "source",
+              "d1RowsRead",
+              "d1RowsWritten",
+              "queueOperations",
+              "proofSha256"
+            ],
+            "additionalProperties": false
+          },
+          "samples": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                },
+                "versionId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "at": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "cpuMs": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "wallMs": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "outcome": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                }
+              },
+              "required": [
+                "id",
+                "versionId",
+                "at",
+                "cpuMs",
+                "wallMs",
+                "outcome"
+              ],
+              "additionalProperties": false
+            },
+            "minItems": 1,
+            "maxItems": 2000
+          }
+        },
+        "required": [
+          "id",
+          "handler",
+          "from",
+          "to",
+          "expectedInvocations",
+          "complete",
+          "rawProofSha256",
+          "workloadProofSha256",
+          "cpuPrecision",
+          "cold",
+          "operations",
+          "samples"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 1,
+      "maxItems": 9
+    },
+    "syntheticRun": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string",
+          "enum": [
+            "fixture"
+          ]
+        },
+        "proofSha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "planned": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "completed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "failed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "unknown": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "duplicateAttempts": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "externalProviderCalls": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "maxDispatchBatch": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "maxQueueBatch": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "maxQueueConcurrency": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "source",
+        "proofSha256",
+        "planned",
+        "completed",
+        "failed",
+        "unknown",
+        "duplicateAttempts",
+        "externalProviderCalls",
+        "maxDispatchBatch",
+        "maxQueueBatch",
+        "maxQueueConcurrency"
+      ],
+      "additionalProperties": false
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "enum": [
+              "owner_frontend_api",
+              "machine_read_only",
+              "anonymous_denied",
+              "expired_wrong_issuer_audience_denied",
+              "header_only_identity_denied",
+              "jwks_failure_denied",
+              "static_assets_protected",
+              "workers_dev_and_previews_denied",
+              "exact_access_policies",
+              "environment_isolation",
+              "hard_switch_and_d1_pause",
+              "recovery_lock_survives_restore",
+              "restored_jobs_no_paid_replay",
+              "restored_daily_and_budget_caps",
+              "rollback_preserves_recovery_lock"
+            ]
+          },
+          "result": {
+            "type": "string",
+            "enum": [
+              "passed",
+              "failed",
+              "unknown"
+            ]
+          },
+          "observedAt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "proofSha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          }
+        },
+        "required": [
+          "id",
+          "result",
+          "observedAt",
+          "proofSha256"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 1,
+      "maxItems": 15
+    },
+    "quotas": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "enum": [
+              "account_requests",
+              "account_queue_operations",
+              "account_d1_rows_read",
+              "account_d1_rows_written",
+              "account_log_bytes",
+              "account_d1_bytes",
+              "account_d1_databases",
+              "account_access_seats",
+              "application_queue_operations",
+              "application_d1_rows_read",
+              "application_d1_rows_written",
+              "database_bytes"
+            ]
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "account",
+              "application",
+              "database"
+            ]
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "cloudflare"
+            ]
+          },
+          "observedAt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "windowStart": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "windowEnd": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "used": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "plannedAdditional": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "proofSha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          }
+        },
+        "required": [
+          "id",
+          "scope",
+          "source",
+          "observedAt",
+          "windowStart",
+          "windowEnd",
+          "used",
+          "plannedAdditional",
+          "proofSha256"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 1,
+      "maxItems": 12
+    },
+    "forecast": {
+      "type": "object",
+      "properties": {
+        "queueRetryRepairMultiplier": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "plannedJobs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "proofSha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      },
+      "required": [
+        "queueRetryRepairMultiplier",
+        "plannedJobs",
+        "proofSha256"
+      ],
+      "additionalProperties": false
+    },
+    "proofs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "sha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "file": {
+            "type": "string",
+            "pattern": "^proofs/[a-f0-9]{64}\\.json$"
+          }
+        },
+        "required": [
+          "sha256",
+          "file"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 1,
+      "maxItems": 100
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "origin",
+    "capturedAt",
+    "environment",
+    "freePlanConfirmed",
+    "artifact",
+    "deployments",
+    "telemetry",
+    "scenarios",
+    "syntheticRun",
+    "checks",
+    "quotas",
+    "forecast",
+    "proofs"
+  ],
+  "additionalProperties": false
+}

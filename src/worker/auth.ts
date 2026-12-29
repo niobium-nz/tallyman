@@ -15,8 +15,12 @@ export async function authenticate(request: Request, env: Env, testKey?: JWTVeri
     }
     const { payload } = await jwtVerify(token, key, {
       issuer: env.ACCESS_ISSUER, audience: env.ACCESS_AUDIENCE, algorithms: ['RS256'],
-      requiredClaims: ['exp', 'iat', 'sub'], clockTolerance: 5,
+      requiredClaims: ['exp', 'iat', 'sub', 'type'], clockTolerance: 5,
     });
-    return typeof payload.sub === 'string' && payload.sub.length > 0;
+    if (payload.type !== 'app') return false;
+    // Cloudflare service-token assertions intentionally have an empty sub.
+    // The fixed application audience's exact-token policy grants machine access.
+    return typeof payload.sub === 'string' && (payload.sub.length > 0 ||
+      typeof payload.common_name === 'string' && /^[A-Za-z0-9_-]{1,240}\.access$/.test(payload.common_name));
   } catch { return false; }
 }

@@ -5,7 +5,7 @@ import { consumeBatch } from '../../src/worker/consumer';
 import { DAILY_QUEUE_ENVELOPE, dispatchPending } from '../../src/worker/dispatcher';
 import type { Env, JobMessage } from '../../src/worker/env';
 import { maintainCollector } from '../../src/worker/maintenance';
-import { nextWeeklySlot, runScheduled } from '../../src/worker/scheduler';
+import { nextWeeklySlot, OPERATIONS_CRON, runCron, runScheduled } from '../../src/worker/scheduler';
 import { configFixture } from '../db/fixtures';
 import { SqliteD1 } from '../db/sqlite-d1';
 
@@ -45,6 +45,17 @@ function delivery(body: JobMessage) {
 }
 
 describe('Auckland scheduling', () => {
+  it('runs hourly retention without admitting due scans or publishing jobs', async () => {
+    const { db, env, sendBatch } = await setup();
+    await runCron(OPERATIONS_CRON, env, { now: NOW });
+    expect(db.sqlite.prepare('SELECT COUNT(*) AS n FROM scans').get()?.n).toBe(0);
+    expect(sendBatch).not.toHaveBeenCalled();
+    expect(db.sqlite.prepare("SELECT event_type FROM audit_events WHERE id='operations-latest'").get()?.event_type).toBe('operation_observation');
+    const before = db.sqlite.prepare('SELECT total_changes() AS n').get()?.n;
+    await runCron(OPERATIONS_CRON, { ...env, SCANS_ENABLED: 'false', RECOVERY_LOCK: 'incident' }, { now: NOW + 3600 });
+    expect(db.sqlite.prepare('SELECT total_changes() AS n').get()?.n).toBe(before);
+  });
+
   it.each([
     ['2027-01-05T22:59:59Z', '2027-01-06', '2027-01-05T23:00:00Z'],
     ['2027-07-06T23:59:59Z', '2027-07-07', '2027-07-07T00:00:00Z'],
@@ -88,6 +99,16 @@ describe('Auckland scheduling', () => {
 });
 
 describe('bounded durable queue delivery', () => {
+  it('freezes background database writes while external recovery is locked', async () => {
+    const { db, env } = await setup(1);
+    const recovering = { ...env, SCANS_ENABLED: 'false', RECOVERY_LOCK: 'incident:checkpoint' };
+    const before = db.sqlite.prepare('SELECT COUNT(*) AS n FROM audit_events').get()?.n;
+    expect(await runScheduled(recovering, { now: NOW })).toEqual({ admission: 'recovery_locked', published: 0 });
+    const event = delivery({ version: 1, jobId: 'fixture-job', scanId: 'fixture-scan' });
+    await consumeBatch(event.batch, recovering);
+    expect(event.message.ack).toHaveBeenCalledOnce();
+    expect(db.sqlite.prepare('SELECT COUNT(*) AS n FROM audit_events').get()?.n).toBe(before);
+  });
   it('serializes concurrent publication intents and permits at most three repair copies', async () => {
     const { db, env, repository, queued } = await setup(1);
     await runScheduled({ ...env, JOBS: { sendBatch: vi.fn() } as unknown as Queue<JobMessage> }, { now: NOW });

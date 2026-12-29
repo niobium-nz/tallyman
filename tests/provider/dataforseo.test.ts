@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  buildLiveTask, collectFixture, collectLive, LIVE_ENDPOINT, MAX_RESPONSE_BYTES,
+  buildLiveTask, collectFixture, collectLive, createFixtureTransport, LIVE_ENDPOINT, MAX_RESPONSE_BYTES,
   parseLiveResponse, PROVIDER_TIMEOUT_MS,
 } from '../../src/provider';
 import type { ProviderJob } from '../../src/provider';
@@ -210,6 +210,20 @@ describe('provider response and provenance', () => {
 });
 
 describe('bounded one-shot transport', () => {
+  it('uses the supplied Base64 login/password without re-encoding it', async () => {
+    const apiKeyBase64 = btoa('fixture-login:fixture:password');
+    const fetch = transport(new Response(JSON.stringify(document([organic(1, job.target.value)]))));
+    expect(await collectLive(job, { credentials: { apiKeyBase64 }, fetch })).toMatchObject({ outcome: 'ranked', rank: 1 });
+    expect(new Headers(fetch.mock.calls[0]![1]!.headers).get('Authorization')).toBe(`Basic ${apiKeyBase64}`);
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it.each(['', 'not base64', btoa('no-separator'), btoa(':password'), btoa('login:'), btoa('login:password\n')])('rejects malformed encoded credentials without transport', async (apiKeyBase64) => {
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    expect(await collectLive(job, { credentials: { apiKeyBase64 }, fetch })).toMatchObject({ errorCode: 'invalid_credentials', pauseCollection: true });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it('uses one fixed endpoint and one task, with redirects disabled', async () => {
     const fetch = transport(new Response(JSON.stringify(document([organic(1, job.target.value)]))));
     const result = await collectLive(job, { credentials, fetch });
@@ -306,6 +320,11 @@ describe('fixture adapter', () => {
     expect(await collectFixture(job, 'provider_error')).toMatchObject({ errorCode: 'provider_error', pauseCollection: true });
     expect(await collectFixture(job, 'malformed')).toMatchObject({ errorCode: 'invalid_response' });
     expect(await collectFixture(job, 'oversized')).toMatchObject({ errorCode: 'response_too_large' });
+    const near = await createFixtureTransport(job, 'near_limit')(LIVE_ENDPOINT, { method: 'POST' });
+    const nearBytes = (await near.arrayBuffer()).byteLength;
+    expect(nearBytes).toBeGreaterThan(MAX_RESPONSE_BYTES - 128);
+    expect(nearBytes).toBeLessThanOrEqual(MAX_RESPONSE_BYTES);
+    expect(await collectFixture(job, 'near_limit')).toMatchObject({ state: 'succeeded', outcome: 'ranked', rank: 7 });
     expect(network).not.toHaveBeenCalled();
   });
 });

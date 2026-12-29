@@ -11,12 +11,17 @@ beforeAll(async () => {
   key = createLocalJWKSet({ keys: [{ ...await exportJWK(pair.publicKey), kid: 'fixture-key', alg: 'RS256', use: 'sig' }] });
 });
 async function token(overrides: { issuer?: string; audience?: string; expiration?: number } = {}) {
-  return new SignJWT({}).setProtectedHeader({ alg: 'RS256', kid: 'fixture-key' }).setSubject('synthetic-user')
+  return new SignJWT({ type: 'app' }).setProtectedHeader({ alg: 'RS256', kid: 'fixture-key' }).setSubject('synthetic-user')
     .setIssuer(overrides.issuer ?? issuer).setAudience(overrides.audience ?? 'fixture-audience')
     .setIssuedAt().setExpirationTime(overrides.expiration ?? Math.floor(Date.now() / 1000) + 300).sign(privateKey);
 }
 const request = (jwt: string) => new Request('https://tallyman.niobium.co.nz/api/v1/status', { headers: { 'Cf-Access-Jwt-Assertion': jwt } });
 describe('maintained Access JWT verification', () => {
+  it('accepts the documented service assertion with an empty subject', async () => {
+    const jwt = await new SignJWT({ type: 'app', common_name: 'synthetic-client.access' }).setProtectedHeader({ alg: 'RS256', kid: 'fixture-key' })
+      .setSubject('').setIssuer(issuer).setAudience('fixture-audience').setIssuedAt().setExpirationTime('5m').sign(privateKey);
+    expect(await authenticate(request(jwt), env, key)).toBe(true);
+  });
   it('accepts a valid fixed-issuer and fixed-audience assertion', async () => {
     expect(await authenticate(request(await token()), env, key)).toBe(true);
   });

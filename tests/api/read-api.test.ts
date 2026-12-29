@@ -122,9 +122,26 @@ describe('read-only MVP API', () => {
     db.sqlite.prepare('INSERT INTO audit_events VALUES (?,?,?,?,?)').run('heartbeat', 'dispatcher_heartbeat', 'dispatcher', SECOND, '{}');
     const response = await readApi(request('/api/v1/status'), env, NOW + 2000); const body = await response.json();
     expect(response.status).toBe(200); expect(validateContract('Status', body)).toBe(true);
-    expect(body).toMatchObject({ service: 'degraded', unknownJobs: 1, scansEnabled: true, lastDispatcherAt: new Date(NOW).toISOString(), schemaVersion: '2' });
+    expect(body).toMatchObject({ service: 'degraded', unknownJobs: 1, scansEnabled: true, lastDispatcherAt: new Date(NOW).toISOString(), schemaVersion: '3' });
     await repository.setPaused(true, 'Pause', SECOND);
     expect(await (await readApi(request('/api/v1/status'), env, NOW + 9 * 86400000)).json()).toMatchObject({ service: 'paused', staleBusinesses: 1, scansEnabled: false });
+  });
+  it('degrades for held budget warnings, fresh operational warnings and unresolved recovery evidence', async () => {
+    const { db, env } = await fixture();
+    const read = async () => (await readApi(request('/api/v1/status'), env, NOW)).json();
+    expect(await read()).toMatchObject({ service: 'healthy', unknownJobs: 0 });
+    db.sqlite.prepare("INSERT INTO recovery_reservations VALUES('incident','month','2027-01',4000000,?)").run(SECOND);
+    expect(await read()).toMatchObject({ service: 'degraded' });
+    const other = await fixture();
+    other.db.sqlite.prepare("INSERT INTO recovery_reservations VALUES('incident','phase','development',800000,?)").run(SECOND);
+    expect(await (await readApi(request('/api/v1/status'), other.env, NOW)).json()).toMatchObject({ service: 'degraded' });
+    const observation = await fixture();
+    observation.db.sqlite.prepare('INSERT INTO audit_events VALUES(?,?,?,?,?)').run('operations-latest','operation_observation','operations',SECOND,JSON.stringify({ alerts: [{ code: 'usage_observation_missing', severity: 'warning' }] }));
+    expect(await (await readApi(request('/api/v1/status'), observation.env, NOW)).json()).toMatchObject({ service: 'degraded' });
+    observation.db.sqlite.prepare("INSERT INTO recovery_evidence VALUES('incident','lost-job','lost-scan','unknown',?,NULL,'unreviewed')").run(SECOND);
+    expect(await (await readApi(request('/api/v1/status'), observation.env, NOW)).json()).toMatchObject({ service: 'degraded', unknownJobs: 1 });
+    observation.db.sqlite.exec('UPDATE recovery_control SET active=1');
+    expect(await (await readApi(request('/api/v1/status'), observation.env, NOW)).json()).toMatchObject({ service: 'paused', scansEnabled: false });
   });
   it('exposes no future feature or mutation and leaves the ledger unchanged through browsing', async () => {
     const { db, env, repository } = await fixture(); await addScan(repository, 'read');

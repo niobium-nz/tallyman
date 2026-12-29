@@ -2,7 +2,7 @@ import { buildLiveTask, collectLive, LIVE_ENDPOINT, MAX_RESPONSE_BYTES } from '.
 import type { ProviderJob, ProviderResult } from './types';
 
 export type FixtureScenario = 'ranked' | 'not_found' | 'paid_only' | 'insufficient_depth'
-  | 'provider_error' | 'unexpected_cost' | 'malformed' | 'oversized';
+  | 'provider_error' | 'unexpected_cost' | 'malformed' | 'near_limit' | 'oversized';
 
 /** Synthetic provider transport. It cannot fall through to a network request. */
 export function createFixtureTransport(job: ProviderJob, scenario: FixtureScenario = 'ranked'): typeof globalThis.fetch {
@@ -19,7 +19,7 @@ export function createFixtureTransport(job: ProviderJob, scenario: FixtureScenar
     items.push({ type: 'maps_paid_item', rank_group: 1, rank_absolute: 1, ...targetFields });
     const count = scenario === 'insufficient_depth' ? 3 : 99;
     for (let rank = 1; rank <= count; rank++) {
-      const target = (scenario === 'ranked' || scenario === 'unexpected_cost') && rank === 7;
+      const target = (scenario === 'ranked' || scenario === 'unexpected_cost' || scenario === 'near_limit') && rank === 7;
       items.push({
         type: 'maps_search', rank_group: rank, rank_absolute: rank + 1,
         place_id: `synthetic-place-${rank}`, cid: String(10_000 + rank),
@@ -41,7 +41,13 @@ export function createFixtureTransport(job: ProviderJob, scenario: FixtureScenar
         }],
       }],
     };
-    return new Response(JSON.stringify(response), { headers: { 'Content-Type': 'application/json' } });
+    let text = JSON.stringify(response);
+    if (scenario === 'near_limit') {
+      // Exercise the real stream/parser near the byte ceiling. Generation CPU is included.
+      const padding = MAX_RESPONSE_BYTES - new TextEncoder().encode(text).byteLength - 64;
+      text = `${text.slice(0, -1)},"fixture_padding":"${'x'.repeat(Math.max(0, padding))}"}`;
+    }
+    return new Response(text, { headers: { 'Content-Type': 'application/json' } });
   }) as typeof globalThis.fetch;
 }
 

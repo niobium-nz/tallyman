@@ -108,7 +108,7 @@ export function validateConfig(value: unknown): TrackerConfig {
       identityProvenance: text(business.identityProvenance, 'identityProvenance', 1000),
     },
     keywords,
-    grid: { size, spacingMetres: number(grid.spacingMetres, 'spacingMetres', 100, 2000), excludedPointIndexes: exclusions.sort((a, b) => a - b) },
+    grid: { size, spacingMetres: number(grid.spacingMetres, 'spacingMetres', 100, 2000, true), excludedPointIndexes: exclusions.sort((a, b) => a - b) },
     schedule: { timeZone: exact(schedule.timeZone, 'Pacific/Auckland', 'timeZone'), weekday: exact(schedule.weekday, 'Wednesday', 'weekday'), localTime: exact(schedule.localTime, '12:00', 'localTime'), lateStartWindowHours: exact(schedule.lateStartWindowHours, 24, 'lateStartWindowHours') },
     search: {
       provider: exact(search.provider, 'dataforseo-live', 'provider'), languageCode: language,

@@ -50,6 +50,7 @@ describe('immutable measurement configuration', () => {
   it.each([
     ['unsafe numeric CID', (v: Record<string, any>) => { v.business.target = { kind: 'cid', value: 11400809443112171936 }; }],
     ['invalid latitude', (v: Record<string, any>) => { v.business.centre.latitude = 90; }],
+    ['fractional grid spacing', (v: Record<string, any>) => { v.grid.spacingMetres = 750.5; }],
     ['unsupported even grid', (v: Record<string, any>) => { v.grid.size = 8; }],
     ['too many jobs', (v: Record<string, any>) => { v.grid.size = 9; }],
     ['unknown option', (v: Record<string, any>) => { v.search.customEndpoint = 'https://example.com'; }],
