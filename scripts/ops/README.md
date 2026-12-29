@@ -32,7 +32,37 @@ Fresh optional usage observations activate the reviewed stop thresholds: any CPU
 
 For the daily read-only health job, inject the approved service-token credentials as `ACCESS_SERVICE_TOKEN_ID` and `ACCESS_SERVICE_TOKEN_SECRET`, plus `TALLYMAN_ENVIRONMENT`. Run `node scripts/ops/health.mjs`. It checks private status, exits nonzero on stale/unknown/degraded state, and prints generic categories only. It follows no login redirects, caps its response, and sends no email itself. Configure ordinary GitHub failed-workflow notifications for the already designated owner and verify delivery during deployment. The committed [health workflow](../../.github/workflows/health.yml) runs daily only when repository variable `TALLYMAN_RELEASED` is `true`; its default is inactive. A manual main-branch dispatch can check staging or production during rollout. Create a separate GitHub `monitoring` environment, restricted to main, with only those two read-only service credentials and no deployment approval requirement; it must contain no Cloudflare mutation token or provider credential. The separate Access machine policy authorizes one exact service-token identity for read access to the full private application hostname, including assets and ranking data. Release smoke needs those reads; the health script itself requests only status. Treat this credential as access to all private application data. The HTTP read API provides no mutation path. After release, an unexpected pause also fails health so a cost/quota stop reaches the owner. For an intentional long pause, either accept the expected failure notifications or set the release variable false and record when to re-enable it. Notification delivery is an unverified deployment gate until the designated owner observes an intentional failure.
 
-Private `/status` degrades at the held budget warnings and for fresh operational alerts, including missing/stale usage observations. Account-wide Cloudflare usage ingestion is not implemented here: these alerts make the coverage gap visible instead of claiming zero usage. Human account-dashboard review remains necessary until a measured usage source is integrated.
+Private `/status` degrades at the held budget warnings and operational alerts, including missing/stale/unknown usage. The bridge below accepts trusted manual Cloudflare captures. Automatic dataset collection is not implemented; human account-dashboard review remains necessary. Missing metrics never mean zero.
+
+## Private usage import and CPU review
+
+The strict version-1 contract is `src/worker/usage.ts`. Captures contain Unix-second `capturedAt`, environment, exact owned database/Worker/Queue identity and every `USAGE_METRICS` key. Every metric states `quality` (`measured`, `estimated`, `unknown`), approved `source`, fixed `scope`, `coverage`, `value`, UTC `windowStart/windowEnd`, `observedAt` and `reason`. Daily windows begin at UTC midnight; storage uses a point-in-time window. Adaptive GraphQL and ABR-adjusted log values must be estimated. Missing fields, invalid sources/scopes, future times and non-finite/negative values are rejected.
+
+Unknown metrics have null value/times, unknown coverage and a reason: `not_collected`, `permission_denied`, `unavailable` or `incomplete`. Known metrics have null reason. Partial known values may conservatively trigger existing thresholds and produce an incomplete-coverage warning. Account totals cannot substitute for owned-resource metrics. Account observations are retained for headroom review; this foundation adds no new account-threshold policy.
+
+Manually capture actual supported Cloudflare analytics/REST/dashboard data and retain its source evidence privately. Write the reviewed record outside the checkout with mode 0600. The importer cannot authenticate a manual assertion or establish telemetry completeness. It has no automatic dataset adapter and never infers unavailable values.
+
+Run in the existing trusted owner operations job with protected `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. Use the shared `tallyman-cloudflare` concurrency group, `cancel-in-progress: false`, and the selected protected environment. Serialize with deployment, recovery and other owner operations; do not run simultaneous local sessions. Do not add mutation credentials to the read-only monitoring environment.
+
+```sh
+node scripts/ops/usage-import.mjs import --apply --environment production --file /private/tallyman/usage.json
+```
+
+The importer validates both manifests/isolation and live DB/environment/Queue bindings, refuses recovery locks or active recovery, and stores one bounded latest audit record. No migration is needed. Older captures and conflicting same-time captures are rejected. Output contains aggregate status only. No API failure is automatically retried. Review private state after a compare-and-swap conflict before retrying.
+
+`runOperations` loads this record when no explicit observation is supplied. Unknown/stale data warns, including a stale data window hidden behind a recent collection time. Fresh measured or estimated application metrics trigger the existing thresholds. Imports preserve pause and cannot resume. Fresh stops pause both controls before evidence writes, so write conflicts cannot leave a newly stored stop signal running.
+
+A fresh positive CPU observation sets a separate durable signal. Missing, stale and fresh-zero imports cannot clear it. A malformed stored CPU signal also stops collection. A first stale observation warns rather than acting as current threshold evidence; review historical failures manually. These records are excluded from ephemeral audit cleanup.
+
+After investigating the CPU failure, acknowledge it explicitly:
+
+```sh
+node scripts/ops/usage-import.mjs clear-cpu --apply --environment production --reviewed --approval-id cpu-review-2027-01
+```
+
+This retains both pauses, records an immutable review event and sets a reviewed watermark. Reuse of an approval ID for a new incident is rejected. A complete cumulative daily count at or below the reviewed value does not repeatedly relatch; an increase or a new-day positive count does. New partial observations beyond the reviewed interval relatch conservatively. The existing owner resume command separately validates this signal and refuses unreviewed or malformed CPU evidence. Clearing is never automatic resume and never clears recovery locks.
+
+Tests use synthetic API/SQLite evidence. Automatic ingestion, deployed timing/coverage and notification delivery remain implementation/deployment checks.
 
 ## Seven-day Time Travel procedure
 

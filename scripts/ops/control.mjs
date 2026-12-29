@@ -2,6 +2,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { CPU_RECORD_ID, parseCpuSignal, sameUsageTarget, USAGE_MAX_BYTES } from '../../src/worker/usage.ts';
 
 export class OperationError extends Error {
   constructor(code) { super(code); this.name = 'OperationError'; this.code = code; }
@@ -122,13 +123,26 @@ export class RemoteOperations {
     const rows = await this.query(`SELECT p.enabled,r.active FROM spending_phases p CROSS JOIN recovery_control r
       WHERE p.id=? AND r.id=1 AND EXISTS(SELECT 1 FROM audit_events WHERE event_type=? AND subject_id=?)`, [phase, event, approvalId]);
     requireValue(rows[0]?.enabled === 1 && rows[0]?.active === 0, 'resume_phase_or_release_not_approved');
+    const cpuRow = (await this.query('SELECT details_json FROM audit_events WHERE id=?', [CPU_RECORD_ID]))[0];
+    const cpuBefore = cpuRow?.details_json ?? null;
+    if (cpuBefore !== null) {
+      let signal;
+      try {
+        requireValue(typeof cpuBefore === 'string' && cpuBefore.length <= USAGE_MAX_BYTES, 'cpu_signal_invalid');
+        signal = parseCpuSignal(JSON.parse(cpuBefore), this.now());
+      } catch { throw new OperationError('cpu_signal_invalid'); }
+      requireValue(sameUsageTarget(signal, { environment: this.manifest.environment, databaseId: this.manifest.database.id,
+        workerName: this.manifest.workerName, queueId: this.manifest.queue?.id }), 'cpu_signal_target_mismatch');
+      requireValue(signal.reviewedAt !== null, 'cpu_review_required');
+    }
     // Hard switch first while durable pause remains active; any failure leaves collection stopped.
     await this.query("UPDATE operational_control SET scans_paused=1,reason='resume_preparation',updated_at=? WHERE id=1", [this.now()]);
     await this.hardSwitch(true);
     const resumed = await this.query(`UPDATE operational_control SET scans_paused=0,reason='owner_reviewed_resume',updated_at=? WHERE id=1
       AND EXISTS(SELECT 1 FROM recovery_control WHERE id=1 AND active=0)
       AND EXISTS(SELECT 1 FROM spending_phases WHERE id=? AND enabled=1)
-      AND EXISTS(SELECT 1 FROM audit_events WHERE event_type=? AND subject_id=?) RETURNING scans_paused`, [this.now(), phase, event, approvalId]);
+      AND (SELECT details_json FROM audit_events WHERE id=?) IS ?
+      AND EXISTS(SELECT 1 FROM audit_events WHERE event_type=? AND subject_id=?) RETURNING scans_paused`, [this.now(), phase, CPU_RECORD_ID, cpuBefore, event, approvalId]);
     requireValue(resumed[0]?.scans_paused === 0, 'resume_not_confirmed_keep_stopped');
   }
   async status() {

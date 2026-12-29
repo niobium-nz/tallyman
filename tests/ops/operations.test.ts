@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { TallymanRepository } from '../../src/db/repository';
 import { runOperations, type UsageObservation } from '../../src/worker/operations';
+import { CPU_RECORD_ID, nextCpuSignal, USAGE_METRICS, type UsageMetricName, type UsageSource } from '../../src/worker/usage';
 import { configFixture } from '../db/fixtures';
 import { SqliteD1 } from '../db/sqlite-d1';
 
@@ -17,7 +18,22 @@ async function fixture() {
   const ids = db.sqlite.prepare('SELECT id FROM jobs ORDER BY id').all().map(row => String(row.id));
   return { db, repository, ids };
 }
-const usage = (change: Partial<UsageObservation> = {}): UsageObservation => ({ observedAt: NOW, d1RowsRead: 100, d1RowsWritten: 10, databaseBytes: 10000, dynamicRequests: 50, logBytes: 100, cpuLimitTerminations: 0, ...change });
+function usage(change: Partial<Record<UsageMetricName | 'observedAt', number>> = {}): UsageObservation {
+  const at = change.observedAt ?? NOW;
+  const metrics = Object.fromEntries(Object.entries(USAGE_METRICS).map(([name, scope]) => [name,
+    { quality: 'unknown', source: 'unavailable', scope, coverage: 'unknown', value: null, windowStart: null, windowEnd: null, observedAt: null, reason: 'not_collected' }])) as UsageObservation['metrics'];
+  const known: [UsageMetricName, UsageSource, number][] = [
+    ['d1RowsRead', 'cloudflare_d1_database_insights', 100], ['d1RowsWritten', 'cloudflare_d1_database_insights', 10],
+    ['databaseBytes', 'cloudflare_d1_database_inventory', 10000], ['dynamicRequests', 'cloudflare_graphql_workers', 50],
+    ['logBytes', 'cloudflare_observability_usage', 100], ['cpuLimitTerminations', 'cloudflare_workers_logs', 0], ['queueOperations', 'cloudflare_graphql_queues', 0],
+  ];
+  for (const [name, source, value] of known) metrics[name] = {
+    quality: source.startsWith('cloudflare_graphql') || source === 'cloudflare_observability_usage' ? 'estimated' : 'measured',
+    source, scope: USAGE_METRICS[name], coverage: 'complete', value: change[name] ?? value,
+    windowStart: name === 'databaseBytes' ? at : Math.floor(at / 86400) * 86400, windowEnd: at, observedAt: at, reason: null,
+  };
+  return { version: 1, capturedAt: at, environment: 'staging', databaseId: 'synthetic-database', workerName: 'tallyman-staging', queueId: 'synthetic-queue', metrics };
+}
 
 describe('bounded operational maintenance', () => {
   it('expires detail in bounded batches while preserving accounting, unresolved intent and active publication evidence', async () => {
@@ -70,5 +86,42 @@ describe('bounded operational maintenance', () => {
     const result = await runOperations(repository, NOW, usage({ databaseBytes: 350000000 }));
     expect(result).toMatchObject({ recoveryActive: true, deletedJobs: 0, unknownJobs: 1, monthlyReservedMicrousd: 4000000, developmentReservedMicrousd: 800000 });
     expect(db.sqlite.prepare('SELECT total_changes() AS n').get()?.n).toBe(before);
+  });
+  it.each([0, 1])('guards every mutation when recovery starts after reads, reporting its actual pause %i', async (paused) => {
+    const { db, repository } = await fixture();
+    db.sqlite.exec(`INSERT INTO scan_summaries SELECT 'old',id,49,0,0,0,0,1730000000 FROM keywords;
+      DELETE FROM jobs WHERE keyword_id=(SELECT id FROM keywords ORDER BY id LIMIT 1);
+      INSERT INTO audit_events VALUES('expired-delivery','queue_delivery','removed',1730000000,'{}');
+      INSERT INTO audit_events VALUES('operations-latest','operation_observation','operations',1730000000,'{"prior":true}');`);
+    if (paused) {
+      const previous = nextCpuSignal(usage({ cpuLimitTerminations: 1 }), undefined, NOW)!;
+      db.sqlite.prepare("INSERT INTO audit_events VALUES(?,'usage_cpu_signal','usage',?,?)")
+        .run(CPU_RECORD_ID, NOW, JSON.stringify({ ...previous, reviewedAt: NOW, approvalId: 'prior-review' }));
+    }
+    const snapshot = () => ({
+      jobs: db.sqlite.prepare('SELECT * FROM jobs ORDER BY id').all(),
+      summaries: db.sqlite.prepare('SELECT * FROM scan_summaries ORDER BY scan_id,keyword_id').all(),
+      audit: db.sqlite.prepare('SELECT * FROM audit_events ORDER BY id').all(),
+    });
+    const before = snapshot();
+    const changesBefore = Number(db.sqlite.prepare('SELECT total_changes() AS n').get()?.n);
+    const batch = db.batch.bind(db);
+    let writesStarted = 0;
+    db.batch = async (statements) => {
+      writesStarted++;
+      // Both initial reads have completed; no operation write may precede this batch.
+      expect(db.sqlite.prepare('SELECT total_changes() AS n').get()?.n).toBe(changesBefore);
+      db.sqlite.exec('UPDATE recovery_control SET active=1');
+      db.sqlite.prepare("UPDATE operational_control SET scans_paused=?,reason='incident',updated_at=? WHERE id=1").run(paused, NOW);
+      return batch(statements);
+    };
+    const result = await runOperations(repository, NOW, usage({ cpuLimitTerminations: 2 }));
+    expect(writesStarted).toBe(1);
+    expect(result).toMatchObject({ recoveryActive: true, paused: paused === 1,
+      deletedJobs: 0, deletedSummaries: 0, deletedAuditEvents: 0 });
+    expect(result.alerts).toContainEqual({ code: 'cpu_limit_termination', severity: 'stop' });
+    expect(snapshot()).toEqual(before); // Covers CPU insert/CAS, pause audit, retention and latest audit.
+    expect(db.sqlite.prepare('SELECT total_changes() AS n').get()?.n).toBe(changesBefore + 2);
+    expect(db.sqlite.prepare('SELECT reason FROM operational_control WHERE id=1').get()?.reason).toBe('incident');
   });
 });

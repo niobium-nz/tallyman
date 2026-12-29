@@ -5,7 +5,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { RemoteOperations, validateCheckpoint } from '../../scripts/ops/control.mjs';
 
 const NOW = Date.parse('2027-01-06T12:00:00Z') / 1000;
-const manifest = { environment: 'production', workerName: 'tallyman-production', database: { id: '00000000-0000-4000-8000-000000000001' } };
+const manifest = { environment: 'production', workerName: 'tallyman-production', database: { id: '00000000-0000-4000-8000-000000000001' }, queue: { id: '00000000-0000-4000-8000-000000000002' } };
 const databases = [];
 afterEach(() => { for (const db of databases.splice(0)) db.close(); });
 function database(schema = 3) {
@@ -89,6 +89,35 @@ test('absent, empty and clear locks permit reviewed resume and preparation; othe
   const { api, operations } = fixture();
   api.settings.bindings.push({ name: 'RECOVERY_LOCK', type: 'secret_text', text: '' });
   await assert.rejects(operations.resume({ phase: 'production', approvalId: 'release-id', acknowledgeAlerts: true }), { code: 'recovery_lock_unavailable' });
+});
+test('resume requires a valid reviewed CPU signal and rejects a concurrent new failure', async () => {
+  const { api, operations } = fixture();
+  await operations.pause('owner_pause');
+  const signal = { version: 1, environment: manifest.environment, workerName: manifest.workerName,
+    databaseId: manifest.database.id, queueId: manifest.queue.id, reviewedAt: null, approvalId: null,
+    metric: { quality: 'measured', source: 'cloudflare_workers_logs', scope: 'worker', coverage: 'complete',
+      value: 1, windowStart: Math.floor(NOW / 86400) * 86400, windowEnd: NOW, observedAt: NOW, reason: null } };
+  api.db.prepare("INSERT INTO audit_events VALUES('cloudflare-usage-cpu-signal','usage_cpu_signal','usage',?,?)").run(NOW, JSON.stringify(signal));
+  const args = { phase: 'production', approvalId: 'release-id', acknowledgeAlerts: true };
+  await assert.rejects(operations.resume(args), { code: 'cpu_review_required' });
+  assert.equal(api.text('SCANS_ENABLED'), 'false');
+  const reviewed = { ...signal, reviewedAt: NOW, approvalId: 'cpu-review' };
+  const replace = value => api.db.prepare("UPDATE audit_events SET details_json=? WHERE id='cloudflare-usage-cpu-signal'").run(value);
+  replace(JSON.stringify(reviewed));
+  await operations.resume(args);
+  assert.equal(api.db.prepare('SELECT scans_paused FROM operational_control').get().scans_paused, 0);
+  await operations.pause('owner_pause');
+  const hardSwitch = operations.hardSwitch.bind(operations);
+  operations.hardSwitch = async enabled => {
+    await hardSwitch(enabled);
+    if (enabled) replace(JSON.stringify({ ...signal, metric: { ...signal.metric, value: 2 } }));
+  };
+  await assert.rejects(operations.resume(args), { code: 'resume_not_confirmed_keep_stopped' });
+  assert.equal(api.db.prepare('SELECT scans_paused FROM operational_control').get().scans_paused, 1);
+  await operations.pause('owner_pause');
+  replace('{}');
+  await assert.rejects(operations.resume(args), { code: 'cpu_signal_invalid' });
+  assert.equal(api.text('SCANS_ENABLED'), 'false');
 });
 test('restore keeps an external lock, reinstates accounting and slots, and never makes old paid work eligible', async () => {
   const current = database(); const prior = database(); addScan(current, 'lost', NOW - 1800);

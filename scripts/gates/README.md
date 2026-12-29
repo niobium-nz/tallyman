@@ -70,3 +70,37 @@ No account queries or mutations were performed while preparing this tooling.
 - [GraphQL Workers analytics](https://developers.cloudflare.com/analytics/graphql-api/tutorials/querying-workers-metrics/)
 - [Queues pricing](https://developers.cloudflare.com/queues/platform/pricing/)
 - [D1 pricing](https://developers.cloudflare.com/d1/platform/pricing/) and [limits](https://developers.cloudflare.com/d1/platform/limits/)
+
+## Offline bounded staging planner
+
+`plan.mjs` produces a proposal only. It makes no network calls, provisions nothing, imports no fixtures, activates no triggers and resets no accounting. It never approves #11 or live calibration. Its input and output use the existing private-file permissions/path checks; stdout contains only generic counts, reservation totals and unresolved headroom status.
+
+```sh
+node scripts/gates/plan.mjs --input /private/gate/planning-input.json --output /private/gate/workload-plan.json
+```
+
+Supply a closed JSON object with these fields. All timestamps are Unix milliseconds. Supply actual current ledger values, including recovery reservation offsets; an empty staging database must be observed, not assumed.
+
+| Field | Required value |
+| --- | --- |
+| `schemaVersion`, `environment` | `1`, `"staging"` |
+| `startAt` | Proposed first work time from now through the next 24 hours |
+| `ledger.observedAt` | Current ledger read time, no more than one hour old |
+| `ledger.developmentReservedMicrousd` | Cumulative held development reservations across every month, including recovery offsets |
+| `ledger.monthly` | Array of `{month, capMicrousd, reservedMicrousd}` for each planned Auckland admission month; preserve any tighter cap |
+| `ledger.utcDayStart`, `ledger.paidAttemptsToday` | Current UTC midnight and distinct paid-intent count, including recovery evidence |
+| `usage` | Array of current Cloudflare quota observations or explicit unknown entries; `[]` means all are unknown |
+
+Each usage entry identifies an existing `QUOTAS` key from `contract.mjs`. An unavailable metric is exactly `{ "id": "account_d1_rows_read", "status": "unknown" }`. A known entry has exactly `id`, `status: "known"`, the matching `scope`, `source: "cloudflare"`, `observedAt`, `windowStart`, `windowEnd`, `used`, and `plannedAdditional`. Counts must be nonnegative integers. Daily windows start at current UTC midnight; observations and window ends must be fresh within one hour. Include the expected remaining benchmark workload in the supplied forecast. The planner checks the supplied values but cannot verify their provenance or derive unmeasured D1 amplification.
+
+The reset-free proposal uses **345 new synthetic intents, reserving 862,500 micro-USD** under the existing cumulative USD 1 development guard and monthly application guard. It refuses insufficient remaining reservations. It does not raise caps, refund old work or treat a new month as a new development allowance:
+
+- The successful 245-job pilot uses one `near_limit` fixture profile for the whole run. That profile contains 100 synthetic result items. Its first and second disjoint 100-invocation cohorts cover `queue_results_100` and `queue_near_limit`; 45 further successes finish the pilot. No invocation is counted twice, and no binding/version change is needed within its scheduled observation window.
+- Two separate oversized fixture scans contain 81 and 19 jobs. The 9 x 9 scan has **one keyword**, and supplies the maximum-grid read with honestly reported unknown quality. It is not represented as an additional successful full-grid measurement.
+- The complete pilot is allocated to a UTC day with capacity for all 245 intents. Existing intents or a late start defer it. The oversized scans use a later UTC day. Future-day usage is explicitly unobserved and requires readback before dispatch.
+- Two separate quarter-hour windows each contain 100 representative scheduled invocations: dispatch, then repair. Both require an actual observed maximum batch of 25, with per-invocation workload counts. These are not claims of 100 full batches. Prepare the repair workload from already-reserved unspent fixture jobs, retaining the four-publication bound.
+- After those windows, 100 operations-only invocations occupy an isolated 100-hour window on `45 * * * *`. The combined proposal is about 151 hours, within the seven-day evidence window. Do not leave the dispatcher trigger active in that operations capture window. Inclusive telemetry upper bounds end one millisecond before the next window so boundary ticks are not counted twice.
+
+A separate, still-required staging fixture-import tool must seed these arbitrary-time fixtures with the normal schema, immutable accounting and budget guards, starting jobs pending. The current weekly admission requires Wednesday noon and calibration accepts at most three points; neither is the setup path for this plan. The planner implements no importer or runner. Pause and drain before the later oversized profile change, keep executable bytes unchanged, and record real version readback and actual capture intervals. Respect normal 24-hour scan deadlines; planned timing is not a guarantee of completion.
+
+The nominal 1,035 Queue operations are only a lower bound for 345 writes/reads/deletes. Repair/delivery overhead and D1 usage remain unmeasured. Missing or stale observations remain unknown. A supplied quota deficit produces `blocked_headroom` and exit 1; otherwise exit 0 means only that a proposal file was created. No output claims a passed measurement gate, future account capacity, or execution authorization. Re-read budgets, daily attempts and account headroom before each eventual work window.

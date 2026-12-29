@@ -51,7 +51,7 @@ Allowances are shared with other applications in the same account. Production an
 | --- | --- | --- |
 | Workers | 100,000 requests/day; 10 ms HTTP and Cron CPU; 128 MB/isolate | 120 scheduled invocations/day across dispatch and maintenance plus bounded API/queue traffic is small. Authentication and parsing can still exceed CPU. |
 | Worker subrequests | 50 external/invocation; 1,000 internal-service subrequests | One external provider request/job; keep database work and authentication bounded. Redirects count. |
-| Cron | 5 triggers/account; UTC execution | One recurring trigger handles scheduling and repair. Local Wednesday noon requires timezone-aware due-time calculation for Auckland daylight saving. |
+| Cron | 5 triggers/account; UTC execution | Two recurring triggers separate scheduling/repair from hourly maintenance. Local Wednesday noon requires timezone-aware due-time calculation for Auckland daylight saving. |
 | Cron/Queue duration | 15-minute wall-clock limit/invocation | Waiting on I/O is not CPU, but long wall time cannot compensate for excess CPU. |
 | Queues | 10,000 operations/day; fixed 24-hour retention | 245 jobs normally use about 735 operations. D1 must retain recoverable state when queued messages expire. |
 | Queue payload/batches | 128 KB/message; producer batch at most 100 messages or 256 KB | Send IDs and version identifiers only. Application dispatch cap is the smaller limit of 25 jobs. |
