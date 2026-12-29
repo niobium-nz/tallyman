@@ -1,10 +1,37 @@
 # Implementation plan and acceptance criteria
 
-Status: proposed work after design review. This repository currently contains a design package, not an application. The earlier Azure prototype is in another conversation's workspace; its source has not been imported, ported or rerun here. The active design-check workflow validates these documents and contracts only.
+Status: approved MVP-first work plan, updated after owner review on 2026-12-29. This repository currently contains a design package, not an application. The earlier Azure prototype has not been imported, ported or rerun here. The active design-check workflow validates documents and contracts only.
 
 Implement against [the architecture](architecture.md), [detailed design](detailed-design.md), [operations plan](operations.md), [cost model](cost-model.md), and [contracts](contracts/). Each phase produces evidence before the next phase introduces a wider operating scope. Completing this document does not enable a schedule, create infrastructure or authorize provider charges.
 
+## Recommended issue order
+
+Start with [roadmap #1](https://github.com/niobium-nz/tallyman/issues/1), which defines the shared agent completion criteria. P0 is required for MVP; P1 follows MVP launch. Follow the dependency links before starting a ticket; numbered order is the default priority, not a requirement to serialize independent work.
+
+| Order | Ticket | Priority | Depends on |
+| --- | --- | --- | --- |
+| 1 | [#2: Establish the TypeScript Worker and React/Vite foundation](https://github.com/niobium-nz/tallyman/issues/2) | P0 | None |
+| 2 | [#3: Implement D1 schema, immutable configuration and phase-specific spending guards](https://github.com/niobium-nz/tallyman/issues/3) | P0 | [#2](https://github.com/niobium-nz/tallyman/issues/2) |
+| 3 | [#4: Build the bounded DataForSEO adapter and synthetic quality fixtures](https://github.com/niobium-nz/tallyman/issues/4) | P0 | [#2](https://github.com/niobium-nz/tallyman/issues/2) |
+| 4 | [#5: Configure Cloudflare Free resources, DNS, TLS and Access for the chosen hostname](https://github.com/niobium-nz/tallyman/issues/5) | P0 | [#2](https://github.com/niobium-nz/tallyman/issues/2) |
+| 5 | [#6: Implement bounded scheduling, queue delivery and at-most-one paid intent](https://github.com/niobium-nz/tallyman/issues/6) | P0 | [#3](https://github.com/niobium-nz/tallyman/issues/3), [#4](https://github.com/niobium-nz/tallyman/issues/4) |
+| 6 | [#7: Protect assets and implement the same-origin MVP read API](https://github.com/niobium-nz/tallyman/issues/7) | P0 | [#2](https://github.com/niobium-nz/tallyman/issues/2), [#3](https://github.com/niobium-nz/tallyman/issues/3) |
+| 7 | [#8: Add repeatable CI, isolated staging and controlled production promotion](https://github.com/niobium-nz/tallyman/issues/8) | P0 | [#2](https://github.com/niobium-nz/tallyman/issues/2), [#3](https://github.com/niobium-nz/tallyman/issues/3), [#5](https://github.com/niobium-nz/tallyman/issues/5) |
+| 8 | [#9: Deliver the latest-scan grid and honest result-quality dashboard](https://github.com/niobium-nz/tallyman/issues/9) | P0 | [#7](https://github.com/niobium-nz/tallyman/issues/7) |
+| 9 | [#10: Implement pause, alerts, retention and safe D1 recovery controls](https://github.com/niobium-nz/tallyman/issues/10) | P0 | [#6](https://github.com/niobium-nz/tallyman/issues/6), [#7](https://github.com/niobium-nz/tallyman/issues/7) |
+| 10 | [#11: Prove the integrated MVP fits Cloudflare Free and fails safely](https://github.com/niobium-nz/tallyman/issues/11) | P0 | [#6](https://github.com/niobium-nz/tallyman/issues/6), [#7](https://github.com/niobium-nz/tallyman/issues/7), [#9](https://github.com/niobium-nz/tallyman/issues/9), [#5](https://github.com/niobium-nz/tallyman/issues/5), [#8](https://github.com/niobium-nz/tallyman/issues/8), [#10](https://github.com/niobium-nz/tallyman/issues/10) |
+| 11 | [#12: Calibrate three live points within the approved USD 1 development allowance](https://github.com/niobium-nz/tallyman/issues/12) | P0 | [#11](https://github.com/niobium-nz/tallyman/issues/11) |
+| 12 | [#13: Release the private MVP and enable the first weekly 245-job scan](https://github.com/niobium-nz/tallyman/issues/13) | P0 | [#12](https://github.com/niobium-nz/tallyman/issues/12) |
+| 13 | [#14: Add before/after comparisons, historical trends and safe CSV exports](https://github.com/niobium-nz/tallyman/issues/14) | P1 | [#13](https://github.com/niobium-nz/tallyman/issues/13) |
+
+Suggested waves: foundation; then persistence/provider/infrastructure in parallel; then collector/API/CI as their dependencies complete; then UI/operations; then deployed validation; then calibration and launch sequentially. History and exports follow launch. The MVP ends with #13; #14 does not block it.
+
+Agents should link their implementation and validation evidence to the assigned ticket, use synthetic local/staging transport, and ask only for genuinely missing secrets or new constraints. The owner-approved domain, singleton access, pilot settings, terms, retention, alert responsibility and no-independent-backup decision are already settled.
+
+
 ## Intended code layout
+
+The issue roadmap above is the execution order for agents. Phases describe validation requirements, not a requirement to finish post-MVP features before launch. Implement the current grid, collection, security and operations first. Historical comparison, trends and CSV follow the MVP; their full contracts are retained for that later ticket.
 
 Use React, Vite and TypeScript for the dashboard, with one TypeScript Worker implementing `fetch`, `scheduled` and `queue`. Share validated response types between browser and server. Prefer small modules and direct D1 SQL over a second server framework, ORM or orchestration service.
 
@@ -112,7 +139,7 @@ Implement scheduling, bounded job planning, D1 state transitions, queue delivery
 Use integration tests around actual database constraints and transactions, with a synthetic transport counting dispatches. Test observable guarantees rather than duplicating helper implementation:
 
 1. Two concurrent consumers receive the same job. At most one obtains dispatch authority and one automatic provider call occurs. Duplicate terminal deliveries return without provider traffic or additional budget reservation.
-2. Concurrent jobs compete for the final budget allocation. Atomic admission allows only the affordable work; reservations never exceed the configured cap. Unknown outcomes retain their reservation, and money uses integer micro-USD.
+2. Concurrent jobs compete for the final budget allocation. Atomic admission allows only affordable work under both the monthly cap and cumulative $1 development phase. Unknown outcomes retain reservations; a new month, deployment or calibration ID cannot reset development spend. Production is disabled until the protected release phase transition. Money uses integer micro-USD.
 3. Inject failure before admission, after durable job creation, after enqueue, after claim/reservation, immediately before network dispatch, after dispatch, and after result commit before queue acknowledgement. Recovery preserves the documented state and never creates a second automatic paid attempt.
 4. If a request may have reached the provider and the outcome is lost, the job becomes unknown/ambiguous. Expiring a lease does not erase the dispatch marker. Manual reconciliation cannot silently convert uncertainty into a free retry.
 5. Lose or expire a queue message. A later bounded dispatcher tick redelivers eligible durable work. Replaying a message after completion does not repeat a paid request. Work beyond the collection window remains visibly missed/partial.
@@ -125,18 +152,18 @@ Acceptance is demonstrated by database state, dispatch counts, reservations and 
 
 ## Phase 4: private dashboard and API
 
-Implement [the OpenAPI contract](contracts/openapi.json), same-origin browser requests and protected static assets. The dashboard provides business/keyword/date selection, coordinate grid, before/after comparison, trends, quality status and CSV export. It remains useful without a basemap; optional tiles must meet the selected provider's terms.
+Implement the MVP subset of [OpenAPI](contracts/openapi.json): businesses, keywords, scans, grid and status, with protected assets and same-origin requests at `tallyman.niobium.co.nz`. Show current/latest-complete grid, keyword selection, quality, coverage and freshness. Keep comparison, trends and CSV in the post-MVP ticket; unimplemented API routes return JSON 404 and have no UI controls. The grid and table work without a basemap.
 
 Acceptance evidence:
 
 - Anonymous, expired, wrong-issuer and wrong-audience identities are denied by the maintained Access JWT verifier. Signing-key failure denies access; valid key rotation recovers correctly. A bare identity/email header never grants access.
-- The Worker runs authentication before protected asset serving. Root, nested SPA routes, hashed assets, API, exports and unknown paths are checked on the deployed hostname. Disabled service/preview hostnames do not expose an alternate route to data.
+- The Worker runs authentication before protected asset serving. Root, nested SPA routes, hashed assets, MVP API and unknown paths are checked on the deployed hostname. Disabled service/preview hostnames do not expose an alternate route to data. Repeat these checks for exports when implemented later.
 - Authenticated API responses are private and not stored in shared caches. Unknown API paths return JSON 404. Error responses reveal neither provider credentials nor raw provider data.
-- Browsing, reloading, changing selectors, polling scan progress and exporting cause zero provider submissions and zero new spend reservations. Verify this using the fixture transport counter and ledger, not only code inspection.
+- Browsing, reloading, changing selectors and polling scan progress cause zero provider submissions and zero new spend reservations. Verify this with the fixture transport counter and ledger. Apply the same invariant to later comparison/export routes.
 - Missing, insufficient and unknown observations have distinct labels and accessible text. They are never colored or scored as position 21. The UI shows valid-measurement coverage, scan freshness and partial completion alongside summary scores.
-- Comparison refuses incompatible series or clearly explains why they cannot be directly compared. Previous results remain visible when a newer scan fails.
-- Keyboard use, focus order, small-screen layout and a readable data table work without relying on pin color. CSV values preserve identifier strings and neutralize spreadsheet formula interpretation where text can begin with formula characters.
-- Synthetic browser checks cover the complete read flow and one before/after example. External tiles are stubbed or disabled in tests so display checks neither depend on third-party availability nor violate tile usage policy.
+- Previous complete results remain visible when a newer scan fails. Incompatible-series comparison behavior belongs to the post-MVP ticket.
+- Keyboard use, focus order, small-screen layout and a readable data table work without relying on pin color. CSV identifier and formula-safety checks are required when exports are added after MVP.
+- Synthetic browser checks cover the MVP read flow and partial/stale states. External tiles remain disabled. Add a before/after case with the post-MVP feature.
 
 ## Phase 5: staging, release automation and Free-tier proof
 
@@ -152,28 +179,28 @@ Release automation acceptance:
 
 Cloudflare Free is a measured release gate, not a consequence of selecting small services. Exercise deployed `fetch`, `scheduled` and `queue` handlers using Cloudflare CPU telemetry. Include cold Worker execution, cold Access key retrieval and JWT verification, protected static routing, the maximum planned job batch, representative D1 reads/writes, and a synthetic DataForSEO response with 100 result items. Include near-1-MiB accepted bodies and over-limit rejection, with the same parsing and validation path used in production.
 
-For each representative handler scenario, collect at least 100 invocations including cold executions where reproducible; retain aggregate CPU, wall-time, errors and D1/queue operation counts privately. Target p95 CPU at or below 5 ms, no observed invocation at or above the Free 10 ms CPU limit, and zero CPU-limit exceptions. Verify account-wide request, queue, D1 and logging allowances have the headroom calculated in [the cost model](cost-model.md). Local timing and elapsed network latency do not prove CPU eligibility.
+For each representative handler scenario, collect at least 100 invocations including cold executions where reproducible; retain aggregate CPU, wall-time, errors and D1/queue operation counts privately. Require zero CPU-limit exceptions and operation within the platform's Free CPU ceiling; no voluntary p95/p99 CPU sub-budget applies. HTTP API p95 of 5 seconds is advisory and not a standalone release blocker. Recheck account-wide request, queue, D1 and logging headroom using [the capacity snapshot](account-capacity.md) and [cost model](cost-model.md). Local timing and elapsed network latency do not prove CPU eligibility.
 
 Finite measurements do not guarantee every future call fits. Set release rejection and runtime pause criteria for CPU-limit errors, response shape growth and quota exhaustion. If the gate fails, reduce work per invocation, simplify authentication/routing or parsing, and repeat only affected measurements. Reduce response depth only if top-20 completeness remains defensible. A paid plan, larger runner or new service is a separate owner decision; there is no automatic plan upgrade.
 
 ## Phase 6: calibrated production pilot
 
-Before any live query, complete the release inputs in [decisions](decisions.md): selected account/hostname, Access membership, private provider secrets, verified business identity, accepted retention/display terms, provider-side cost limits, application budget, responsible owner and explicit allowance for paid calibration. Staging remains synthetic and credential-free.
+The owner has confirmed account selection, singleton membership, pilot settings, terms, retention, alert responsibility and the development allowance in [decisions](decisions.md). Do not ask for those approvals again. Before live calibration, request only the protected environment secrets that are still missing, complete deployment gates and verify provider-limit/reset semantics. Keep the cumulative $1 development guard active. Staging remains synthetic and credential-free.
 
 Start production with the read-only dashboard and collection disabled. Verify the public listing identity and configured search settings. With the agreed paid allowance, collect one selected keyword at the centre and two outer grid points: three Live tasks, approximately USD 0.006 at the checked base rate, with USD 0.0075 reserved under the example's per-job reservation. Calibration consumes the same budget ledger as normal scans and uses a distinct calibration purpose/series so it cannot masquerade as the first full baseline.
 
 Compare the three observations with same-time checks at the intended locations, or an independent grid tool where available. Confirm the correct branch, plausible geographic variation, organic rank semantics, sufficient depth and actual provider cost. Exact equality with a personalized consumer Maps session is not required; systematic identity or location differences must be resolved. Do not repeatedly resubmit uncertain tasks to make calibration look complete.
 
-For calibration, leave the weekly `schedules` row absent. After approval, the owner CLI creates the distinct three-point configuration and `manual:<approval-id>` scan, then temporarily enables the business, environment hard switch and D1 operational control. The normal consumer and all budget/deadline checks apply. After three jobs become terminal, restore the pause and hard stop before reviewing results. Do not introduce a calibration bypass around spending controls. Schedule calibration on a different UTC day from the first 245-job weekly scan, or explicitly review a revised daily cap.
+For calibration, leave the weekly `schedules` row absent. Under the accepted development allowance, the owner CLI creates the distinct three-point configuration and `manual:<approval-id>` scan, then temporarily enables the business, environment hard switch and D1 operational control. The normal consumer and all budget/deadline checks apply. After three jobs become terminal, restore the pause and hard stop before reviewing results. Do not introduce a calibration bypass around spending controls. Schedule calibration on a different UTC day from the first 245-job weekly scan, or explicitly review a revised daily cap.
 
-Then install the weekly schedule with its next future slot and enable one weekly 245-job scan for Mrs Bun Three Kings only. Acceptance requires:
+After passing calibration, promote the MVP and verify the private custom domain. Only after that production release, apply/verify the approved $20/month provider ceiling, enable production in the phase ledger and install the next future weekly slot. Keep the stricter $5/month application ceiling and daily caps. Enable one weekly 245-job scan for Mrs Bun Three Kings only. Acceptance requires:
 
 - Admission within 30 minutes of Wednesday 12:00 Auckland time and completion within six hours under normal provider availability.
 - Exactly 245 planned jobs, at most one automatic paid dispatch per job, expected reservations, and provider billing reconciled to recorded outcomes.
 - No unexplained CPU-limit failures, cross-environment writes, authentication gaps or quota violations. Any unknown/partial result is visible and investigated before expansion.
-- Correct grid, keyword selection, completion/quality summaries and downloadable CSV in the private dashboard. The first live baseline is labeled by its actual measurement time.
+- Correct grid, keyword selection and completion/quality summaries in the private dashboard. The first live baseline is labeled by its actual measurement time. CSV is post-MVP.
 
-Review the next weekly scan to verify historical comparison and observe an ordinary operating cycle. Expand to another business, a larger grid or a higher frequency only after updating the capacity estimate and approved budget. Record actual maintenance effort and outstanding issues; do not claim a maintenance target has been met solely because the first scan succeeded.
+Review the next weekly scan to verify retained history and observe an ordinary operating cycle. Build historical comparison, trends and exports after MVP launch. Expand to another business, a larger grid or a higher frequency only after updating the capacity estimate and approved budget. Record actual maintenance effort and outstanding issues; do not claim a maintenance target has been met solely because the first scan succeeded.
 
 ## Completion evidence
 

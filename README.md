@@ -2,15 +2,17 @@
 
 Private Google Maps geo-grid rank tracking, designed for low maintenance and Cloudflare's free tier.
 
-**Status: design for review, not an implemented or deployed application.** This repository contains the architecture, detailed contracts, delivery plan, infrastructure and operating procedures. The only active workflow validates these design artifacts; it does not provision services or call a ranking provider.
+**Status: approved design, implementation pending.** This repository contains the architecture, detailed contracts, MVP-first delivery plan, infrastructure and operating procedures. The only active workflow validates these design artifacts; it does not provision services or call a ranking provider. The production frontend and API will share `tallyman.niobium.co.nz`.
 
 Start with [the architecture](docs/design/architecture.md), then review:
+
+Implementation agents: follow [roadmap #1](https://github.com/niobium-nz/tallyman/issues/1) and the [ordered ticket list](docs/design/implementation-plan.md#recommended-issue-order). Start at [foundation #2](https://github.com/niobium-nz/tallyman/issues/2); complete MVP before the history/export ticket.
 
 | Document | What it resolves |
 | --- | --- |
 | [Detailed design](docs/design/detailed-design.md) | Scheduling, job recovery, spending controls, data model, API, dashboard and security |
 | [Infrastructure and operations](docs/design/operations.md) | Environments, CI/CD, deployment, secrets, backups, monitoring and incident recovery |
-| [Cost and capacity](docs/design/cost-model.md) | Verified free allowances, provider costs, workload estimates and upgrade thresholds |
+| [Cost and capacity](docs/design/cost-model.md) | Verified free allowances, provider costs, workload estimates and upgrade thresholds; [account snapshot](docs/design/account-capacity.md) |
 | [Implementation plan](docs/design/implementation-plan.md) | Delivery sequence, acceptance tests and production gates |
 | [Decisions and source requirements](docs/design/decisions.md) | Prior investigation, retained requirements, changes and unresolved inputs |
 | [SQL schema](docs/design/contracts/schema.sql) | Executable SQLite design of the durable job and spending ledger |

@@ -1,6 +1,6 @@
 # Detailed design
 
-Status: proposed, 2026-12-29. [SQL](contracts/schema.sql), [OpenAPI](contracts/openapi.json) and [the disabled pilot example](contracts/pilot.example.json) are design contracts, not deployed services. The implementation must prove the runtime behavior described here. The [implementation plan](implementation-plan.md) lists acceptance evidence.
+Status: approved baseline, updated 2026-12-29. [SQL](contracts/schema.sql), [OpenAPI](contracts/openapi.json) and [the disabled pilot example](contracts/pilot.example.json) are design contracts, not deployed services. The implementation must prove the runtime behavior described here. The [implementation plan](implementation-plan.md) defines the MVP subset and acceptance evidence.
 
 ## Configuration and comparison identity
 
@@ -20,6 +20,7 @@ Store a comparison `series_key` for each keyword as a standard SHA-256 digest of
 | `keywords`, `grid_points` | Persisted measurement definitions; keywords have comparison series keys |
 | `schedules` | Active revision, next local slot and next UTC due time per business |
 | `monthly_budgets` | Approved account/application admission ceiling in integer micro-USD |
+| `spending_phases` | Cumulative $1 development reservation ceiling; production disabled until release, then subject to the monthly application ceiling |
 | `scans` | One business/local Wednesday slot, planned count, permanent reservation and completion state |
 | `jobs` | One scan/keyword/point; claim, paid intent and minimal result in the same row |
 | `scan_summaries` | Small, rebuildable per-keyword counts for historical charts |
@@ -35,6 +36,8 @@ Creating a scan is one transaction: verify the active revision and global contro
 Reservations are never refunded automatically, even for cancelled, unknown or failed work. `reserved_microusd = expected_jobs * unit_reservation_microusd`. The pilot reserves 2,500 micro-USD per job against a 5,000,000 monthly ceiling. The budget month is the planned local schedule date's month, fixed for the entire scan, including work that crosses UTC midnight or a month boundary. Create its budget row from the approved policy with insert-if-absent; never silently raise an existing cap. Actual provider charge time/cost is recorded separately and may fall in another invoice month. Keep closed scan accounting and unresolved evidence when deleting old detailed results. Do not delete current-month reservations to regain spending capacity.
 
 ## Scheduler and delivery protocol
+
+The development phase also has a cumulative 1,000,000 micro-USD reservation ceiling across every month, calibration ID and deployment. `scans.spend_phase` is immutable and the phase-budget trigger runs in the same admission transaction as the monthly guard. Synthetic staging uses a separate database and consumes no real-money allowance. Never delete development reservation tombstones or reset the phase ledger to obtain more spending capacity. The protected release step enables production only after the launch gates pass; its application ceiling stays $5/month. The owner's provider limit is $1 during development and $20/month after release, independently of the stricter application ledger. Verify provider reset semantics without treating a daily control as a monthly control. No early uplift or automatic top-up is permitted.
 
 Use one `*/15 * * * *` UTC Cron Trigger. Convert the next Wednesday 12:00 in `Pacific/Auckland` to UTC with a timezone-aware library. Persist both the local date slot, such as `2027-01-06`, and its UTC due time. In summer local noon is Tuesday 23:00 UTC; in winter it is Wednesday 00:00 UTC. Test both DST boundaries. Never use an unchanging UTC offset or the invocation's current date as the idempotency key.
 
@@ -115,6 +118,8 @@ Standard is a future adapter, not an automatic fallback. It requires accepted ta
 
 ## Read API, metrics and user interface
 
+Production UI and API share `tallyman.niobium.co.nz`. The MVP implements businesses, keywords, scan listing, one-keyword grid and status. Comparisons, trends and CSV are a post-MVP ticket; the full OpenAPI document describes the approved eventual contract. Unimplemented routes return an honest JSON 404 and have no visible UI controls. Keep persistence compatible with the later features. Advisory HTTP API p95 is 5 seconds; latency alone is not a release blocker, but CPU-limit failures, correctness and privacy still are.
+
 [OpenAPI](contracts/openapi.json) specifies the routes and response shapes. All routes are read-only under `/api/v1`, Access protected, same-origin and `Cache-Control: private, no-store`. No route invokes the provider. History uses keyset pagination, limit 20 by default and at most 50. Grid/export requests are one scan and one keyword, at most 81 configured points. Trend requests cover at most 13 months and use compact summaries. Invalid scope is 404, invalid input 422, incompatible/incomplete comparison 409, unavailable data service 503. Unknown API paths return JSON errors, never SPA HTML.
 
 Finalization uses a conditional transaction after all jobs are terminal, aggregating results per keyword and updating the scan. It is idempotent. A scan is complete only if every planned job has a valid measured outcome; any error, cancellation or unknown makes it partial. An entirely cancelled scan stays cancelled. Summaries are rebuildable from jobs and cannot create provider requests. If a late result or operator reconciliation changes a terminal job, update the job, rebuild affected summaries, recalculate scan completeness and update `finished_at` in one atomic batch. Preserve original observation timestamps and record the reconciliation time in the audit ledger. Replaying that reconciliation must not double-count results.
@@ -131,6 +136,8 @@ The dashboard defaults to the latest complete scan while showing a separate curr
 CSV includes business, keyword, scan/config/series IDs, planned and observed timestamps, latitude/longitude, state, outcome, rank, derived score and quality category. Escape separators/quotes/newlines, neutralize formula-leading cells and set a download filename without private internal paths. No raw provider payload is exported. Browser state uses URL query parameters for business/date selection, not local persistent copies of private result sets. No service-worker offline cache is enabled initially.
 
 ## Authentication, limits and retention
+
+The initial Access policy allows exactly the one privately supplied login. Account identity, account ID, zone ID and login membership are protected GitHub environment secrets, never public configuration. Terms, pilot settings, 13-month retention and alert ownership are confirmed; independent backups are not required. CI/CD reconciles the same-origin custom domain and Access policy before serving private data.
 
 The JSON error contract applies to requests that reach the Worker. Access may instead redirect an unauthenticated or expired browser session to its login page. The browser API client checks response content type and redirect/login state, presents a sign-in action and resumes the read after authentication; it must not misreport login HTML as corrupt ranking data. No automatic scan action follows reauthentication.
 

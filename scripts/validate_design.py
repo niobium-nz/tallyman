@@ -146,6 +146,7 @@ def check_pilot() -> dict:
     check(p["limits"]["automaticPaidAttemptsPerJob"] == 1, "One paid attempt per job")
     check(p["retention"]["rawProviderResponses"] is False, "No raw provider retention")
     check(p["schedule"]["timeZone"] == "Pacific/Auckland", "DST-aware pilot zone")
+    check(p["limits"]["developmentPhaseBudgetMicrousd"] == 1000000, "Development cap is one dollar total")
     return p
 
 
@@ -221,6 +222,12 @@ def check_sql(pilot: dict) -> None:
     reject("UPDATE scan_summaries SET keyword_id='k2' WHERE scan_id='s1'", message="Summary FK equivalent applies on update")
     check(not db.execute("PRAGMA foreign_key_check").fetchall(), "Fixture FK consistency")
     check(db.execute("PRAGMA integrity_check").fetchone()[0] == "ok", "SQLite integrity")
+    db.executemany("INSERT INTO monthly_budgets VALUES (?,?,?)", [("2027-03", 2000000, "test"), ("2027-04", 2000000, "test")])
+    # Existing development reservations total 5000; fill the remaining 995000.
+    db.execute("INSERT INTO scans(id,business_id,config_id,schedule_slot,scheduled_at,budget_month,expected_jobs,unit_reservation_microusd,reserved_microusd,state,created_at,deadline_at) VALUES ('dev-full','b1','c1','2027-03-03',1,'2027-03',199,5000,995000,'planned',1,100)")
+    reject(scan_sql, ("dev-next-month", "b1", "c1", "2027-04-07", "2027-04", 1, 1000), "Development allowance does not reset next month")
+    reject("UPDATE scans SET spend_phase='production' WHERE id='dev-full'", message="Cannot relabel development spend to restore allowance")
+    reject("INSERT INTO scans(id,business_id,config_id,schedule_slot,scheduled_at,budget_month,spend_phase,expected_jobs,unit_reservation_microusd,reserved_microusd,state,created_at,deadline_at) VALUES ('prod-early','b1','c1','2027-04-14',1,'2027-04','production',1,1000,1000,'planned',1,100)", message="Production admission disabled before release")
     db.close()
 
 

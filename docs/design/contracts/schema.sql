@@ -61,6 +61,15 @@ CREATE TABLE monthly_budgets (
   policy_revision TEXT NOT NULL
 );
 
+-- Development is a cumulative project allowance, not a monthly reset.
+CREATE TABLE spending_phases (
+  id TEXT PRIMARY KEY CHECK (id IN ('development','production')),
+  cumulative_cap_microusd INTEGER CHECK (cumulative_cap_microusd >= 0),
+  enabled INTEGER NOT NULL CHECK (enabled IN (0, 1))
+);
+INSERT INTO spending_phases VALUES ('development', 1000000, 1);
+INSERT INTO spending_phases VALUES ('production', NULL, 0);
+
 -- Reservations remain charged against admission capacity, even for ambiguous jobs.
 CREATE TABLE scans (
   id TEXT PRIMARY KEY,
@@ -69,6 +78,7 @@ CREATE TABLE scans (
   schedule_slot TEXT NOT NULL,
   scheduled_at INTEGER NOT NULL,
   budget_month TEXT NOT NULL REFERENCES monthly_budgets(month),
+  spend_phase TEXT NOT NULL DEFAULT 'development' REFERENCES spending_phases(id),
   expected_jobs INTEGER NOT NULL CHECK (expected_jobs BETWEEN 1 AND 245),
   unit_reservation_microusd INTEGER NOT NULL CHECK (unit_reservation_microusd > 0),
   reserved_microusd INTEGER NOT NULL,
@@ -84,6 +94,17 @@ CREATE TABLE scans (
 );
 CREATE INDEX scans_history ON scans(business_id, scheduled_at DESC, id);
 CREATE INDEX scans_month ON scans(budget_month);
+CREATE INDEX scans_phase ON scans(spend_phase);
+CREATE TRIGGER reserve_phase_budget BEFORE INSERT ON scans
+BEGIN
+  SELECT CASE WHEN COALESCE((SELECT enabled FROM spending_phases WHERE id = NEW.spend_phase), 0) <> 1
+    THEN RAISE(ABORT, 'spending_phase_disabled') END;
+  SELECT CASE WHEN
+    NEW.reserved_microusd + COALESCE((SELECT SUM(reserved_microusd) FROM scans
+      WHERE spend_phase = NEW.spend_phase), 0)
+    > (SELECT cumulative_cap_microusd FROM spending_phases WHERE id = NEW.spend_phase)
+    THEN RAISE(ABORT, 'phase_budget_exceeded') END;
+END;
 CREATE TRIGGER reserve_scan_budget BEFORE INSERT ON scans
 BEGIN
   SELECT CASE WHEN
@@ -93,7 +114,7 @@ BEGIN
   THEN RAISE(ABORT, 'monthly_budget_exceeded') END;
 END;
 CREATE TRIGGER freeze_scan_reservation
-BEFORE UPDATE OF budget_month, reserved_microusd, expected_jobs, unit_reservation_microusd ON scans
+BEFORE UPDATE OF budget_month, spend_phase, reserved_microusd, expected_jobs, unit_reservation_microusd ON scans
 BEGIN
   SELECT RAISE(ABORT, 'scan_reservation_immutable');
 END;

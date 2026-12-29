@@ -1,6 +1,6 @@
 # Decisions and source requirements
 
-Status: proposed for review. Researched on 2026-12-29. No cloud resources or paid searches were created during this design work.
+Status: approved baseline with owner review comments incorporated on 2026-12-29. Implementation remains pending. No cloud resources or paid searches were created during this design work.
 
 ## Source and scope
 
@@ -11,7 +11,7 @@ The repository was empty when inspected. Earlier prototype files belong to the e
 | Requirement from the investigation | Design response |
 | --- | --- |
 | Google Maps ranking only | No posting, review management, content generation, SEO recommendations or Business Profile write access |
-| Pilot Mrs Bun Three Kings | Public listing identity and centre carried into the disabled example; recheck before first paid scan |
+| Pilot Mrs Bun Three Kings | Owner-confirmed identity and centre carried into the disabled example |
 | Five selected terms | `dumplings`, `bao buns`, `chinese food`, `pork buns`, `chinese takeaway` |
 | 7 by 7 points, 750 m spacing | 49 stable points, 4.5 km side-to-side; actual coordinates persisted |
 | Weekly when the business is open | Wednesday 12:00 Pacific/Auckland, with daylight saving handled in application scheduling |
@@ -22,7 +22,7 @@ The repository was empty when inspected. Earlier prototype files belong to the e
 | Low operations burden | Managed services, one application, no VMs, no browser scraper or custom login database |
 | Free Cloudflare target | Explicit small-workload limits and acceptance gates; provider fees remain separate |
 
-The prior conversation identified the pilot using the connected Business Profile and a matching public website map link. The exact Place ID, CID and coordinates in the example are inherited evidence, not newly verified in this task. Private discovery-volume analytics from that conversation are absent from this public repository.
+The prior conversation identified the pilot using the connected Business Profile and a matching public website map link. The owner has now confirmed its identity, centre, keywords, opening hours and licensed use/retention of provider data. These are approved inputs, not live API verification results. Private discovery-volume analytics from that conversation are absent from this public repository.
 
 ## Architectural decisions
 
@@ -39,17 +39,33 @@ The prior conversation identified the pilot using the connected Business Profile
 | ADR-09 | No R2, KV, Durable Objects, Workflows or Terraform baseline | Each adds lifecycle and permissions work without resolving an initial requirement; D1 and Queues cover the job |
 | ADR-10 | Map-independent grid first; optional licensed basemap | Core rank comparison works without paid tiles, a browser Google Maps SDK or a public tile service dependency |
 | ADR-11 | Read-only API and no scan-on-view behavior | Opening or exporting the dashboard cannot create a paid query |
+| ADR-12 | `tallyman.niobium.co.nz` serves both UI and `/api/v1` | One origin and Access policy; no separate API hostname |
+| ADR-13 | Custom domain, DNS, TLS and Access are reconciled by CI/CD | Managed Worker Custom Domain setup replaces a manual deployment prerequisite; never create a competing CNAME |
+| ADR-14 | MVP first, with historical analysis following launch | Current grid, collection, correctness and operations precede comparison, trends and exports |
+| ADR-15 | Latency is advisory; Free CPU is still a hard constraint | HTTP API p95 goal relaxed to 5 seconds; no voluntary CPU percentile gate below the platform limit |
 
 Splitting jobs addresses invocation limits but does not prove the real provider response fits the Free CPU limit. Nor does a queue provide exactly-once provider charging.
 
-## Inputs needed before implementation goes live
+## Approved review decisions
 
-These are release gates, not blockers to reviewing the design:
+These decisions are accepted and must not be presented as unanswered approvals in implementation tickets:
 
-1. Choose the Cloudflare account and Access login allowlist; confirm available account-wide allowances and Free plan eligibility. Choose an existing hostname or use supported Worker-level Access on a service hostname after testing all routes.
-2. Supply DataForSEO credentials privately, accept provider terms and set provider-side cost limits. Confirm a small paid calibration allowance and the monthly application budget.
-3. Reconfirm the pilot identity, centre, keywords, opening hours and licensed use/retention of provider data. A provider subscription does not itself establish Google authorization.
-4. Confirm proposed 13-month result retention, owner responsible for alerts, and whether independent backups are required.
-5. Verify real deployed CPU, provider completeness, Access routing and recovery behavior. If Free cannot pass, first reduce work per invocation or response depth while preserving completeness; any paid plan is a separate owner decision.
+| Area | Approved direction |
+| --- | --- |
+| Domain | Production `tallyman.niobium.co.nz` for frontend and API. CI/CD manages its custom-domain binding, DNS, certificate and Access protection. |
+| Account | Account selected privately. Account identity/ID and private Access membership must not appear in the public repository, tickets, logs or build artifacts. |
+| Access | Exactly one owner-approved login initially, supplied privately through an environment secret. No wildcard or inferred additional membership. |
+| Free eligibility | Confirmed by the owner. Inspect current account usage through the selected connection before provisioning; usage is time-sensitive, not an approval to upgrade. |
+| Provider | Terms accepted. Credentials will be supplied as protected GitHub environment secrets when implementation needs them. |
+| Provider budget | Owner reports a $1 development limit; $20/month is approved only after production release. Verify actual provider limit/reset semantics and never raise the limit early. |
+| Application budget | Keep the existing conservative $5/month admission limit; add a cumulative $1 development-phase reservation ceiling. These controls are separate from the provider's future $20/month maximum. |
+| Pilot | Identity, centre, keywords, opening hours and licensed use/retention confirmed. |
+| Retention and operations | 13 months and owner responsibility for alerts confirmed. Independent backups are not required. D1 Time Travel and restore rehearsal remain in scope. |
+| Performance | Advisory HTTP API p95 goal of 5 seconds. Correctness, cost and low maintenance take priority; platform CPU limits remain mandatory. |
+| Release validation | Verify actual deployed CPU, provider completeness, Access routing and recovery. Optimize within Free first; any paid plan remains a separate owner decision. |
 
-The example's weekly schedule and $5 monthly admission budget are proposals for a single business. No unrequested business profiles, private search counts or live rankings are published.
+## Remaining implementation prerequisites
+
+Supply the named secrets in [operations](operations.md#authentication-and-secrets) when the corresponding implementation ticket reaches provisioning or calibration. Do not put secret values in issues or ask the owner to repeat confirmed product decisions. Account allowance inspection, real deployed verification and successful pilot results remain evidence to collect; design approval does not claim those checks have passed.
+
+Follow the MVP-first issue roadmap in [the implementation plan](implementation-plan.md). Basemaps, Standard-provider support, external tenants and independent backups are outside the MVP.

@@ -1,6 +1,6 @@
 # Cost model and Free-tier operating envelope
 
-Status: proposed design for review. Prices and limits checked against the official sources below on **2026-12-29**. No target-account capacity, deployed CPU measurements, paid provider results, or billing settings have been verified. All currency is USD, excluding taxes and currency conversion.
+Status: approved design with owner decisions incorporated on **2026-12-29**. Prices and limits were checked against the official sources below on that date. Free eligibility is owner-confirmed; the selected account's observed plan and usage are recorded in [the capacity review](account-capacity.md). Usage is time-sensitive, and missing metrics are not zero usage. Deployed CPU measurements, paid provider results and provider billing settings remain unverified. All currency is USD, excluding taxes and currency conversion.
 
 The pilot targets **$0 incremental Cloudflare charges** using Workers Free, D1 Free, Queues Free, Static Assets, and Access Free. DataForSEO is a separate paid service. Free feasibility is conditional on unused account allowances and measured CPU: low monthly request volume does not establish that a handler fits the 10 ms execution budget.
 
@@ -27,9 +27,11 @@ The approved request uses `depth: 100`, which is one up-to-100-results billing u
 
 ### Admission budget and charge uncertainty
 
-Proposed initial admission budget: **$5/month**, stored as `5_000_000` integer micro-USD. Reserve **$0.0025/job** (`2_500` micro-USD), providing a 25% margin over the currently published Live base price. Keep estimated reservations and actual reported costs as separate fields. A normal 245-job scan reserves $0.6125; five scans reserve $3.0625. The $5 budget permits at most 2,000 reservations at this rate, including calibration, manually approved new attempts, and unresolved outcomes. It is sufficient for the proposed single business, not a general multi-business entitlement.
+Application admission budget: **$5/month**, stored as `5_000_000` integer micro-USD. Reserve **$0.0025/job** (`2_500` micro-USD), providing a 25% margin over the currently published Live base price. Keep estimated reservations and actual reported costs as separate fields. A normal 245-job scan reserves $0.6125; five scans reserve $3.0625. The $5 budget permits at most 2,000 reservations at this rate, including calibration, manually approved new attempts, and unresolved outcomes. It is sufficient for the proposed single business, not a general multi-business entitlement.
 
 Reserve budget and record the dispatch marker before any provider call. The first automatic dispatch uses the held reservation; redelivery of that job does not authorize a second paid call. A timeout, lost response, crash after dispatch, or uncertain provider status remains `unknown` with its reservation held. Reconciliation does not prove nonacceptance merely because no task was found. Any new paid attempt requires an explicit operator decision and a new reservation. Queue retries and outbox repair retry delivery or persistence, not unknown paid submissions.
+
+The owner separately set a **$1 provider development envelope** and a **$20/month production provider limit**, with the production limit applicable only after production release. The reset period and enforcement of the development provider setting have not been verified. Therefore the application also enforces a **cumulative $1 development-phase admission guard**, across all development months, using the same $0.0025/job reservation. This allows at most 400 development reservations, including calibration, unknown outcomes and replacement attempts. A month rollover does not replenish this phase allowance. Both the phase guard and the $5 monthly application limit must allow an admission; the stricter remaining capacity governs. Production release requires an explicit phase transition and provider-setting verification. The $20 production provider ceiling does not automatically raise the application's $5 monthly ceiling or its 245-attempt daily cap.
 
 This ledger is an **application admission control, not a guaranteed vendor charge cap**. It cannot roll back a remote charge, prevent another application using the credentials, or anticipate an unapproved price change. Configure DataForSEO's endpoint/API daily cost limit and duplicate limits, avoid automatic balance top-up for the pilot, and compare actual provider billing with the ledger. Unexpected returned cost above $0.0025 pauses further admission until reviewed. Never solve a provider duplicate/cost-limit error by changing the request to evade it.
 
@@ -79,7 +81,7 @@ Budget **2 KiB per retained logical job**, including its observation, essential 
 245 x 52 / 12 x 13 x 2 KiB = about 27 MiB/business
 ```
 
-Actual calendar boundaries can contain an additional weekly scan. Measure physical database size with representative fixtures; wide metadata and indexes can invalidate the estimate. Keep provider payloads out of D1. After the proposed 13-month retention window, delete observations and verbose delivery/attempt details in bounded batches. Compact completed job/budget records to the minimum tombstone and accounting data needed for duplicate suppression, retained history, and reconciliation. Never remove unresolved dispatch evidence merely to meet a storage forecast. Compaction is maintenance work and consumes write allowance.
+Actual calendar boundaries can contain an additional weekly scan. Measure physical database size with representative fixtures; wide metadata and indexes can invalidate the estimate. Keep provider payloads out of D1. After the approved 13-month retention window, delete observations and verbose delivery/attempt details in bounded batches. Compact completed job/budget records to the minimum tombstone and accounting data needed for duplicate suppression, retained history, and reconciliation. Never remove unresolved dispatch evidence merely to meet a storage forecast. Compaction is maintenance work and consumes write allowance.
 
 ## Scale implications
 
@@ -97,14 +99,16 @@ Ten businesses can exceed the daily D1 write allowance even though normal Queue 
 
 ## Release gates and stop thresholds
 
-These application thresholds are deliberately below platform limits and must be reduced if the account's other applications consume the margin:
+These approved operating thresholds sit below platform limits and must be reduced if the account's other applications consume the margin:
 
-| Signal | Proposed action |
+| Signal | Action |
 | --- | --- |
-| Deployed handler CPU | Before activation, measure cold/warm authentication, maximum accepted provider payload, scan planning, repair, and export paths. Target p95 at or below 5 ms and p99 below 8 ms for each handler; require zero CPU-limit terminations in representative smoke/soak runs. Local timing alone is insufficient. |
+| Deployed handler CPU | Before activation, measure cold/warm authentication, maximum accepted provider payload, scan planning, repair, and export paths. The platform's 10 ms Free CPU limit still applies; require zero CPU-limit terminations in representative deployed runs. There is no additional voluntary CPU-percentile gate. Local timing alone is insufficient. |
+| HTTP response latency | Use p95 at or below five seconds as an advisory dashboard/API target at pilot load. Slower responses prompt review rather than independently blocking release; this wall-time target does not change the CPU limit. |
 | Repeated CPU-limit termination | Pause collection immediately, preserve the job ledger, and inspect the hot path. No automatic plan upgrade or blind resubmission. |
 | Per-run and daily provider admission | Default at most 245 jobs/run and 245 new paid attempts/day. Calibration and extra attempts share the cap; an operator must explicitly revise the reviewed scope. |
-| Monthly reservations | Warn at $4; refuse admissions that would exceed $5. Ambiguous reservations remain included. |
+| Monthly reservations | Warn at $4; refuse admissions that would exceed $5. Unknown reservations remain included. |
+| Development-phase reservations | Refuse admissions that would exceed the cumulative $1 phase ceiling, even if monthly capacity remains. No automatic monthly reset or transition to production. |
 | Queue usage estimate | Warn at 5,000 operations/day; stop new publications and repairs at 7,500, or earlier for account-wide pressure. Existing deliveries can still consume operations. |
 | D1 row use | Warn at 25,000 writes/day or 1 million reads/day attributable to Tallyman; pause new collection at 50,000 writes or 2.5 million reads. Preserve capacity for completion and diagnosis; never make a new paid call while persistence is unavailable. |
 | Database storage | Warn at 250 MB physical size; pause new scan admission at 350 MB pending retention/capacity review. Do not wait for the 500 MB hard limit. |
@@ -116,9 +120,9 @@ Traffic/read pressure can come from dashboard access, not just scans. APIs enfor
 
 ## Costs outside the Cloudflare baseline
 
-- **Domain:** a protected `workers.dev` hostname can avoid a new registration. An existing custom domain has its existing renewal cost; buying a new domain is optional and separately priced.
+- **Domain:** use **`tallyman.niobium.co.nz`** on the existing zone. No new domain purchase is required; the zone retains its existing renewal cost. `workers.dev` is not the deployment baseline.
 - **Map:** a coordinate grid/table has no tile service dependency. OSM interactive tiles can serve a small private audience under their policy but are best-effort, not an unlimited commercial hosting promise. A licensed tile provider may become an additional cost. Map viewing never invokes the ranking provider.
-- **Backup:** D1's seven-day Time Travel is included. Optional independent encrypted exports require an owner-controlled private destination and a defined retention/cost policy. R2 is not a mandatory baseline resource and is not silently enabled. Public repository artifacts are unsuitable for private database backups.
+- **Backup:** D1's seven-day Time Travel is included. The owner does not require independent backups: no R2 subscription, export schedule or external backup destination is in scope. Account/database loss therefore has no guaranteed recovery point. Public repository artifacts must not contain database exports.
 - **CI/CD:** prefer standard GitHub-hosted Linux runners and small artifacts. Public repository standard-runner CI can be free; repository visibility, larger runners, retained artifacts, or future GitHub terms can change this. Deployments must not create paid provider searches.
 - **Maintenance:** target a short post-scan review during calibration, then roughly 15 minutes monthly for usage/dependencies plus quarterly restore rehearsal. This is a planning target, not a service guarantee. Provider changes and Free-tier incidents can require more work.
 
