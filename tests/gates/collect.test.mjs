@@ -8,7 +8,7 @@ const event = index => ({ dataset: 'cloudflare-workers', source: 'SYNTHETIC TEST
   $metadata: { id: `synthetic-event-${index}`, type: 'cf-worker-event', requestId: `synthetic-request-${index}` },
   $workers: { scriptName: scenario.workerName, scriptVersion: { id: scenario.versionId }, eventType: 'queue', outcome: 'ok', cpuTimeMs: 0, wallTimeMs: 100 } });
 const events = () => Array.from({ length: 100 }, (_, index) => event(index));
-const response = (items, count = items.length) => new Response(JSON.stringify({ success: true, result: { events: { count, events: items } } }));
+const response = (items, count = items.length) => new Response(JSON.stringify({ success: true, result: { run: { status: 'COMPLETED' }, events: { count, events: items } } }));
 const credentials = { accountId: 'a'.repeat(32), token: 'synthetic-secret', now: NOW };
 
 test('collector executes only bounded read-only telemetry queries and preserves floor precision plus private raw evidence', async () => {
@@ -73,4 +73,51 @@ test('collection requires explicit bounded staging scenarios, recent windows and
     assert.throws(() => validatePlan({ schemaVersion: 1, scenarios: [{ ...scenario, ...change }] }, NOW));
   }
   await assert.rejects(collectScenario(scenario, { now: NOW, fetcher: async () => assert.fail('must not query') }), error => error.code === 'missing_protected_credentials');
+});
+
+test('scheduled capture includes both documented handler names without filtering failures or console events', async () => {
+  const planned = { ...scenario, id: 'scheduled_dispatch_25' }, rows = events();
+  rows.forEach((row, index) => { row.$workers.eventType = index % 2 ? 'cron' : 'scheduled'; });
+  rows.push({ ...structuredClone(rows[0]), source: { event: 'unrelated' },
+    $metadata: { ...rows[0].$metadata, id: 'synthetic-console', type: 'cf-worker-log' } });
+  const result = await collectScenario(planned, { ...credentials, fetcher: async (_url, options) => {
+    const body = JSON.parse(options.body);
+    assert.deepEqual(body.parameters.filters.at(-1), { key: '$workers.eventType', operation: 'in', type: 'string', value: 'scheduled,cron' });
+    return response(rows);
+  } });
+  assert.equal(result.partial.samples.length, 100);
+  assert.equal(JSON.parse(result.rawBytes).pages[0].result.events.events.length, 101);
+  assert.equal(verifyCapturedScenario(JSON.parse(result.rawBytes), result.partial, NOW), true);
+});
+
+test('unfinished queries and sampled results cannot establish complete telemetry, including re-read captures', async () => {
+  for (const change of [
+    envelope => { delete envelope.result.run; }, envelope => { envelope.result.run.status = 'STARTED'; },
+    envelope => { envelope.result.statistics = { abr_level: 2 }; },
+    envelope => { envelope.result.run.statistics = { abr_level: 2 }; },
+    envelope => { envelope.result.statistics = { abr_level: '1' }; },
+  ]) {
+    const envelope = await response(events()).json(); change(envelope);
+    await assert.rejects(collectScenario(scenario, { ...credentials, fetcher: async () => new Response(JSON.stringify(envelope)) }));
+    const captured = await collectScenario(scenario, { ...credentials, fetcher: async () => response(events()) });
+    const raw = JSON.parse(captured.rawBytes); change(raw.pages[0]);
+    assert.throws(() => verifyCapturedScenario(raw, captured.partial, NOW));
+  }
+});
+
+test('received invalid pages remain private diagnostic data and cannot be promoted to telemetry proof', async () => {
+  for (const change of [
+    envelope => { envelope.result.run.status = 'STARTED'; },
+    envelope => { envelope.result.statistics = { abr_level: 2 }; },
+    envelope => { envelope.result.events.events[0].$workers.truncated = true; },
+    envelope => { delete envelope.result.events.events[0].$workers.cpuTimeMs; },
+  ]) {
+    const envelope = await response(events()).json(); change(envelope); const diagnostics = [];
+    await assert.rejects(collectScenario(scenario, { ...credentials, fetcher: async () => new Response(JSON.stringify(envelope)),
+      recordDiagnostic: value => diagnostics.push(value) }));
+    assert.equal(diagnostics.length, 1); assert.equal(diagnostics[0].eligibleForGate, false);
+    assert.deepEqual(diagnostics[0].pages, [envelope]);
+    assert.throws(() => verifyCapturedScenario(diagnostics[0], { ...scenario, samples: [] }, NOW),
+      error => error.code === 'invalid_telemetry_proof');
+  }
 });

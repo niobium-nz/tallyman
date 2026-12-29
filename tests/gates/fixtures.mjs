@@ -28,5 +28,5 @@ export function syntheticFixture() {
     forecast: { queueRetryRepairMultiplier: 10, plannedJobs: 245, proofSha256: proof },
     proofs: [{ sha256: proof, file: `proofs/${proof}.json` }],
   };
-  return { release, evidence, options: { now: NOW, verifiedProofs: new Set([proof]), verifiedTelemetry: new Set([proof]) } };
+  return { release, evidence, options: { now: NOW, verifiedProofs: new Set([proof]), verifiedTelemetry: new Set([proof]), verifiedWorkloads: new Set([proof]) } };
 }

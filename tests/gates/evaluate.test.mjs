@@ -55,6 +55,12 @@ test('scheduled samples disclose their workload mix and include measured maximum
   queue.workload = { maximumInvocations: 99, partialInvocations: 0, idleInvocations: 1 };
   assert.equal(run(f).public.checks.telemetry, 'failed');
 });
+test('scheduled workload hashes require semantic verification, not only matching file bytes', () => {
+  const f = syntheticFixture();
+  f.options.verifiedWorkloads.clear();
+  assert.equal(run(f).public.checks.telemetry, 'failed');
+  assert.equal(run(f).public.checks.proofs, 'passed');
+});
 test('HTTP API p95 above five seconds adds only an advisory', () => {
   const f = syntheticFixture(); f.evidence.scenarios.find(s => s.id === 'fetch_max_grid').samples.forEach(s => { s.wallMs = 6000; });
   const report = run(f); assert.deepEqual(report.public.advisories, ['http_api_p95_over_5_seconds']);

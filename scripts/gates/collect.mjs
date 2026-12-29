@@ -8,6 +8,17 @@ import { sha256 } from './evaluate.mjs';
 import { gateError, privatePath, readPrivateJSON, writePrivateJSON } from './private-files.mjs';
 const DAY = 86400000, PAGE_LIMIT = 2000, MAX_PAGES = 5;
 
+export function handlerMatches(value, scenarioId) {
+  return SCENARIOS[scenarioId] === 'scheduled' ? ['scheduled', 'cron'].includes(value) : value === SCENARIOS[scenarioId];
+}
+function completeQuery(envelope) {
+  if (envelope?.result?.run?.status !== 'COMPLETED') gateError('incomplete_telemetry_query');
+  for (const level of [envelope.result.statistics?.abr_level, envelope.result.run.statistics?.abr_level]) {
+    // The API documents an empty ABR level as 1; any explicit sampling is unsuitable for individual invocation proof.
+    if (level !== undefined && level !== null && level !== 1) gateError('sampled_telemetry_query');
+  }
+}
+
 export function validatePlan(plan, now = Date.now()) {
   if (plan?.schemaVersion !== 1 || Object.keys(plan).sort().join(',') !== 'scenarios,schemaVersion' || !Array.isArray(plan.scenarios) || plan.scenarios.length < 1 || plan.scenarios.length > Object.keys(SCENARIOS).length) gateError('invalid_collection_plan');
   const ids = new Set();
@@ -35,7 +46,7 @@ export function normalizeInvocations(events, scenario) {
   if (invocations.length !== scenario.expectedInvocations) gateError('invocation_count_mismatch');
   return invocations.map(event => {
     const worker = event.$workers;
-    if (worker?.scriptName !== scenario.workerName || worker?.scriptVersion?.id !== scenario.versionId || worker?.eventType !== SCENARIOS[scenario.id] || worker?.truncated === true ||
+    if (worker?.scriptName !== scenario.workerName || worker?.scriptVersion?.id !== scenario.versionId || !handlerMatches(worker?.eventType, scenario.id) || worker?.truncated === true ||
       typeof event.$metadata?.id !== 'string' || !Number.isSafeInteger(event.timestamp) || event.timestamp < scenario.from || event.timestamp > scenario.to ||
       !Number.isInteger(worker?.cpuTimeMs) || worker.cpuTimeMs < 0 || !Number.isFinite(worker?.wallTimeMs) || worker.wallTimeMs < 0 || typeof worker?.outcome !== 'string') gateError('missing_or_mismatched_invocation_metrics');
     return { id: sha256(event.$metadata.requestId ?? worker.requestId ?? event.$metadata.id), versionId: worker.scriptVersion.id,
@@ -45,13 +56,14 @@ export function normalizeInvocations(events, scenario) {
 
 // Re-derive samples from the hashed private capture. Editing normalized evidence
 // cannot hide failures or turn a truncated capture into complete telemetry.
-export function verifyCapturedScenario(raw, scenario, now = Date.now()) {
+export function capturedEvents(raw, now = Date.now()) {
   if (raw?.source !== 'cloudflare_workers_logs' || !Number.isSafeInteger(raw.capturedAt) || raw.capturedAt > now ||
     !Array.isArray(raw.pages) || raw.pages.length < 1 || raw.pages.length > MAX_PAGES) gateError('invalid_telemetry_proof');
   validatePlan({ schemaVersion: 1, scenarios: [raw.scenario] }, now);
-  if (raw.capturedAt < raw.scenario.to || ['id', 'from', 'to', 'expectedInvocations'].some(key => raw.scenario[key] !== scenario[key])) gateError('telemetry_proof_mismatch');
+  if (raw.capturedAt < raw.scenario.to) gateError('telemetry_proof_mismatch');
   const events = [], seen = new Set(); let total;
   for (const envelope of raw.pages) {
+    completeQuery(envelope);
     const block = envelope?.result?.events;
     if (envelope?.success !== true || !Number.isSafeInteger(block?.count) || block.count < 0 || block.count > PAGE_LIMIT * MAX_PAGES ||
       !Array.isArray(block.events) || block.events.length > PAGE_LIMIT || (total !== undefined && total !== block.count)) gateError('invalid_telemetry_proof');
@@ -62,24 +74,33 @@ export function verifyCapturedScenario(raw, scenario, now = Date.now()) {
     }
   }
   if (events.length !== total) gateError('incomplete_telemetry_capture');
+  return events;
+}
+
+export function verifyCapturedScenario(raw, scenario, now = Date.now()) {
+  const events = capturedEvents(raw, now);
+  if (['id', 'from', 'to', 'expectedInvocations'].some(key => raw.scenario[key] !== scenario[key])) gateError('telemetry_proof_mismatch');
   const samples = normalizeInvocations(events, raw.scenario);
   const canonical = rows => rows.map(row => [row.id, row.versionId, row.at, row.cpuMs, row.wallMs, row.outcome]).sort((a, b) => a[0].localeCompare(b[0]));
   if (JSON.stringify(canonical(samples)) !== JSON.stringify(canonical(scenario.samples))) gateError('telemetry_samples_mismatch');
   return true;
 }
 
-export async function collectScenario(scenario, { accountId, token, fetcher = fetch, now = Date.now() }) {
+export async function collectScenario(scenario, { accountId, token, fetcher = fetch, now = Date.now(), recordDiagnostic }) {
   validatePlan({ schemaVersion: 1, scenarios: [scenario] }, now);
   if (!/^[a-f0-9]{32}$/i.test(accountId ?? '') || typeof token !== 'string' || !token.trim()) gateError('missing_protected_credentials');
+  if (recordDiagnostic !== undefined && typeof recordDiagnostic !== 'function') gateError('invalid_diagnostic_recorder');
   const pages = [], events = [], seen = new Set(); let cursor, total, bytes = 0;
   const queryId = `tallyman-private-gate-${randomUUID()}`;
+  try {
   for (let page = 0; page < MAX_PAGES; page++) {
     const body = { queryId, timeframe: { from: scenario.from, to: scenario.to }, view: 'events', dry: true, limit: PAGE_LIMIT,
       ...(cursor ? { offset: cursor, offsetDirection: 'next' } : {}),
       parameters: { filterCombination: 'and', filters: [
         { key: '$workers.scriptName', operation: 'eq', type: 'string', value: scenario.workerName },
         { key: '$workers.scriptVersion.id', operation: 'eq', type: 'string', value: scenario.versionId },
-        { key: '$workers.eventType', operation: 'eq', type: 'string', value: SCENARIOS[scenario.id] },
+        { key: '$workers.eventType', operation: SCENARIOS[scenario.id] === 'scheduled' ? 'in' : 'eq',
+          type: 'string', value: SCENARIOS[scenario.id] === 'scheduled' ? 'scheduled,cron' : SCENARIOS[scenario.id] },
       ] } };
     // This POST is a read-only telemetry query. dry=true avoids persisting a saved query.
     // It still executes against Cloudflare; the CLI requires explicit --collect.
@@ -91,9 +112,11 @@ export async function collectScenario(scenario, { accountId, token, fetcher = fe
     const decoded = await boundedBody(response); bytes += decoded.size;
     if (bytes > 32 * 1024 ** 2) gateError('telemetry_capture_too_large');
     const envelope = decoded.body, block = envelope?.result?.events;
-    if (envelope.success !== true || !Array.isArray(block?.events) || !Number.isSafeInteger(block.count) || block.count < 0 || block.count > PAGE_LIMIT * MAX_PAGES) gateError('invalid_telemetry_response');
-    if (total !== undefined && total !== block.count) gateError('unstable_telemetry_window'); total = block.count;
     pages.push(envelope);
+    completeQuery(envelope);
+    if (envelope.success !== true || !Array.isArray(block?.events) || block.events.length > PAGE_LIMIT ||
+      !Number.isSafeInteger(block.count) || block.count < 0 || block.count > PAGE_LIMIT * MAX_PAGES) gateError('invalid_telemetry_response');
+    if (total !== undefined && total !== block.count) gateError('unstable_telemetry_window'); total = block.count;
     for (const event of block.events) {
       const id = event?.$metadata?.id;
       if (typeof id !== 'string' || seen.has(id)) gateError('duplicate_or_missing_event_id'); seen.add(id); events.push(event);
@@ -107,6 +130,11 @@ export async function collectScenario(scenario, { accountId, token, fetcher = fe
   const rawBytes = `${JSON.stringify(raw, null, 2)}\n`, digest = sha256(rawBytes);
   return { rawBytes, digest, partial: { id: scenario.id, handler: SCENARIOS[scenario.id], from: scenario.from, to: scenario.to,
     expectedInvocations: scenario.expectedInvocations, complete: true, rawProofSha256: digest, cpuPrecision: 'floor-ms', samples } };
+  } catch (error) {
+    if (recordDiagnostic && pages.length) await recordDiagnostic({ schemaVersion: 1,
+      source: 'cloudflare_workers_logs_diagnostic', eligibleForGate: false, capturedAt: now, scenario, pages });
+    throw error;
+  }
 }
 
 export async function main(argv = process.argv.slice(2), env = process.env) {
@@ -115,17 +143,38 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   const output = await privatePath(resolve(argv[4], 'telemetry.json'), { createParent: true });
   // Never overwrite an earlier capture or silently retry a query.
   const proofDirectory = resolve(argv[4], 'proofs'); await mkdir(proofDirectory, { recursive: false, mode: 0o700 });
-  const scenarios = [], proofs = [];
+  const scenarios = [], proofs = [], workloadCapture = [];
   for (const scenario of plan.scenarios) {
-    const captured = await collectScenario(scenario, { accountId: env.CLOUDFLARE_ACCOUNT_ID, token: env.CLOUDFLARE_API_TOKEN });
+    const captured = await collectScenario(scenario, { accountId: env.CLOUDFLARE_ACCOUNT_ID, token: env.CLOUDFLARE_API_TOKEN,
+      recordDiagnostic: value => writePrivateJSON(resolve(argv[4], 'diagnostics', `${scenario.id}.json`), value) });
     const path = await privatePath(resolve(proofDirectory, `${captured.digest}.json`));
     await writeFile(path, captured.rawBytes, { mode: 0o600, flag: 'wx' });
-    scenarios.push(captured.partial); proofs.push({ sha256: captured.digest, file: `proofs/${captured.digest}.json` });
+    proofs.push({ sha256: captured.digest, file: `proofs/${captured.digest}.json` });
+    if (SCENARIOS[scenario.id] === 'scheduled') {
+      const { deriveScheduledWorkload } = await import('./workload.mjs');
+      let workload;
+      try { workload = deriveScheduledWorkload(JSON.parse(captured.rawBytes), { rawProofSha256: captured.digest }); }
+      catch {
+        // Failed/missing completion records never erase the raw CPU/error capture or become idle samples.
+        workloadCapture.push({ scenarioId: scenario.id, status: 'unavailable' });
+      }
+      if (workload) {
+        const bytes = `${JSON.stringify(workload, null, 2)}\n`, digest = sha256(bytes);
+        await writeFile(await privatePath(resolve(proofDirectory, `${digest}.json`)), bytes, { mode: 0o600, flag: 'wx' });
+        proofs.push({ sha256: digest, file: `proofs/${digest}.json` });
+        captured.partial.workloadProofSha256 = digest; captured.partial.workload = workload.workload;
+        workloadCapture.push({ scenarioId: scenario.id, status: 'verified' });
+      }
+    }
+    scenarios.push(captured.partial);
   }
   // Deliberately incomplete evidence: capture alone cannot pass the gate.
-  await writePrivateJSON(output, { schemaVersion: 1, origin: 'deployed_cloudflare', capturedAt: Date.now(), scenarios, proofs });
-  console.log(JSON.stringify({ telemetry_collection: 'passed', validation_gate: 'not_evaluated' }));
+  await writePrivateJSON(output, { schemaVersion: 1, origin: 'deployed_cloudflare', capturedAt: Date.now(), scenarios, proofs, workloadCapture });
+  const unavailable = workloadCapture.some(item => item.status === 'unavailable');
+  console.log(JSON.stringify({ telemetry_collection: 'passed', workload_collection: unavailable ? 'incomplete' :
+    workloadCapture.length ? 'passed' : 'not_requested', validation_gate: 'not_evaluated' }));
+  return unavailable ? 1 : 0;
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  main().catch(() => { console.log(JSON.stringify({ telemetry_collection: 'failed', validation_gate: 'not_evaluated' })); process.exitCode = 1; });
+  main().then(code => { process.exitCode = code; }).catch(() => { console.log(JSON.stringify({ telemetry_collection: 'failed', validation_gate: 'not_evaluated' })); process.exitCode = 1; });
 }

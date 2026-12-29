@@ -7,6 +7,7 @@ import { CloudflareAPI } from '../infra/cloudflare.mjs';
 import { RemoteOperations } from '../ops/control.mjs';
 import { loadManifests } from '../release/artifact.mjs';
 import { deploymentCredentials } from '../release/deploy.mjs';
+import { inspectStopOwnership } from './stop-ownership.mjs';
 import { gateError, privatePath, readPrivateJSON, writePrivateJSON } from './private-files.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
@@ -49,17 +50,6 @@ export function argumentsFor(argv) {
   }
   check(options['--apply'] === true && options['--environment'] === 'staging' && options['--activation'] && options['--output-dir'], 'explicit_staging_stop_required');
   return options;
-}
-
-async function ownedBindings(operator, state, peer, commit, hardOff = false) {
-  const settings = await operator.bindings(), bindings = settings.bindings;
-  const text = name => bindings.find(binding => binding.name === name && binding.type === 'plain_text')?.text;
-  check(bindings.find(binding => binding.name === 'JOBS')?.type === 'queue' &&
-    bindings.find(binding => binding.name === 'JOBS').queue_name === state.queue.name &&
-    !bindings.some(binding => binding.id === peer.database.id || binding.queue_name === peer.queue.name) &&
-    text('ENVIRONMENT') === 'staging' && text('APPLICATION_VERSION') === commit &&
-    ['true', 'false'].includes(text('SCANS_ENABLED')) && (!hardOff || text('SCANS_ENABLED') === 'false'), 'fixture_stop_worker_mismatch');
-  return bindings;
 }
 
 async function schedules(api, worker) {
@@ -105,9 +95,10 @@ export async function stopFixtureRun({ activationFile, outputDir, manifestDir = 
   api ??= new CloudflareAPI(credentials.token);
   const operator = new RemoteOperations({ api, accountId: credentials.accountId, manifest: state, now });
   const source = await inspectSource(operator, activation, cohort);
-  await ownedBindings(operator, state, peer, source.commit);
   const auditId = `${cohort.approvalId}-stopped`;
   check((await operator.query('SELECT id FROM audit_events WHERE id=?', [auditId])).length === 0, 'fixture_stop_already_recorded');
+  const ownershipArgs = { api, operator, state, peer, activation, cohort, source, at };
+  const ownership = await inspectStopOwnership(ownershipArgs);
   const output = resolve(outputDir);
   await privatePath(join(output, 'intent.json'), { createParent: true });
   const directory = await lstat(output);
@@ -124,11 +115,12 @@ export async function stopFixtureRun({ activationFile, outputDir, manifestDir = 
   await writePrivateJSON(join(output, 'intent.json'), intent);
   // Read-only identity checks are repeated immediately before the first mutation.
   check(same(source, await inspectSource(operator, activation, cohort)), 'fixture_stop_source_changed');
-  await ownedBindings(operator, state, peer, source.commit);
+  check(same(ownership, await inspectStopOwnership({ ...ownershipArgs, at: now() })), 'fixture_stop_ownership_changed');
   // pause() attempts the D1 barrier even if the hard-off response is ambiguous; it never retries either mutation.
   await operator.pause('staging_fixture_stop');
-  await ownedBindings(operator, state, peer, source.commit, true);
-  if ((await schedules(api, operator.worker)).length === 1) {
+  check(same(source, await inspectSource(operator, activation, cohort)), 'fixture_stop_source_changed');
+  const paused = await inspectStopOwnership({ ...ownershipArgs, at: now(), baseline: ownership });
+  if (paused.cron.length === 1) {
     await api.write('PUT', `${operator.worker}/schedules`, []);
   }
   check((await schedules(api, operator.worker)).length === 0, 'fixture_stop_cron_not_empty');
@@ -136,6 +128,18 @@ export async function stopFixtureRun({ activationFile, outputDir, manifestDir = 
   const details = JSON.stringify({ ...intent, state: 'stopped', stoppedAt: now(), scansPaused: true, workerHardOff: true, schedules: 0 });
   const businessIds = JSON.stringify(cohort.businessIds), scanIds = JSON.stringify(cohort.scanIds);
   await operator.batch([
+    { sql: `SELECT CASE WHEN
+        (SELECT details_json FROM audit_events WHERE id=? AND event_type='staging_fixture_profile' AND subject_id=?) IS ?
+        AND (SELECT details_json FROM audit_events WHERE id=? AND event_type='staging_fixture_activated' AND subject_id=?) IS ?
+        AND (SELECT COUNT(*) FROM audit_events WHERE event_type='staging_fixture_profile' AND subject_id=?)=?
+        AND (SELECT COUNT(*) FROM audit_events WHERE event_type='staging_fixture_activated' AND subject_id=?)=?
+        AND NOT EXISTS(SELECT 1 FROM businesses WHERE enabled<>0 AND id NOT IN(SELECT value FROM json_each(?)))
+        AND NOT EXISTS(SELECT 1 FROM jobs WHERE state IN('pending','claimed','request_started') AND scan_id NOT IN(SELECT value FROM json_each(?)))
+        AND NOT EXISTS(SELECT 1 FROM scans WHERE state IN('planned','running') AND id NOT IN(SELECT value FROM json_each(?)))
+        THEN 1 ELSE json_extract('fixture_stop_ownership_changed','$') END AS owned`,
+      params: [ownership.profileId, cohort.approvalId, ownership.profileRaw, ownership.activationId, cohort.approvalId, ownership.activationRaw,
+        cohort.approvalId, ownership.profileRaw === null ? 0 : 1, cohort.approvalId, ownership.activationRaw === null ? 0 : 1,
+        businessIds, scanIds, scanIds] },
     { sql: `INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json)
       VALUES(?,'staging_fixture_stopped',?,?,CASE WHEN
         EXISTS(SELECT 1 FROM operational_control WHERE id=1 AND scans_paused=1)
@@ -155,7 +159,7 @@ export async function stopFixtureRun({ activationFile, outputDir, manifestDir = 
     FROM operational_control o JOIN recovery_control r ON r.id=o.id WHERE o.id=1`, [businessIds, auditId]);
   check(rows.length === 1 && rows[0].scans_paused === 1 && rows[0].recovery_active === 0 &&
     rows[0].disabled === cohort.businessIds.length && rows[0].details === details, 'fixture_stop_readback_failed');
-  await ownedBindings(operator, state, peer, source.commit, true);
+  await inspectStopOwnership({ ...ownershipArgs, at: now(), baseline: ownership });
   check((await schedules(api, operator.worker)).length === 0, 'fixture_stop_cron_not_empty');
   await writePrivateJSON(join(output, 'result.json'), { ...JSON.parse(details), completedAt: now() });
   return { ok: true, operation: 'stop_staging_fixtures', businessesDisabled: cohort.businessIds.length,

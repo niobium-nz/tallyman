@@ -30,7 +30,7 @@ export function assessScenario(scenario, deploymentIds, now) {
     operations: scenario.operations };
 }
 
-export function evaluate(evidence, release, { now = Date.now(), verifiedProofs = new Set(), verifiedTelemetry = new Set() } = {}) {
+export function evaluate(evidence, release, { now = Date.now(), verifiedProofs = new Set(), verifiedTelemetry = new Set(), verifiedWorkloads = new Set() } = {}) {
   const checks = statuses(), advisories = [], detail = { scenarios: {}, failures: [] };
   const finish = () => ({ public: { gate: 'deployed_cloudflare_free', status: Object.values(checks).every(status => status === 'passed') ? 'passed' : 'failed', checks, advisories }, private: detail });
   if (!matchesSchema(evidence)) { detail.failures.push('invalid_evidence_schema'); return finish(); }
@@ -50,6 +50,7 @@ export function evaluate(evidence, release, { now = Date.now(), verifiedProofs =
   checks.telemetry = evidence.telemetry.invocationLogs && evidence.telemetry.samplingRate === 1 &&
     sameSet(evidence.scenarios.map(s => s.id), Object.keys(SCENARIOS)) &&
     evidence.scenarios.every(scenario => verifiedTelemetry.has(scenario.rawProofSha256)) &&
+    evidence.scenarios.every(scenario => scenario.handler !== 'scheduled' || verifiedWorkloads.has(scenario.workloadProofSha256)) &&
     new Set(samples.map(sample => sample.id)).size === samples.length &&
     Object.values(detail.scenarios).every(result => result.complete) ? 'passed' : 'failed';
   checks.cpu = Object.values(detail.scenarios).every(result => result.cpu) ? 'passed' : 'failed';

@@ -6,6 +6,7 @@ import { verifyArtifact } from '../release/artifact.mjs';
 import { evaluate, sha256 } from './evaluate.mjs';
 import { matchesSchema } from './contract.mjs';
 import { verifyCapturedScenario } from './collect.mjs';
+import { verifyScheduledWorkload } from './workload.mjs';
 import { gateError, readPrivateJSON, writePrivateJSON } from './private-files.mjs';
 
 export function argumentsFor(argv) {
@@ -25,7 +26,7 @@ export async function main(argv = process.argv.slice(2)) {
   // Verify every sealed build/migration byte, not merely a user-supplied digest string.
   const release = await verifyArtifact({ artifactDir: args['--artifact-dir'], lockfile: args['--lockfile'],
     context: { commit: args['--commit'], runId: identity.runId, runAttempt: identity.runAttempt } });
-  const verifiedProofs = new Set(), verifiedTelemetry = new Set(), proofValues = new Map();
+  const verifiedProofs = new Set(), verifiedTelemetry = new Set(), verifiedWorkloads = new Set(), proofValues = new Map();
   if (matchesSchema(input.value)) {
     for (const proof of input.value.proofs) {
       const file = await readPrivateJSON(resolve(dirname(input.path), proof.file));
@@ -36,9 +37,14 @@ export async function main(argv = process.argv.slice(2)) {
     for (const scenario of input.value.scenarios) {
       verifyCapturedScenario(proofValues.get(scenario.rawProofSha256), scenario);
       verifiedTelemetry.add(scenario.rawProofSha256);
+      if (scenario.handler === 'scheduled') {
+        verifyScheduledWorkload(proofValues.get(scenario.rawProofSha256), proofValues.get(scenario.workloadProofSha256),
+          scenario, { rawProofSha256: scenario.rawProofSha256 });
+        verifiedWorkloads.add(scenario.workloadProofSha256);
+      }
     }
   }
-  const report = evaluate(input.value, release, { verifiedProofs, verifiedTelemetry });
+  const report = evaluate(input.value, release, { verifiedProofs, verifiedTelemetry, verifiedWorkloads });
   if (args['--private-report']) await writePrivateJSON(args['--private-report'], report);
   console.log(JSON.stringify(report.public));
   return report.public.status === 'passed' ? 0 : 1;
