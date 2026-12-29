@@ -1,0 +1,182 @@
+# Implementation plan and acceptance criteria
+
+Status: proposed work after design review. This repository currently contains a design package, not an application. The earlier Azure prototype is in another conversation's workspace; its source has not been imported, ported or rerun here. The active design-check workflow validates these documents and contracts only.
+
+Implement against [the architecture](architecture.md), [detailed design](detailed-design.md), [operations plan](operations.md), [cost model](cost-model.md), and [contracts](contracts/). Each phase produces evidence before the next phase introduces a wider operating scope. Completing this document does not enable a schedule, create infrastructure or authorize provider charges.
+
+## Intended code layout
+
+Use React, Vite and TypeScript for the dashboard, with one TypeScript Worker implementing `fetch`, `scheduled` and `queue`. Share validated response types between browser and server. Prefer small modules and direct D1 SQL over a second server framework, ORM or orchestration service.
+
+The following is a proposed tree. Except for the design artifacts and their validator, these files do not exist yet:
+
+```text
+tallyman/
+  cloudflare.config.ts          # Pinned cf CLI configuration and bindings
+  package.json                 # Pinned scripts and dependency versions
+  package-lock.json
+  tsconfig.json
+  vite.config.ts
+  src/
+    worker/
+      index.ts                 # fetch, scheduled and queue entry points
+      auth.ts                  # Access JWT checks and protected asset routing
+      api.ts                   # Read-only handlers matching OpenAPI
+      config.ts                # Validated settings and immutable series inputs
+      scheduler.ts             # Auckland slot admission and bounded planning
+      dispatcher.ts            # Durable delivery reconciliation and enqueue
+      consumer.ts              # Claim, reserve, dispatch, normalize, commit
+      maintenance.ts           # Bounded finalization and retention work
+      db/
+        queries.ts             # Indexed reads and atomic state transitions
+        models.ts
+      provider/
+        contract.ts            # Shared transport and normalized result types
+        dataforseo.ts           # Fixed endpoint, request shape and parser
+        fixture.ts             # Synthetic transport used in local/staging
+    shared/
+      contracts.ts             # Runtime validation plus TypeScript types
+      grid.ts                  # Stable coordinates and point identities
+      scoring.ts               # Coverage, top-20 censoring and comparison
+    web/
+      main.tsx
+      api.ts
+      components/              # Selectors, grid, history, quality and table
+  migrations/                  # Reviewed forward-only SQL migrations
+  config/
+    environments/              # Non-secret IDs and expected binding manifests
+    profiles/                  # Approved public reference configuration only
+  scripts/
+    validate_design.py         # Current design checker
+    bootstrap.ts               # Inventory, apply and read-back reconciliation
+    apply_config.ts            # Owner-only validated configuration changes
+    release.ts                 # Tested artifact promotion and release record
+    smoke.ts                   # Private read-only deployed checks
+    reconcile.ts               # Operator review of unknown provider outcomes
+    calibrate.ts               # Explicitly approved three-point paid calibration
+  tests/
+    fixtures/                  # Synthetic provider data, never real history
+    unit/
+    runtime/                   # D1, queue and scheduler integration tests
+    browser/
+  .github/workflows/
+    design-checks.yml          # Current document/contract validation only
+    ci.yml                     # Added when application checks exist
+    release.yml                # Added after safe staging deployment exists
+```
+
+Use the current Cloudflare `cf` CLI and `cloudflare.config.ts`, as selected in the architecture. Pin the actual supported CLI version and validate configuration against its types when implementation begins. Do not invent commands or translate old Wrangler examples without checking the pinned tool. Keep environment-specific secrets out of configuration, frontend builds and fixture data.
+
+## Phase 1: foundations and local execution
+
+Create the package, pinned toolchain, Worker entry points, static asset build, environment schema and migration runner. Turn [the SQL contract](contracts/schema.sql) into a baseline migration without changing its intended invariants. Import [the disabled pilot example](contracts/pilot.example.json) only through validated configuration tooling. Keep provider transport synthetic by default.
+
+Acceptance evidence:
+
+- A clean checkout installs from the lockfile, builds the browser and Worker, and passes type checks without credentials or cloud access.
+- Local migrations create a fresh database; foreign-key checks and representative query plans succeed. An incremental migration test starts from the previous supported schema and preserves synthetic history.
+- Invalid coordinates, keywords, grid sizes, duplicate point identities, budgets, schedules and identifiers are rejected before storage or enqueue. The pilot produces exactly 49 stable points and 245 planned jobs.
+- Configuration changes that affect measurement semantics create a new immutable comparison series. Renaming a business without changing measurement inputs preserves the intended series according to the detailed contract.
+- Local execution cannot accidentally select the live adapter. A development identity is available only in the explicit local mode; a production build rejects that mode.
+
+Do not copy earlier simulated rankings into production tables as measured results. If the original prototype is later supplied, review its tests and algorithms as source material, then test any reused logic in this runtime.
+
+## Phase 2: provider parsing and score semantics
+
+Implement the fixed DataForSEO Live request and a bounded response parser. Use synthetic fixtures that exercise the documented schema rather than snapshots containing real competitor data. Request depth 100, score organic positions 1 through 20, and enforce the configured 1 MiB response cap. Record minimal normalized provenance and discard the raw response.
+
+The provider test matrix must include:
+
+| Fixture or event | Required result |
+| --- | --- |
+| Paid listing before the target organic listing | Ignore `maps_paid_item`; use the target's `maps_search.rank_group`, not absolute position |
+| Exact Place ID or configured CID target | Match only the configured identity rule; preserve the 20-digit pilot CID as a string |
+| Similar business name or another branch | No fuzzy match and no accidental branch substitution |
+| Target has valid organic rank 1, 3, 10 or 20 | Preserve the exact rank and correct threshold coverage |
+| Target has a valid organic rank above 20 | Record a measured censored score of 21 under the contract |
+| Target absent with valid organic coverage 1 through 20 | Record valid not-found/top-20 absence, scored 21 |
+| Target absent with fewer than 20 usable organic ranks, duplicates or gaps | Mark insufficient or invalid measurement; no invented score 21 |
+| Target found at a valid top-20 rank in a short response | Preserve that observed rank if the response otherwise meets the parser contract |
+| HTTP 200 with outer/task error, missing result, wrong field types or malformed JSON | Classify failure/unknown as appropriate; no successful measurement |
+| Empty response, response exceeding 1 MiB or timed-out response | Record explicit missing/unknown status; never automatically repeat the paid request |
+| Search correction or unexpected settings | Preserve required provenance or reject incompatible semantics according to the detailed design |
+
+Test literal percent and plus keyword encoding and explicit `search_this_area`, `search_places`, zoom, language, device and OS. Verify there is one task per Live call and no user-supplied endpoint or unapproved charge multiplier.
+
+For a synthetic set containing ranks 1, 3, 10, 20, a valid absence and an error, scoring uses five valid observations with scores 1, 3, 10, 20 and 21. The error stays outside score denominators; completion remains five of six. Keep calculation and display precision consistent. Comparisons use matching point IDs and series settings, and disclose unequal coverage.
+
+## Phase 3: durable collection and spending controls
+
+Implement scheduling, bounded job planning, D1 state transitions, queue delivery hints and consumer execution. D1 remains authoritative when messages duplicate or expire. Use the queue settings and work-per-tick limits from [operations](operations.md); do not attempt all 245 provider calls in one invocation.
+
+Use integration tests around actual database constraints and transactions, with a synthetic transport counting dispatches. Test observable guarantees rather than duplicating helper implementation:
+
+1. Two concurrent consumers receive the same job. At most one obtains dispatch authority and one automatic provider call occurs. Duplicate terminal deliveries return without provider traffic or additional budget reservation.
+2. Concurrent jobs compete for the final budget allocation. Atomic admission allows only the affordable work; reservations never exceed the configured cap. Unknown outcomes retain their reservation, and money uses integer micro-USD.
+3. Inject failure before admission, after durable job creation, after enqueue, after claim/reservation, immediately before network dispatch, after dispatch, and after result commit before queue acknowledgement. Recovery preserves the documented state and never creates a second automatic paid attempt.
+4. If a request may have reached the provider and the outcome is lost, the job becomes unknown/ambiguous. Expiring a lease does not erase the dispatch marker. Manual reconciliation cannot silently convert uncertainty into a free retry.
+5. Lose or expire a queue message. A later bounded dispatcher tick redelivers eligible durable work. Replaying a message after completion does not repeat a paid request. Work beyond the collection window remains visibly missed/partial.
+6. Set operational pause during planning and before dispatch. No new provider calls start after the consumer observes the pause; already dispatched calls may finish. The hard stop remains independent of deploy-time application defaults.
+7. Repeat the same scheduled tick and deliver delayed ticks. One local weekly slot admits at most one scan. Test `Pacific/Auckland` daylight saving: Wednesday 12:00 is Tuesday 23:00 UTC in January and Wednesday 00:00 UTC in July. Test weeks on both sides of each DST transition, late-start expiry and a changed schedule.
+8. Restore a database snapshot that predates already charged work while newer queue messages still exist. Keep the recovery barrier active, reconcile affected slots, and resume only permitted future work. Restoration must not cause paid replay.
+9. Finalize a partially completed scan, then replay finalization. Counts and summary state remain correct and idempotent. Retention removes only eligible rows in bounded batches and retains required explanation/accounting data.
+
+Acceptance is demonstrated by database state, dispatch counts, reservations and final API-visible outcomes for each scenario. Mock success-only tests do not establish these guarantees. Local tests precede a small synthetic concurrency and recovery exercise in isolated staging.
+
+## Phase 4: private dashboard and API
+
+Implement [the OpenAPI contract](contracts/openapi.json), same-origin browser requests and protected static assets. The dashboard provides business/keyword/date selection, coordinate grid, before/after comparison, trends, quality status and CSV export. It remains useful without a basemap; optional tiles must meet the selected provider's terms.
+
+Acceptance evidence:
+
+- Anonymous, expired, wrong-issuer and wrong-audience identities are denied by the maintained Access JWT verifier. Signing-key failure denies access; valid key rotation recovers correctly. A bare identity/email header never grants access.
+- The Worker runs authentication before protected asset serving. Root, nested SPA routes, hashed assets, API, exports and unknown paths are checked on the deployed hostname. Disabled service/preview hostnames do not expose an alternate route to data.
+- Authenticated API responses are private and not stored in shared caches. Unknown API paths return JSON 404. Error responses reveal neither provider credentials nor raw provider data.
+- Browsing, reloading, changing selectors, polling scan progress and exporting cause zero provider submissions and zero new spend reservations. Verify this using the fixture transport counter and ledger, not only code inspection.
+- Missing, insufficient and unknown observations have distinct labels and accessible text. They are never colored or scored as position 21. The UI shows valid-measurement coverage, scan freshness and partial completion alongside summary scores.
+- Comparison refuses incompatible series or clearly explains why they cannot be directly compared. Previous results remain visible when a newer scan fails.
+- Keyboard use, focus order, small-screen layout and a readable data table work without relying on pin color. CSV values preserve identifier strings and neutralize spreadsheet formula interpretation where text can begin with formula characters.
+- Synthetic browser checks cover the complete read flow and one before/after example. External tiles are stubbed or disabled in tests so display checks neither depend on third-party availability nor violate tile usage policy.
+
+## Phase 5: staging, release automation and Free-tier proof
+
+Implement bootstrap reconciliation and the CI/CD sequence in [operations](operations.md). Provision separate staging resources with synthetic data, fixture transport and no DataForSEO credentials. Keep automatic production collection disabled. Test the exact built bundle that will be promoted; documentation-only changes continue to run design validation without deployment.
+
+Release automation acceptance:
+
+- Pull-request checks have no deployment/provider secrets. Trusted deployment uses pinned Actions and tools, least-privilege credentials, environment isolation and one serialized production release.
+- Bootstrap reruns without unintended changes, refuses conflicting resource ownership/bindings, and produces a redacted read-back report. Staging cannot bind to production D1 or queue IDs.
+- An additive migration is rehearsed from both an empty database and the prior schema. A failed smoke test keeps collection paused. Compatible Worker rollback and D1 restoration are rehearsed separately.
+- Production promotion identifies the tested commit, artifact digest, Worker version, schema version and rollback target. Promotion does not rebuild untested application code.
+- No provider call is used as deployment smoke validation. Authentication, static assets, health and existing-data reads supply the checks.
+
+Cloudflare Free is a measured release gate, not a consequence of selecting small services. Exercise deployed `fetch`, `scheduled` and `queue` handlers using Cloudflare CPU telemetry. Include cold Worker execution, cold Access key retrieval and JWT verification, protected static routing, the maximum planned job batch, representative D1 reads/writes, and a synthetic DataForSEO response with 100 result items. Include near-1-MiB accepted bodies and over-limit rejection, with the same parsing and validation path used in production.
+
+For each representative handler scenario, collect at least 100 invocations including cold executions where reproducible; retain aggregate CPU, wall-time, errors and D1/queue operation counts privately. Target p95 CPU at or below 5 ms, no observed invocation at or above the Free 10 ms CPU limit, and zero CPU-limit exceptions. Verify account-wide request, queue, D1 and logging allowances have the headroom calculated in [the cost model](cost-model.md). Local timing and elapsed network latency do not prove CPU eligibility.
+
+Finite measurements do not guarantee every future call fits. Set release rejection and runtime pause criteria for CPU-limit errors, response shape growth and quota exhaustion. If the gate fails, reduce work per invocation, simplify authentication/routing or parsing, and repeat only affected measurements. Reduce response depth only if top-20 completeness remains defensible. A paid plan, larger runner or new service is a separate owner decision; there is no automatic plan upgrade.
+
+## Phase 6: calibrated production pilot
+
+Before any live query, complete the release inputs in [decisions](decisions.md): selected account/hostname, Access membership, private provider secrets, verified business identity, accepted retention/display terms, provider-side cost limits, application budget, responsible owner and explicit allowance for paid calibration. Staging remains synthetic and credential-free.
+
+Start production with the read-only dashboard and collection disabled. Verify the public listing identity and configured search settings. With the agreed paid allowance, collect one selected keyword at the centre and two outer grid points: three Live tasks, approximately USD 0.006 at the checked base rate, with USD 0.0075 reserved under the example's per-job reservation. Calibration consumes the same budget ledger as normal scans and uses a distinct calibration purpose/series so it cannot masquerade as the first full baseline.
+
+Compare the three observations with same-time checks at the intended locations, or an independent grid tool where available. Confirm the correct branch, plausible geographic variation, organic rank semantics, sufficient depth and actual provider cost. Exact equality with a personalized consumer Maps session is not required; systematic identity or location differences must be resolved. Do not repeatedly resubmit uncertain tasks to make calibration look complete.
+
+For calibration, leave the weekly `schedules` row absent. After approval, the owner CLI creates the distinct three-point configuration and `manual:<approval-id>` scan, then temporarily enables the business, environment hard switch and D1 operational control. The normal consumer and all budget/deadline checks apply. After three jobs become terminal, restore the pause and hard stop before reviewing results. Do not introduce a calibration bypass around spending controls. Schedule calibration on a different UTC day from the first 245-job weekly scan, or explicitly review a revised daily cap.
+
+Then install the weekly schedule with its next future slot and enable one weekly 245-job scan for Mrs Bun Three Kings only. Acceptance requires:
+
+- Admission within 30 minutes of Wednesday 12:00 Auckland time and completion within six hours under normal provider availability.
+- Exactly 245 planned jobs, at most one automatic paid dispatch per job, expected reservations, and provider billing reconciled to recorded outcomes.
+- No unexplained CPU-limit failures, cross-environment writes, authentication gaps or quota violations. Any unknown/partial result is visible and investigated before expansion.
+- Correct grid, keyword selection, completion/quality summaries and downloadable CSV in the private dashboard. The first live baseline is labeled by its actual measurement time.
+
+Review the next weekly scan to verify historical comparison and observe an ordinary operating cycle. Expand to another business, a larger grid or a higher frequency only after updating the capacity estimate and approved budget. Record actual maintenance effort and outstanding issues; do not claim a maintenance target has been met solely because the first scan succeeded.
+
+## Completion evidence
+
+The implementation is ready for routine use when the owner can follow the runbook to pause/resume collection, deploy a tested release, rotate credentials, identify unknown outcomes and restore data without accidental repeat charges. Keep a private release record containing the functional test results, deployed CPU/quota measurements, access checks, migration/restore rehearsal, calibration evidence and first weekly billing reconciliation.
+
+The public repository may record that checks passed and link to source revisions. It must not contain credentials, user allowlists, raw provider responses, operational backups or real ranking history. Until these phases are complete, label the service as design, development or pilot according to its actual state.

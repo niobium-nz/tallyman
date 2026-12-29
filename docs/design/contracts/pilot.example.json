@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "enabled": false,
+  "business": {
+    "id": "mrs-bun-three-kings",
+    "name": "Mrs Bun - Three Kings",
+    "target": { "kind": "place_id", "value": "ChIJx2K7HMBHDW0RoLme0MjPN54" },
+    "referenceCid": "11400809443112171936",
+    "centre": { "latitude": -36.9088077, "longitude": 174.7559719 },
+    "identityProvenance": "Prior investigation; revalidate before live collection"
+  },
+  "keywords": ["dumplings", "bao buns", "chinese food", "pork buns", "chinese takeaway"],
+  "grid": { "size": 7, "spacingMetres": 750, "excludedPointIndexes": [] },
+  "schedule": { "timeZone": "Pacific/Auckland", "weekday": "Wednesday", "localTime": "12:00", "lateStartWindowHours": 24 },
+  "search": {
+    "provider": "dataforseo-live",
+    "languageCode": "en",
+    "device": "desktop",
+    "os": "windows",
+    "zoom": 17,
+    "depth": 100,
+    "scoredDepth": 20,
+    "searchThisArea": true,
+    "searchPlaces": false,
+    "scoringVersion": 1
+  },
+  "limits": {
+    "maxJobsPerScan": 245,
+    "monthlyBudgetMicrousd": 5000000,
+    "reservationPerJobMicrousd": 2500,
+    "maxProviderResponseBytes": 1048576,
+    "providerTimeoutSeconds": 20,
+    "automaticPaidAttemptsPerJob": 1
+  },
+  "retention": { "resultMonths": 13, "rawProviderResponses": false }
+}
