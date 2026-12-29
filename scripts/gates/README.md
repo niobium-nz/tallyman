@@ -102,21 +102,65 @@ The reset-free proposal holds **395 new synthetic jobs, reserving 987,500 micro-
 - After those windows, import 50 explicitly aged synthetic retention jobs under the same reservation guards. Five ordinary deadline-maintenance passes under both collection pauses must cancel their unpaid jobs and finalize 50 summaries before operations capture. The operations-only branch cannot terminalize pending jobs.
 - Then 100 operations-only invocations occupy an isolated 100-hour window on `45 * * * *`. This fixture supplies two full 25-job/25-summary deletions and, if no other eligible history exists, 98 idle retention invocations. Verify actual counts and disclose any different mix. This does not establish a maximum 100-row audit cleanup or maximum work in every alert/CPU-signal branch. The combined timing proposal is about 153 hours, within the seven-day evidence window. Remove the dispatcher trigger and verify quiescence before operations capture. Inclusive telemetry upper bounds end one millisecond before the next window so boundary ticks are not counted twice.
 
-The staging preparation tool below seeds the submission cohorts with normal schema, immutable accounting and budget guards, starting jobs pending and businesses disabled. The current weekly admission requires Wednesday noon and calibration accepts at most three points; neither is the setup path for this plan. The planner itself executes nothing. The bounded start/stop commands below handle profile changes and activation. The retention builder described below is implemented; its protected import/setup wrapper and capture runner remain separate work. Pause and verify quiescence before the later oversized profile change, keep executable bytes unchanged, and record real version readback and actual capture intervals. Respect normal 24-hour scan deadlines; planned timing is not a guarantee of completion. Do not enable future-dated fixtures early: the dispatcher currently checks their deadline, rather than waiting for their scheduled time.
+The staging preparation tool below seeds the submission cohorts with normal schema, immutable accounting and budget guards, starting jobs pending and businesses disabled. The current weekly admission requires Wednesday noon and calibration accepts at most three points; neither is the setup path for this plan. The planner itself executes nothing. The bounded commands below handle submission and retention setup. Controlled delivery resume, lost-publication rehearsal and the capture runner remain separate work. Pause and verify quiescence before the later oversized profile change, keep executable bytes unchanged, and record real version readback and actual capture intervals. Respect normal 24-hour scan deadlines; planned timing is not a guarantee of completion. Do not enable future-dated fixtures early: the dispatcher currently checks their deadline, rather than waiting for their scheduled time.
 
 The nominal 1,035 Queue operations are only a lower bound for 345 writes/reads/deletes. The 50 retention jobs add no Queue publications or paid attempts. Repair/delivery overhead, retention setup and D1 usage remain unmeasured. Missing or stale observations remain unknown. A supplied quota deficit produces `blocked_headroom` and exit 1; otherwise exit 0 means only that a proposal file was created. No output claims a passed measurement gate, future account capacity, or execution authorization. Re-read budgets, daily attempts and account headroom before each eventual work window.
 
 ## Retention fixture and operations capture
 
-`retention-fixture.mjs` exports the pure `buildRetentionFixture({runId, sourceCommit, now})` builder; it is not an executable import command. Its 32-statement atomic batch creates five disabled configs, ten synthetic keywords per config and one included grid point: 50 pending unpaid jobs, with 125,000 micro-USD held permanently. It does not enable a business, publish a job, create a provider intent, fabricate a result, finalize a scan or delete data. A protected staging wrapper must verify the sealed artifact, ownership, both pauses, absent provider credentials and actual quota headroom before executing the batch once.
+`retention-fixture.mjs` exports the pure `buildRetentionFixture({runId, sourceCommit, now})` builder. Its 32-statement batch creates five disabled configs, ten synthetic keywords per config and one included grid point: 50 pending unpaid jobs, with 125,000 micro-USD held permanently. The protected import command below wraps it in one atomic transaction with source, CPU and budget assertions. It does not enable a business, publish a job, create a provider intent, fabricate a result, finalize a scan or delete data.
 
 Creation times and the retained import marker use the actual current clock. Only the schedule is deliberately historical, explicitly labelled as synthetic and never a historical provider observation. The shared `retentionFixtureTiming(nowSeconds)` helper selects the first UTC day of the month 14 months before import, safely earlier than the 13-month retention boundary, and derives its Auckland budget month. The planner uses that same helper at its proposed import time and outputs milliseconds. Supply a fresh observed ledger entry for that historical month, including recovery offsets and any tighter cap; missing capacity is not zero. Recompute at actual import time, especially across a month boundary, and stop if the required month or capacity differs.
 
 All normal schema, reservation and recovery triggers remain active. The historical schedule must be later than `recovery_control.blocked_before`; an already advanced barrier makes the fixture ineligible. Order the recovery rehearsal accordingly and never lower the barrier. Existing unfinished work, schedules, enabled businesses or conflicting IDs refuse the entire batch. No previous paid timestamp, scan identity, reservation, cap or result is rewritten.
 
-Keep `SCANS_ENABLED=false`, D1 collection paused and businesses disabled during five ordinary collector maintenance passes at the actual current time. Each pass expires and finalizes one old scan. Confirm 50 cancelled unpaid jobs, 50 one-point summaries and current completion times before starting the operations-only window. Its hourly branch only deletes eligible terminal detail; it cannot prepare these rows itself. Retain the observed date range, row counts and unchanged reservation totals privately. The protected maintenance/operations setup command remains to be implemented; a SQL seed alone is not a measured workload.
+Keep `SCANS_ENABLED=false`, D1 collection paused and businesses disabled during five ordinary collector maintenance passes at the actual current time. Each pass expires and finalizes one old scan. Confirm 50 cancelled unpaid jobs, 50 one-point summaries and current completion times before starting the operations-only window. Its hourly branch only deletes eligible terminal detail; it cannot prepare these rows itself. Retain the observed date range, row counts and unchanged reservation totals privately. A SQL seed alone is not a measured workload.
 
 With no additional eligible history, the 100 captured operations invocations contain two full batches of 25 jobs and 25 summaries, followed by 98 idle retention ticks. These are maximum **job and summary deletion counts**, not a claim about 100 audit deletions or every operations branch. Record actual per-invocation counts, audit cleanup and alerts separately. Keep the same sealed executable bytes across all scenarios; the 25-row limits must be included before the benchmark begins. Cleanup retains scan/accounting tombstones, configs and unresolved paid evidence. All 395 reservations still total 987,500 micro-USD afterward, and reseeding cannot recover that capacity.
+
+### Protected retention commands
+
+Use the same protected, serialized operator context and private-file rules as submission preparation. After the oversized cohort has actually finished, stop it, verify quiescence and restore the same sealed artifact. Use that restoration result's `release` as the new paused source identity. Pause the owned staging Queue with `queue-control.mjs pause` if needed, then verify quiescence again. Both manifests, a passed source release, zero Worker Cron, paused Queue delivery and both collection pauses are required. Provider credentials and bindings are forbidden.
+
+The private retention request is exactly `{schemaVersion: 1, environment: "staging", runId, release}`. `runId` is a unique lowercase slug of at most 32 characters. `release` has the same closed `commit`, `runId`, `runAttempt`, `artifactDigest` and `versionId` fields as a submission fixture request. The import clock and historical schedule are computed by the command; do not supply fabricated timestamps.
+
+```sh
+node scripts/gates/prepare-retention.mjs prepare --apply --environment staging --request /private/gate/retention-request.json --artifact-dir /private/release/artifact --headroom /private/gate/retention-headroom.json --budget-month YYYY-MM --quiescence-verified --headroom-reviewed --output-dir /private/gate/import-retention
+```
+
+`--budget-month` must match the reviewed plan and the month derived from the actual import clock. The command reads current policies and all held reservations, including recovery offsets; it preserves tighter limits. An absent historical-month policy is eligible for normal creation only when the database positively shows no held amount in that month. A month rollover, insufficient capacity, CPU/source change or ambiguous batch response refuses a successful receipt. The exclusive private intent remains available for inspection; never replay it automatically.
+
+Start ordinary maintenance with a finite expiry that leaves time for setup and the later 100-hour capture:
+
+```sh
+node scripts/gates/retention-window.mjs start-maintenance --apply --environment staging --prepared /private/gate/import-retention/result.json --artifact-dir /private/release/artifact --headroom /private/gate/maintenance-headroom.json --until EPOCH_SECONDS --quiescence-verified --headroom-reviewed --output-dir /private/gate/start-maintenance
+```
+
+This changes only `STAGING_BENCHMARK_UNTIL` before installing the dispatcher Cron. The expiry must be in the future and no later than seven days after import. Startup rejects an expiry that cannot accommodate five planned quarter-hour ticks, a handoff interval and the following 100-hour operations window. It preserves executable bytes, all other bindings, disabled businesses, both collection pauses and paused Queue delivery. An expired old deadline must be replaced before maintenance can run. A deadline profile is recorded privately and in D1; the same resulting Worker version is retained through operations capture.
+
+After ordinary maintenance has produced all five cancelled scans and 50 matching summaries, finish the maintenance phase:
+
+```sh
+node scripts/gates/retention-window.mjs finish-maintenance --apply --environment staging --maintenance /private/gate/start-maintenance/result.json --output-dir /private/gate/finish-maintenance
+```
+
+The command verifies the genuine deadline cancellations and removes only the dispatcher Cron. Its receipt does **not** establish quiescence. Verify that all earlier invocations have ended, obtain fresh account headroom and then start operations capture:
+
+```sh
+node scripts/gates/retention-window.mjs start-operations --apply --environment staging --maintenance /private/gate/start-maintenance/result.json --finished /private/gate/finish-maintenance/result.json --artifact-dir /private/release/artifact --headroom /private/gate/operations-headroom.json --quiescence-verified --headroom-reviewed --output-dir /private/gate/start-operations
+```
+
+Only `45 * * * *` is installed. The finite expiry must cover the first eligible `:45` tick and the following 100-hour capture window. That first boundary is fixed before the Cron mutation; slow setup cannot silently advance it and exclude an early cleanup invocation. If the boundary is crossed before setup is confirmed, inspect the private intent and actual invocations before replanning. Record actual invocation and workload counts. No resident command waits for the full window. Source, profile, cohort, CPU and accounting journals remain guarded, and collection stays paused throughout.
+
+After capture, or to stop an interrupted phase, use that phase's intent or result:
+
+```sh
+node scripts/gates/retention-window.mjs stop --apply --environment staging --run /private/gate/start-operations/result.json --output-dir /private/gate/stop-retention
+```
+
+Stop remains available after expiry and after eligible jobs and summaries have been deleted. It verifies the current run's durable source/profile association before changing controls, so a stale receipt cannot stop newer work. It preserves permanent reservations and audit evidence, keeps both collection pauses and Queue delivery paused, and removes only the phase's owned Cron. General emergency pause remains a separate [operations command](../ops/README.md).
+
+Failed starts independently attempt both collection pauses and removal of their owned Cron. Collection pauses alone do not suppress retention or maintenance handlers. A cleanup-incomplete error requires verification of actual controls and Cron; an ambiguous removal is not automatically replayed. These commands establish setup and cleanup receipts; they do not assemble or pass the deployed evidence gate.
 
 ## Paused staging fixture preparation
 
