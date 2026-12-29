@@ -88,6 +88,12 @@ export async function prepareCalibration(options) {
 /** No permission to spend is obtained by loading a receipt. Activation rechecks the complete gate. */
 export async function loadPreparedCalibration(options,{ activation = false } = {}) {
   const run = (await readPrivateJSON(options.preparedFile,262144)).value;
+  return loadPreparedValue(run,options,{ activation });
+}
+
+/** The protected secret-sync job obtains this same private receipt from its durable authorization.
+ * Loading it verifies source/plan identity; it never grants permission to activate collection. */
+export async function loadPreparedValue(run,options,{ activation = false } = {}) {
   check(exact(run,['schemaVersion','operation','state','createdAt','request','target','source','sourceVersion','sourceBindings',
     'queueSnapshot','plan','planDigest','evidenceSha256','providerReviewSha256','providerProofSha256','headroom',
     'scansPaused','workerHardOff','completedAt']) && run.schemaVersion === 1 && run.operation === 'prepare_production_calibration' &&

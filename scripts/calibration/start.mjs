@@ -3,24 +3,11 @@ import { isDeepStrictEqual as same } from 'node:util';
 import { inspectCalibrationTarget } from './preflight.mjs';
 import { inspectCalibrationState } from './state.mjs';
 import { writePrivateJSON } from '../gates/private-files.mjs';
-import { check,CRON,targetOf,approvalRow,phaseRow,insertJournal,confirmJournal,requireJournals,privateOutput,
+import { validateStopLineage } from './stop.mjs';
+import { check,digest,CRON,targetOf,phaseRow,insertJournal,confirmJournal,requireJournals,privateOutput,
   refreshApproval,loadPreparedCalibration } from './control.mjs';
 
-const secretName = 'DATAFORSEO_APIKEY_BASE64';
 const withSwitch = (bindings,enabled) => bindings.map(row => row.name === 'SCANS_ENABLED' ? { ...row,text:String(enabled) } : row);
-const withSecret = bindings => [...bindings.filter(row => row.name !== secretName),{ name:secretName,type:'secret_text' }];
-function secretValue(env) {
-  check(!Object.keys(env).some(key => key.startsWith('DATAFORSEO') && key !== secretName),'calibration_credential_shape_invalid');
-  const value = env[secretName];
-  check(typeof value === 'string' && value.length > 0 && value.length <= 8192 &&
-    /^[A-Za-z0-9+/]+={0,2}$/.test(value),'calibration_credential_shape_invalid');
-  const decoded = Buffer.from(value,'base64');
-  check(decoded.toString('base64') === value && decoded.every(byte => byte >= 0x20 && byte < 0x7f),
-    'calibration_credential_shape_invalid');
-  const text = decoded.toString('ascii'), separator = text.indexOf(':');
-  check(separator > 0 && separator < text.length - 1,'calibration_credential_shape_invalid');
-  return value;
-}
 function remaining(c) {
   check(c.plan.expected.deadlineAt - c.now() > 1200,'calibration_insufficient_remaining_time');
 }
@@ -36,40 +23,30 @@ async function append(c,row,snapshot) {
   const result = await c.operator.batch([snapshot.guard,insertJournal(row)]); confirmJournal(result.at(-1),row);
 }
 
-/** Secret and setting writes are each attempted once. No provider endpoint is called here. */
+/** Continue a confirmed secret handoff with fresh authorization. No credential value is read here. */
 async function runCalibrationStart(options,trace) {
   check(options.quiescenceVerified === true,'calibration_quiescence_review_required');
   const c = await loadPreparedCalibration(options,{ activation:true });
-  const original = { version:c.run.sourceVersion,bindings:c.run.sourceBindings };
-  const approved = approvalRow(c.plan), journals = [approved];
-  const before = await prepared(c,original,journals);
-  const output = await privateOutput(options.outputDir,['intent.json','secret-result.json','switch-intent.json',
+  const initial = await inspectCalibrationState(c,{ phase:'prepared' });
+  const lineage = validateStopLineage(c,initial.snapshot.journals);
+  check(lineage.journals.length === 4 && lineage.journals[3].id === `${c.plan.approvalJournalId}-secret-synced` &&
+    lineage.worker.bindings.find(row => row.name === 'SCANS_ENABLED')?.text === 'false','calibration_secret_handoff_required');
+  const journals = [...lineage.journals], secretWorker = lineage.worker;
+  const before = await prepared(c,secretWorker,journals,initial.cpuSnapshot);
+  const output = await privateOutput(options.outputDir,['intent.json','switch-intent.json',
     'switch-result.json','activation-intent.json','activation-result.json','cron-intent.json','result.json']);
-  const intent = { schemaVersion:1,operation:'start_production_calibration',state:'intent',createdAt:c.now(),
-    approvalId:c.plan.approvalId,planDigest:c.run.planDigest,target:targetOf(c),sourceVersion:original.version,
-    sourceBindings:original.bindings,evidenceSha256:c.evidenceSha256,
-    providerReviewSha256:c.providerReviewSha256,providerProofSha256:c.providerProofSha256,
-    quiescenceVerified:true };
+  const intent = { schemaVersion:1,operation:'continue_production_calibration',state:'intent',createdAt:c.now(),
+    approvalId:c.plan.approvalId,planDigest:c.run.planDigest,target:targetOf(c),
+    authorizationDigest:digest(JSON.parse(journals[1].details_json)),secretVersion:secretWorker.version,
+    secretBindings:secretWorker.bindings,evidenceSha256:c.evidenceSha256,
+    providerReviewSha256:c.providerReviewSha256,providerProofSha256:c.providerProofSha256,quiescenceVerified:true };
   await writePrivateJSON(join(output,'intent.json'),intent);
-  await refreshApproval(c,options);
-  const intentRow = phaseRow(c,'activation-intent',intent,intent.createdAt);
-  await append(c,intentRow,await prepared(c,original,journals,before.cpuSnapshot)); journals.push(intentRow);
-  await prepared(c,original,journals,before.cpuSnapshot);
-  // Reading the provider credential is deliberately after the complete gate and target checks.
-  const credential = secretValue(options.env ?? process.env);
-  const result = await c.api.write('PUT',`${c.operator.worker}/secrets`,{ name:secretName,type:'secret_text',text:credential });
-  check(result?.name === secretName && result.type === 'secret_text','calibration_secret_write_unconfirmed');
-  const secretWorker = await inspectCalibrationTarget(c,{ expectedBindings:withSecret(original.bindings) });
-  const secretReceipt = { schemaVersion:1,operation:'sync_calibration_secret',createdAt:c.now(),
-    approvalId:c.plan.approvalId,planDigest:c.run.planDigest,beforeVersion:original.version,
-    version:secretWorker.version,bindings:secretWorker.bindings };
-  const secretRow = phaseRow(c,'secret-synced',secretReceipt,secretReceipt.createdAt);
-  await append(c,secretRow,await prepared(c,secretWorker,journals,before.cpuSnapshot)); journals.push(secretRow);
-  await writePrivateJSON(join(output,'secret-result.json'),secretReceipt);
   await refreshApproval(c,options);
   const switchIntent = { schemaVersion:1,operation:'enable_calibration_worker',createdAt:c.now(),
     approvalId:c.plan.approvalId,planDigest:c.run.planDigest,beforeVersion:secretWorker.version,
-    beforeBindings:secretWorker.bindings,requestedBindings:withSwitch(secretWorker.bindings,true) };
+    beforeBindings:secretWorker.bindings,requestedBindings:withSwitch(secretWorker.bindings,true),
+    evidenceSha256:c.evidenceSha256,providerReviewSha256:c.providerReviewSha256,
+    providerProofSha256:c.providerProofSha256,quiescenceVerified:true };
   await writePrivateJSON(join(output,'switch-intent.json'),switchIntent);
   const switchIntentRow = phaseRow(c,'switch-intent',switchIntent,switchIntent.createdAt);
   await append(c,switchIntentRow,await prepared(c,secretWorker,journals,before.cpuSnapshot)); journals.push(switchIntentRow);

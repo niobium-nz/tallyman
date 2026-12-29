@@ -10,9 +10,12 @@ test('CLI has no verifier override and requires explicit production scope and ac
   assert.equal(argumentsFor(prepare).command,'prepare');
   const start=['start',...prepare.slice(1),'--prepared','prepared','--quiescence-verified'];
   assert.equal(argumentsFor(start).command,'start');
+  assert.equal(argumentsFor(['authorize',...start.slice(1)]).command,'authorize');
   for(const args of [[],prepare.filter(item=>item!=='--apply'),prepare.map(item=>item==='production'?'staging':item),
     [...prepare,'--skip-gate'],[...prepare,'--verifyGateEvidence','passed'],[...prepare,'--environment','production'],
-    start.filter(item=>item!=='--quiescence-verified')]) assert.throws(()=>argumentsFor(args));
+    start.filter(item=>item!=='--quiescence-verified'),
+    ['authorize',...start.slice(1).filter(item=>item!=='--quiescence-verified')],
+    ['sync-secret',...start.slice(1)]]) assert.throws(()=>argumentsFor(args));
   for(const command of ['stop','finish']) assert.equal(argumentsFor([command,'--apply','--environment','production',
     '--artifact-dir','sealed','--output-dir','private','--prepared','prepared']).command,command);
 });

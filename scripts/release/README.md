@@ -17,7 +17,7 @@ node --test tests/release/*.test.mjs
 
 Build and PR jobs receive none of these credentials. `DATAFORSEO_APIKEY_BASE64`, the supplied Base64 login/password credential, belongs only to a later protected production secret-sync gate. This workflow never reads it, passes it to `cf`, or places it in an artifact. Staging must have no `DATAFORSEO_` binding. Existing production secret binding names must remain identical across a release; the workflow does not claim to verify secret values or repair a changed secret.
 
-The [calibration CLI](../calibration/README.md) implements the separate three-point lifecycle and verifies complete Free-gate evidence before reading the provider credential. It is not invoked by this workflow. The protected handoff from the existing GitHub secret to that operator lifecycle is still required before live use; do not upload private gate/provider evidence as public Actions artifacts.
+The [calibration lifecycle](../calibration/README.md) verifies complete private Free-gate evidence locally, then authorizes one protected GitHub synchronization of the existing secret while collection stays paused. Its separate workflow checks the exact successful source Release run and sealed artifact; private gate/provider evidence stays outside public Actions artifacts. Local activation rechecks the full evidence and confirmed sync lineage without needing the provider credential. None of these actions is invoked by the release workflow.
 
 ## Artifact and deployment contract
 

@@ -2,9 +2,7 @@
 
 This implements the operator controls for [#12](https://github.com/niobium-nz/tallyman/issues/12). It does not establish a deployed Free pass, provider completeness or a successful pilot. Complete [#11](../gates/README.md) before live use. The ordinary release workflow leaves collection paused and never synchronizes provider credentials or runs these commands.
 
-These are operator CLI controls. The protected handoff from the existing GitHub-only provider secret remains an integration task before live use. Do not copy its value into this checkout or upload private evidence to public Actions artifacts to bridge that gap.
-
-Use a trusted checkout of the tested revision, its original sealed artifact, complete environment manifests and one serialized protected production operations context. Never run release, recovery or another operations session concurrently. Supply `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `TALLYMAN_ACCESS_EMAILS` and `ACCESS_SERVICE_TOKEN_ID` through protected environment inputs. The existing `DATAFORSEO_APIKEY_BASE64` secret is used only by `start`, after the complete gate and target checks. Keep it out of command arguments, configuration, receipts and logs. No command contacts the ranking provider directly; activated jobs use the ordinary Worker dispatcher and consumer.
+Use a trusted checkout of the tested revision, its original sealed artifact, complete environment manifests and one serialized protected production operations context. Never run release, recovery or another operations session concurrently. Supply `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `TALLYMAN_ACCESS_EMAILS` and `ACCESS_SERVICE_TOKEN_ID` through protected environment inputs. The existing GitHub `DATAFORSEO_APIKEY_BASE64` secret stays in the [protected secret-sync workflow](../../.github/workflows/calibration-secret.yml); local commands do not need its value. Keep it out of command arguments, configuration, receipts and logs. No command contacts the ranking provider directly; activated jobs use the ordinary Worker dispatcher and consumer.
 
 Keep requests, evidence, provider captures and receipts outside the public checkout in mode-0700 directories and mode-0600 files. Output files are exclusive and cannot be overwritten. Public output contains fixed aggregate status only. The code-only verifier/API adapters used by tests are not CLI options; synthetic evidence cannot authorize the real command.
 
@@ -47,13 +45,23 @@ umask 077
 node scripts/calibration/cli.mjs prepare --apply --environment production --request /private/calibration/request.json --evidence /private/gate/evidence.json --artifact-dir /private/release/artifact --headroom /private/calibration/headroom.json --provider-review /private/calibration/provider-review.json --provider-proof /private/calibration/provider-proof.json --output-dir /private/calibration/prepared
 ```
 
-Before activation, observe that earlier invocations have ended and refresh usage/provider evidence as needed. Activation re-evaluates the same Free evidence and exact untouched cohort. The 24-hour job deadline starts at preparation; more than 20 minutes must remain before activation. The reserve is not a delivery guarantee.
+Before authorization, observe that earlier invocations have ended and refresh usage/provider evidence as needed. The 24-hour job deadline starts at preparation; more than 20 minutes must remain before activation. The reserve is not a delivery guarantee.
+
+```sh
+node scripts/calibration/cli.mjs authorize --apply --environment production --prepared /private/calibration/prepared/result.json --request /private/calibration/request.json --evidence /private/gate/evidence.json --artifact-dir /private/release/artifact --headroom /private/calibration/headroom.json --provider-review /private/calibration/provider-review.json --provider-proof /private/calibration/provider-proof.json --quiescence-verified --output-dir /private/calibration/authorized
+```
+
+Authorization re-evaluates all private proofs and writes a short-lived, scope-bound durable record containing the exact prepared/source association. Both stops remain active. Keep the private proof files local. Dispatch **Calibration secret sync** on `main` with the same approval ID, successful source Release run ID and source run attempt, then complete the existing production environment review promptly. Authorization expires after at most 15 minutes and before the cohort loses its activation time reserve. Expiry does not grant permission to repeat preparation under another ID.
+
+The workflow verifies the protected environment and exact successful source release, downloads only that release's public sealed code artifact, and checks the private durable authorization/cohort before a separate step receives the GitHub provider secret. That step repeats the checks, atomically records one secret-sync attempt, performs one secret PUT and records the verified resulting Worker version. It keeps both stops active, with no Cron or weekly schedule. It uploads no private artifact and prints only aggregate status. An interrupted claim or write cannot be replayed by rerunning the job. A completed authorization cannot be reused for routine credential rotation.
+
+After confirmed synchronization, refresh usage/provider evidence and observe quiescence again. `start` re-evaluates the same Free evidence, current evidence and exact untouched cohort, verifies the complete durable sync lineage, and continues without reading the provider secret. The authorization's synchronization expiry does not replace these fresh activation checks.
 
 ```sh
 node scripts/calibration/cli.mjs start --apply --environment production --prepared /private/calibration/prepared/result.json --request /private/calibration/request.json --evidence /private/gate/evidence.json --artifact-dir /private/release/artifact --headroom /private/calibration/headroom.json --provider-review /private/calibration/provider-review.json --provider-proof /private/calibration/provider-proof.json --quiescence-verified --output-dir /private/calibration/started
 ```
 
-The command journals before each one-shot secret/setting mutation, synchronizes only the Base64 credential binding and verifies its resulting version. It enables the hard switch while D1 stays paused, verifies source/CPU/accounting/cohort again, then enables only this business and clears the D1 pause atomically. It installs only the quarter-hour dispatcher. There is no weekly schedule, production-phase enablement, budget uplift, direct Live request or job reset.
+The command journals before each one-shot setting mutation. It enables the hard switch while D1 stays paused, verifies source/CPU/accounting/cohort again, then enables only this business and clears the D1 pause atomically. It installs only the quarter-hour dispatcher. There is no weekly schedule, production-phase enablement, budget uplift, direct Live request or job reset.
 
 After all three jobs are terminal, stop before inspecting the private outcomes:
 

@@ -3,13 +3,14 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { prepareCalibration,check } from './control.mjs';
 import { startCalibration } from './start.mjs';
+import { authorizeCalibration } from './handoff.mjs';
 import { stopCalibration } from './stop.mjs';
 
 export function argumentsFor(argv) {
   const command = argv[0];
-  check(['prepare','start','finish','stop'].includes(command),'explicit_calibration_command_required');
-  const spends = ['prepare','start'].includes(command);
-  const flags = ['--apply',...(command === 'start' ? ['--quiescence-verified'] : [])];
+  check(['prepare','authorize','start','finish','stop'].includes(command),'explicit_calibration_command_required');
+  const spends = ['prepare','authorize','start'].includes(command);
+  const flags = ['--apply',...(['authorize','start'].includes(command) ? ['--quiescence-verified'] : [])];
   const fields = ['--environment','--artifact-dir','--output-dir','--manifest-dir',
     ...(command !== 'prepare' ? ['--prepared'] : []),
     ...(spends ? ['--request','--evidence','--headroom','--provider-review','--provider-proof'] : [])];
@@ -32,6 +33,7 @@ export async function main(argv = process.argv.slice(2),env = process.env) {
     providerReviewFile:args['--provider-review'],providerProofFile:args['--provider-proof'],preparedFile:args['--prepared'],
     quiescenceVerified:args['--quiescence-verified'] === true,env };
   const result = command === 'prepare' ? await prepareCalibration(options)
+    : command === 'authorize' ? await authorizeCalibration(options)
     : command === 'start' ? await startCalibration(options)
     : await stopCalibration(options,{ requireTerminal:command === 'finish' });
   console.log(JSON.stringify({ ok:true,operation:'production_calibration',phase:command,jobs:3,

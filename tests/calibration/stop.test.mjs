@@ -7,10 +7,10 @@ import { stopCalibration, validateStopLineage } from '../../scripts/calibration/
 import { loadPreparedCalibration } from '../../scripts/calibration/control.mjs';
 import { CPU_RECORD_ID } from '../../src/worker/usage.ts';
 
-async function setup(t,prefix=6) {
+async function setup(t,prefix=7) {
   const f = await setupCalibrationLifecycle(t,{active:true});
   const c = await loadPreparedCalibration(f.stopOptions), plan = c.plan;
-  const phases = ['activation-intent','secret-synced','switch-intent','worker-enabled','active','dispatcher-installed'];
+  const phases = ['activation-intent','secret-sync-intent','secret-synced','switch-intent','worker-enabled','active','dispatcher-installed'];
   // Construct partial-start fixtures from genuine writer output; no result or ledger changes.
   for (const phase of phases.slice(prefix)) f.db.prepare('DELETE FROM audit_events WHERE id=?').run(`${plan.approvalJournalId}-${phase}`);
   const rows = f.db.prepare('SELECT id,event_type,subject_id,created_at,details_json FROM audit_events WHERE subject_id=? ORDER BY created_at,id')
@@ -45,9 +45,9 @@ test('stops an active calibration without credentials or fresh approval and pres
 });
 
 test('every confirmed partial-start prefix can be contained without assuming later phases happened', async t => {
-  for (const prefix of [0,1,2,3,4,5]) {
+  for (const prefix of [0,1,2,3,4,5,6]) {
     const f = await setup(t,prefix), result = await stopCalibration(f.options);
-    assert.equal(result.state,'stopped'); assert.equal(count(f,'disable-worker'),prefix>=4?1:0); assert.equal(count(f,'remove-cron'),0);
+    assert.equal(result.state,'stopped'); assert.equal(count(f,'disable-worker'),prefix>=5?1:0); assert.equal(count(f,'remove-cron'),0);
     assert.equal(f.db.prepare('SELECT scans_paused FROM operational_control').get().scans_paused,1);
     assert.equal(f.db.prepare('SELECT SUM(reserved_microusd) AS n FROM scans').get().n,7500);
   }

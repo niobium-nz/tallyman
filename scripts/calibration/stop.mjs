@@ -3,11 +3,12 @@ import { join } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
 import { inspectCalibrationTarget } from './preflight.mjs';
 import { inspectCalibrationState } from './state.mjs';
+import { validateAuthorization } from './handoff.mjs';
 import { writePrivateJSON } from '../gates/private-files.mjs';
-import { check, exact, CRON, targetOf, approvalRow, phaseRow, insertJournal, confirmJournal,
+import { check, exact, digest, CRON, targetOf, approvalRow, phaseRow, insertJournal, confirmJournal,
   requireJournals, privateOutput, loadPreparedCalibration } from './control.mjs';
 
-const PHASES = ['activation-intent','secret-synced','switch-intent','worker-enabled','active','dispatcher-installed'];
+const PHASES = ['activation-intent','secret-sync-intent','secret-synced','switch-intent','worker-enabled','active','dispatcher-installed'];
 const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
 const sha = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const time = value => Number.isSafeInteger(value) && value > 0;
@@ -22,11 +23,11 @@ const secretBindings = bindings => [...bindings.filter(row => row.name !== 'DATA
  * authorizes adoption of the current Worker after an ambiguous settings mutation.
  */
 export function validateStopLineage(c,rows) {
-  check(Array.isArray(rows) && rows.length >= 1 && rows.length <= 7,'calibration_stop_lineage_invalid');
+  check(Array.isArray(rows) && rows.length >= 1 && rows.length <= 8,'calibration_stop_lineage_invalid');
   const byId = new Map(rows.map(row => [row.id,row]));
   check(byId.size === rows.length && same(byId.get(c.plan.approvalJournalId),approvalRow(c.plan)), 'calibration_stop_lineage_invalid');
   let worker = { version:c.run.sourceVersion,bindings:c.run.sourceBindings }, latestAt = c.run.completedAt;
-  let intent, active = false, dispatcherInstalled = false, ended = false;
+  let intent, switchIntent, active = false, dispatcherInstalled = false, ended = false;
   const journals = [approvalRow(c.plan)];
   for (const phase of PHASES) {
     const row = byId.get(`${c.plan.approvalJournalId}-${phase}`);
@@ -39,13 +40,15 @@ export function validateStopLineage(c,rows) {
       same(row,phaseRow(c,phase,value,value.createdAt)), 'calibration_stop_lineage_invalid');
     latestAt = value.createdAt;
     if (phase === 'activation-intent') {
-      check(exact(value,['schemaVersion','operation','state','createdAt','approvalId','planDigest','target','sourceVersion',
-        'sourceBindings','evidenceSha256','providerReviewSha256','providerProofSha256','quiescenceVerified']) &&
-        value.operation === 'start_production_calibration' && value.state === 'intent' && same(value.target,targetOf(c)) &&
-        value.sourceVersion === worker.version && same(value.sourceBindings,worker.bindings) &&
-        value.evidenceSha256 === c.run.evidenceSha256 && sha(value.providerReviewSha256) && sha(value.providerProofSha256) &&
-        value.quiescenceVerified === true,'calibration_stop_lineage_invalid');
-      intent = value;
+      intent = validateAuthorization(c,row,{ requireFresh:false });
+    } else if (phase === 'secret-sync-intent') {
+      check(exact(value,['schemaVersion','operation','createdAt','approvalId','planDigest','authorizationDigest','sourceVersion','workflow']) &&
+        value.operation === 'attempt_calibration_secret_sync' && value.authorizationDigest === digest(intent) &&
+        value.sourceVersion === worker.version && value.createdAt < intent.expiresAt &&
+        exact(value.workflow,['commit','runId','runAttempt']) && value.workflow.commit === c.plan.audit.sourceCommit &&
+        typeof value.workflow.runId === 'string' && /^\d{1,30}$/.test(value.workflow.runId) &&
+        typeof value.workflow.runAttempt === 'string' && /^\d{1,10}$/.test(value.workflow.runAttempt),
+      'calibration_stop_lineage_invalid');
     } else if (phase === 'secret-synced' || phase === 'worker-enabled') {
       const secret = phase === 'secret-synced';
       check(exact(value,['schemaVersion','operation','createdAt','approvalId','planDigest','beforeVersion','version','bindings']) &&
@@ -55,17 +58,21 @@ export function validateStopLineage(c,rows) {
           row.name === 'SCANS_ENABLED' ? { ...row,text:'true' } : row)), 'calibration_stop_lineage_invalid');
       worker = { version:value.version,bindings:value.bindings };
     } else if (phase === 'switch-intent') {
-      check(exact(value,['schemaVersion','operation','createdAt','approvalId','planDigest','beforeVersion','beforeBindings','requestedBindings']) &&
+      check(exact(value,['schemaVersion','operation','createdAt','approvalId','planDigest','beforeVersion','beforeBindings','requestedBindings',
+        'evidenceSha256','providerReviewSha256','providerProofSha256','quiescenceVerified']) &&
         value.operation === 'enable_calibration_worker' && value.beforeVersion === worker.version && same(value.beforeBindings,worker.bindings) &&
-        same(value.requestedBindings,worker.bindings.map(row => row.name === 'SCANS_ENABLED' ? { ...row,text:'true' } : row)),
+        same(value.requestedBindings,worker.bindings.map(row => row.name === 'SCANS_ENABLED' ? { ...row,text:'true' } : row)) &&
+        value.evidenceSha256 === intent.evidenceSha256 && sha(value.providerReviewSha256) && sha(value.providerProofSha256) &&
+        value.quiescenceVerified === true,
       'calibration_stop_lineage_invalid');
+      switchIntent = value;
     } else if (phase === 'active') {
       check(exact(value,['schemaVersion','operation','state','createdAt','approvalId','planDigest','target','workerVersion','workerBindings',
         'queueSnapshot','evidenceSha256','providerReviewSha256','providerProofSha256','scansPaused','workerHardOff','cron']) &&
         value.operation === 'activate_production_calibration' && value.state === 'active' && same(value.target,targetOf(c)) &&
         value.workerVersion === worker.version && same(value.workerBindings,worker.bindings) && same(value.queueSnapshot,c.run.queueSnapshot) &&
-        value.evidenceSha256 === intent.evidenceSha256 && value.providerReviewSha256 === intent.providerReviewSha256 &&
-        value.providerProofSha256 === intent.providerProofSha256 && value.scansPaused === false && value.workerHardOff === false &&
+        value.evidenceSha256 === switchIntent.evidenceSha256 && value.providerReviewSha256 === switchIntent.providerReviewSha256 &&
+        value.providerProofSha256 === switchIntent.providerProofSha256 && value.scansPaused === false && value.workerHardOff === false &&
         value.cron === CRON,'calibration_stop_lineage_invalid');
       active = true;
     } else {

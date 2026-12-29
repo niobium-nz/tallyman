@@ -6,7 +6,7 @@ Private Google Maps geo-grid rank tracking, designed for low maintenance and Clo
 
 Start with [the architecture](docs/design/architecture.md), then review:
 
-Implementation agents: follow [roadmap #1](https://github.com/niobium-nz/tallyman/issues/1) and the [ordered ticket list](docs/design/implementation-plan.md#recommended-issue-order). Start at [foundation #2](https://github.com/niobium-nz/tallyman/issues/2); complete MVP before the history/export ticket.
+Implementation agents: follow [roadmap #1](https://github.com/niobium-nz/tallyman/issues/1) and the [ordered ticket list](docs/design/implementation-plan.md#recommended-issue-order). Select the earliest open ticket whose dependencies are satisfied; complete MVP before the history/export ticket.
 
 | Document | What it resolves |
 | --- | --- |
@@ -41,6 +41,6 @@ The local dashboard listens on `http://127.0.0.1:5173`. Bindings are local, coll
 
 `seed:local` loads clearly labeled synthetic complete/partial grids into the local emulator. It cannot target a remote database. To run browser checks, install Chromium with `npx playwright install chromium` (or set `PLAYWRIGHT_CHROMIUM_PATH` to an installed binary), then run `npm run test:browser` after local migration and seeding.
 
-Shared response types and runtime schemas come from OpenAPI. After changing the contract, run `npm run contracts:generate` and commit the generated files. See [infrastructure setup](scripts/infra/README.md) for protected inputs, [release promotion](scripts/release/README.md) for CI/CD, and [owner operations](scripts/ops/README.md) for pause, retention and recovery. Deployed Free CPU, Access routing, recovery, live calibration and launch remain separate issue gates.
+Shared response types and runtime schemas come from OpenAPI. After changing the contract, run `npm run contracts:generate` and commit the generated files. See [infrastructure setup](scripts/infra/README.md) for protected inputs, [release promotion](scripts/release/README.md) for CI/CD, [owner operations](scripts/ops/README.md) for pause, retention and recovery, and [three-point calibration](scripts/calibration/README.md) for the controlled provider handoff. Deployed Free CPU, Access routing, recovery, live calibration and launch remain separate issue gates.
 
 The public repository must contain only source, synthetic test data and public business reference information. Provider credentials, Access identities, operational logs, backups and real ranking history stay outside Git.

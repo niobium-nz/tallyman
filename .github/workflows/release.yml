@@ -17,6 +17,7 @@ on:
       - 'index.html'
       - '.node-version'
       - '.github/workflows/release.yml'
+      - '.github/workflows/calibration-secret.yml'
   workflow_dispatch:
 
 permissions:

@@ -7,8 +7,9 @@ import { join } from 'node:path';
 import { setupCalibrationPreflight,calibrationHeadroom,calibrationProvider } from './helpers.mjs';
 import { prepareCalibration } from '../../scripts/calibration/control.mjs';
 import { startCalibration } from '../../scripts/calibration/start.mjs';
+import { authorizeCalibration,syncCalibrationSecret } from '../../scripts/calibration/handoff.mjs';
 
-export async function setupCalibrationLifecycle(t,{ prepared=false,active=false }={}) {
+export async function setupCalibrationLifecycle(t,{ prepared=false,authorized=false,synced=false,active=false }={}) {
   const f = await setupCalibrationPreflight(t,{ realMigrations:true }), {remote,env}=f;
   const db = new DatabaseSync(':memory:'); t.after(()=>db.close());
   for(const file of readdirSync('migrations').filter(name=>name.endsWith('.sql')).sort()) db.exec(readFileSync(`migrations/${file}`,'utf8'));
@@ -19,7 +20,7 @@ export async function setupCalibrationLifecycle(t,{ prepared=false,active=false 
   const changedVersion=()=>{ remote.latest=remote.version=`00000000-0000-4000-8000-${String(++version).padStart(12,'0')}`; };
   const before=async kind=>{ await remote.beforeMutation?.(kind); remote.writes.push(kind); };
   const after=async kind=>{ remote.now++; await remote.afterMutation?.(kind); if(remote.ambiguous===kind) throw new Error('SYNTHETIC private accepted response lost'); };
-  const rowResult=statement=>({success:true,results:db.prepare(statement.sql).all(...(statement.params??[]))});
+  const rowResult=statement=>({success:true,results:JSON.parse(JSON.stringify(db.prepare(statement.sql).all(...(statement.params??[]))))});
   const api={...f.api,async write(method,path,body){
     if(method==='POST' && path.endsWith('/query')) {
       if(body.batch) {
@@ -63,11 +64,17 @@ export async function setupCalibrationLifecycle(t,{ prepared=false,active=false 
       return{release:f.release,report:{public:{status:remote.gatePassed?'passed':'failed'}},evidenceSha256:'e'.repeat(64)};
     }};
   const preparedFile=join(options.outputDir,'result.json');
+  const authorizeOptions={...options,preparedFile,outputDir:join(f.dir,'authorize'),quiescenceVerified:true};
+  const syncOptions={...options,outputDir:join(f.dir,'sync'),approvalId:f.request.approvalId,
+    sourceRelease:{runId:f.request.release.runId,runAttempt:f.request.release.runAttempt},
+    workflow:{commit:f.request.release.commit,runId:'67890',runAttempt:'1'}};
   const startOptions={...options,preparedFile,outputDir:join(f.dir,'start'),quiescenceVerified:true};
   const stopOptions={...options,preparedFile,outputDir:join(f.dir,'stop')};
-  const result={...f,db,api,remote,env,credential,options,preparedFile,startOptions,stopOptions,
+  const result={...f,db,api,remote,env,credential,options,preparedFile,authorizeOptions,syncOptions,startOptions,stopOptions,
     read:(name,phase='prepare')=>readFile(join(f.dir,phase,name),'utf8').then(JSON.parse)};
-  if(prepared||active) result.prepared=await prepareCalibration(options);
+  if(prepared||authorized||synced||active) result.prepared=await prepareCalibration(options);
+  if(authorized||synced||active) result.authorized=await authorizeCalibration(authorizeOptions);
+  if(synced||active) result.synced=await syncCalibrationSecret(syncOptions);
   if(active) result.active=await startCalibration(startOptions);
   return result;
 }
