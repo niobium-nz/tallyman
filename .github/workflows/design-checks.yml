@@ -41,3 +41,7 @@ jobs:
       - run: npm run test:runtime
       - run: npm run test:infra
       - run: npm run build
+      - run: npx playwright install --with-deps chromium
+      - run: npm run db:local
+      - run: npm run seed:local
+      - run: npm run test:browser

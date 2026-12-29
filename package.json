@@ -1,6 +1,11 @@
 {
-  "name": "tallyman", "version": "0.1.0", "private": true, "type": "module",
-  "engines": { "node": ">=24.0.0 <25" },
+  "name": "tallyman",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0 <25"
+  },
   "packageManager": "npm@11.19.1",
   "scripts": {
     "dev": "vite --host 127.0.0.1",
@@ -13,13 +18,26 @@
     "test:runtime": "vitest run --config vitest.runtime.config.ts",
     "db:local": "cf d1 migrations apply 00000000-0000-4000-8000-000000000001 --local --mode fixture",
     "seed:local": "node scripts/seed-local.mjs",
+    "test:browser": "playwright test",
     "check": "npm run typecheck && npm test && npm run test:runtime && npm run test:infra && npm run test:design && npm run build"
   },
-  "dependencies": { "jose": "6.3.1", "react": "19.3.1", "react-dom": "19.3.1" },
+  "dependencies": {
+    "jose": "6.3.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
   "devDependencies": {
-    "@cloudflare/vite-plugin": "2.2.3", "@cloudflare/vitest-plugin": "1.13.2",
-    "@cloudflare/workers-types": "5.20261225.1", "@types/node": "24.19.5",
-    "@types/react": "19.3.4", "@types/react-dom": "19.3.0", "@vitejs/plugin-react": "6.4.0",
-    "cf": "1.4.0", "typescript": "7.1.2", "vite": "8.4.6", "vitest": "5.1.2"
+    "@cloudflare/vite-plugin": "2.2.3",
+    "@cloudflare/vitest-plugin": "1.13.2",
+    "@cloudflare/workers-types": "5.20261225.1",
+    "@playwright/test": "1.66.1",
+    "@types/node": "24.19.5",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.4.0",
+    "cf": "1.4.0",
+    "typescript": "7.1.2",
+    "vite": "8.4.6",
+    "vitest": "5.1.2"
   }
 }
