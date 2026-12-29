@@ -21,7 +21,7 @@ async function setup(t, { stage = 'pilot', failedStart = false } = {}) {
   if (!failedStart) db.exec('UPDATE businesses SET enabled=1; UPDATE operational_control SET scans_paused=0');
   const activation = { schemaVersion: 1, operation: 'activate_staging_fixtures', state: failedStart ? 'intent' : 'activated', createdAt: at,
     target: { environment: 'staging', workerName: state.workerName, databaseId: state.database.id, queueId: state.queue.id },
-    runId: 'stop-synthetic', stage, preparedApprovalId: batch.approvalId, sourceVersion: 'version-source',
+    runId: 'stop-synthetic', stage, preparedApprovalId: batch.approvalId, sourceVersion: '00000000-0000-4000-8000-000000000001',
     artifactDigest: 'b'.repeat(64), bytesDigest: 'c'.repeat(64), until: at + 25 * 3600,
     scanIds: batch.scanIds, businessIds: batch.businessIds, headroom: { schemaVersion: 1, environment: 'staging', quotas: [] },
     quiescenceVerified: true, headroomReviewed: true };
@@ -29,7 +29,7 @@ async function setup(t, { stage = 'pilot', failedStart = false } = {}) {
     commit: 'a'.repeat(40), runId: '12345', runAttempt: '1', artifactDigest: activation.artifactDigest, deployedVersion: activation.sourceVersion };
   const saveRelease = () => db.prepare("INSERT INTO audit_events VALUES('release-12345-1-staging','release_record','release',?,?) ON CONFLICT(id) DO UPDATE SET details_json=excluded.details_json")
     .run(at, JSON.stringify(release)); saveRelease();
-  const remote = { settings: { bindings: [{ name: 'DB', type: 'd1', id: state.database.id },
+  const remote = { version: '00000000-0000-4000-8000-000000000001', settings: { bindings: [{ name: 'DB', type: 'd1', id: state.database.id },
     { name: 'JOBS', type: 'queue', queue_name: state.queue.name },
     ...Object.entries({ SCANS_ENABLED: 'true', ENVIRONMENT: 'staging', APPLICATION_VERSION: release.commit, PROVIDER_MODE: 'fixture' })
       .map(([name, text]) => ({ name, type: 'plain_text', text }))] },
@@ -38,6 +38,9 @@ async function setup(t, { stage = 'pilot', failedStart = false } = {}) {
   const api = {
     async get(path) {
       if (path.endsWith('/settings')) return structuredClone(remote.settings);
+      if (path.endsWith('/versions?per_page=1')) return { items: [{ id: remote.latestVersion ?? remote.version }] };
+      if (path.includes('/versions/')) return { id: remote.version, resources: { bindings: structuredClone(remote.versionBindings ?? remote.settings.bindings) } };
+      if (path.endsWith('/deployments?per_page=1')) return { deployments: [{ versions: [{ version_id: remote.version, percentage: 100 }] }] };
       if (path.endsWith('/schedules')) { remote.events.push('cron-read'); return { schedules: structuredClone(remote.cron) }; }
       assert.fail('Unexpected API read');
     },

@@ -167,3 +167,232 @@ test('CLI captures all output, uses no shell and excludes unrelated secrets', as
   assert.equal(observed.options.env.ACCESS_SERVICE_TOKEN_SECRET, undefined); assert.equal(observed.options.env.CLOUDFLARE_API_TOKEN, 'deploy-token');
   assert.equal(observed.options.env.TALLYMAN_ACCESS_EMAILS, undefined);
 });
+
+async function restorationSetup(t, options = {}) {
+  const s = await setup(t, options);
+  s.database.exec(`UPDATE operational_control SET scans_paused=1;
+    UPDATE spending_phases SET cumulative_cap_microusd=900000 WHERE id='development';
+    INSERT INTO businesses VALUES('synthetic-business','Synthetic stopped cohort',0);
+    INSERT INTO configs VALUES('synthetic-config','synthetic-business',1,'{}','${s.context.commit}',1);
+    INSERT INTO keywords VALUES('synthetic-keyword','synthetic-config','synthetic term','synthetic-series');
+    INSERT INTO grid_points VALUES('synthetic-config',0,0,0,0,0),('synthetic-config',1,0,1,0,1);
+    INSERT INTO monthly_budgets VALUES('2027-01',100000,'tight-policy');
+    INSERT INTO scans VALUES('synthetic-scan','synthetic-business','synthetic-config','fixture:old',1799999100,'2027-01','development',2,2500,5000,'partial',1799999100,1800085500,1800000000);
+    INSERT INTO jobs(id,scan_id,config_id,keyword_id,point_index) VALUES
+      ('paid-job','synthetic-scan','synthetic-config','synthetic-keyword',0),
+      ('unpaid-job','synthetic-scan','synthetic-config','synthetic-keyword',1);
+    UPDATE jobs SET state='unknown',paid_attempts=1,started_at=1799913600 WHERE id='paid-job';
+    UPDATE jobs SET state='cancelled',finished_at=1800000000 WHERE id='unpaid-job';
+    INSERT INTO recovery_reservations VALUES('old-incident','phase','development',1000,1);
+    INSERT INTO recovery_reservations VALUES('old-incident','month','2027-01',1000,1);
+    INSERT INTO recovery_evidence(recovery_id,job_id,scan_id,prior_state,started_at) VALUES('old-incident','paid-job','synthetic-scan','unknown',1799913600);`);
+  const original = { schemaVersion: 1, environment: 'staging', ...s.context, artifactDigest: s.release.artifactDigest,
+    previousVersion: 'version-bootstrap', deployedVersion: 'version-original', bookmark: 'original-bookmark',
+    outstanding: { requestStarted: 0, unknown: 0 }, state: 'passed', scansPaused: true, smokeCoverage: 'empty' };
+  const restoration = { id: 'oversized-baseline', originalReleaseId: `release-${s.context.runId}-${s.context.runAttempt}-staging`,
+    originalReleaseRecord: JSON.stringify(original) };
+  s.database.prepare("INSERT INTO audit_events VALUES(?,'release_record','release',?,?)").run(restoration.originalReleaseId, 1799990000, restoration.originalReleaseRecord);
+  const inspect = s.inspect;
+  s.inspect = async (...args) => ({ ...await inspect(...args), hardOff: true });
+  const mutations = [], write = s.api.write;
+  s.api.write = async (method, path, body) => {
+    if (!body.sql.startsWith('SELECT')) mutations.push(body.sql);
+    return write(method, path, body);
+  };
+  return { ...s, restoration, original, mutations, journalId: `${restoration.originalReleaseId}-restore-${restoration.id}`,
+    verifyRestoration: async ({ deployedVersion }) => { assert.equal(deployedVersion, 'version-new'); s.events.push('verify-restoration'); } };
+}
+function sourceRow(s) { return { ...s.database.prepare('SELECT * FROM audit_events WHERE id=?').get(s.restoration.originalReleaseId) }; }
+function restorationRow(s) { return s.database.prepare('SELECT details_json FROM audit_events WHERE id=?').get(s.journalId)?.details_json; }
+function ledger(s) {
+  return JSON.stringify(['businesses', 'configs', 'keywords', 'grid_points', 'monthly_budgets', 'spending_phases', 'scans', 'jobs',
+    'recovery_control', 'recovery_reservations', 'recovery_evidence', 'recovery_slots'].map(table => [table, s.database.prepare(`SELECT * FROM ${table}`).all()]));
+}
+
+test('staging restoration deploys identical artifact once without migration or bookmark and preserves original release and ledger', async t => {
+  const s = await restorationSetup(t), original = sourceRow(s), before = ledger(s), receipt = await deployRelease(s);
+  assert.equal(receipt.result, 'passed'); assert.equal(receipt.runId, s.context.runId); assert.equal(receipt.runAttempt, s.context.runAttempt);
+  assert.equal(receipt.artifactDigest, s.release.artifactDigest); assert.equal(receipt.bytesDigest, s.release.bytesDigest);
+  assert.equal(s.events.filter(event => event === 'deploy').length, 1); assert.equal(s.events.filter(event => event === 'smoke').length, 1);
+  assert.ok(s.events.indexOf('verify-restoration') > s.events.indexOf('smoke'));
+  for (const event of ['d1', 'bookmark', 'wait']) assert.equal(s.events.includes(event), false);
+  assert.match(s.mutations[0], /^INSERT INTO audit_events/); assert.match(s.mutations[0], /staging_restoration_preconditions_failed/);
+  assert.deepEqual(sourceRow(s), original); assert.equal(ledger(s), before);
+  const record = JSON.parse(restorationRow(s));
+  assert.equal(record.state, 'passed'); assert.equal(record.deployedVersion, 'version-new'); assert.equal(record.bookmark, null);
+  assert.deepEqual(record.restoration, s.restoration); assert.equal(record.bytesDigest, s.release.bytesDigest);
+  assert.deepEqual(await readJSON(s.privateFile), record);
+  assert.equal(s.database.prepare('SELECT scans_paused FROM operational_control').get().scans_paused, 1);
+});
+
+test('restoration input is closed, staging-only and tied to the canonical original source identity', async t => {
+  const s = await restorationSetup(t);
+  for (const restoration of [null, {}, { ...s.restoration, extra: true }, { ...s.restoration, id: 'UPPER' },
+    { ...s.restoration, id: 'a'.repeat(33) }, { ...s.restoration, originalReleaseId: 'arbitrary-id' },
+    { ...s.restoration, originalReleaseRecord: '{broken' },
+    ...[{ state: 'failed' }, { scansPaused: false }, { environment: 'production' }, { artifactDigest: 'f'.repeat(64) },
+      { bytesDigest: 'f'.repeat(64) }, { restoration: null }, { deployedVersion: 12345678 }, { runId: '999' }]
+      .map(change => ({ ...s.restoration, originalReleaseRecord: JSON.stringify({ ...s.original, ...change }) }))]) {
+    await assert.rejects(deployRelease({ ...s, restoration }));
+  }
+  await assert.rejects(deployRelease({ ...s, state: s.peer, peer: s.state }), { code: 'invalid_staging_restoration' });
+  assert.deepEqual(s.mutations, []); assert.equal(restorationRow(s), undefined);
+});
+
+test('restoration claim checks pause, phases, empty schedules, disabled businesses and no unfinished jobs atomically', async t => {
+  for (const alter of [
+    db => db.exec('UPDATE operational_control SET scans_paused=0'),
+    db => db.exec("UPDATE spending_phases SET enabled=0 WHERE id='development'"),
+    db => db.exec("UPDATE spending_phases SET enabled=1 WHERE id='production'"),
+    db => db.exec('UPDATE businesses SET enabled=1'),
+    db => db.exec("INSERT INTO schedules VALUES('synthetic-business','synthetic-config','Pacific/Auckland','2027-02-03',1800000900)"),
+    ...['pending', 'claimed', 'request_started'].map(state => db => db.prepare(`UPDATE jobs SET state=?,paid_attempts=?,started_at=? WHERE id='unpaid-job'`)
+      .run(state, state === 'request_started' ? 1 : 0, state === 'request_started' ? 1800000000 : null)),
+  ]) {
+    const s = await restorationSetup(t); alter(s.database); const original = sourceRow(s), before = ledger(s);
+    await assert.rejects(deployRelease(s)); assert.equal(restorationRow(s), undefined);
+    assert.equal(s.mutations.length, 1); assert.equal(s.events.includes('deploy'), false); assert.deepEqual(sourceRow(s), original); assert.equal(ledger(s), before);
+  }
+});
+
+for (const failAt of ['deploy', 'smoke']) test(`restoration ${failAt} failure records only its own failed attempt and never retries`, async t => {
+  const s = await restorationSetup(t, { failAt }), original = sourceRow(s), before = ledger(s);
+  await assert.rejects(deployRelease(s), /simulated/);
+  assert.equal(JSON.parse(restorationRow(s)).state, 'failed'); assert.deepEqual(sourceRow(s), original); assert.equal(ledger(s), before);
+  assert.equal(s.events.filter(event => event === 'deploy').length, 1); assert.equal(s.events.includes('d1'), false); assert.equal(s.events.includes('bookmark'), false);
+  assert.equal(s.database.prepare('SELECT scans_paused FROM operational_control').get().scans_paused, 1);
+});
+
+test('duplicate restoration IDs cannot overwrite a successful or failed attempt', async t => {
+  for (const failAt of [undefined, 'smoke']) {
+    const s = await restorationSetup(t, { failAt });
+    if (failAt) await assert.rejects(deployRelease(s)); else await deployRelease(s);
+    const previous = restorationRow(s), original = sourceRow(s), before = ledger(s), deployments = s.events.filter(event => event === 'deploy').length;
+    await assert.rejects(deployRelease(s), /UNIQUE/);
+    assert.equal(restorationRow(s), previous); assert.deepEqual(sourceRow(s), original); assert.equal(ledger(s), before);
+    assert.equal(s.events.filter(event => event === 'deploy').length, deployments);
+  }
+});
+
+test('restoration requires its final verifier before claiming and calls it after smoke while paused', async t => {
+  const s = await restorationSetup(t);
+  for (const verifyRestoration of [undefined, null, true, 'callback']) {
+    await assert.rejects(deployRelease({ ...s, verifyRestoration }), { code: 'missing_staging_restoration_verifier' });
+  }
+  assert.deepEqual(s.events, []); assert.deepEqual(s.mutations, []);
+  let verified = 0;
+  await deployRelease({ ...s, verifyRestoration: async value => {
+    verified++;
+    assert.deepEqual(value, { deployedVersion: 'version-new' });
+    assert.equal(JSON.parse(restorationRow(s)).state, 'deployed');
+    assert.equal(s.events.filter(event => event === 'smoke').length, 1);
+    assert.equal(s.events.at(-2), 'pause');
+    assert.equal(s.database.prepare('SELECT scans_paused FROM operational_control').get().scans_paused, 1);
+  } });
+  assert.equal(verified, 1); assert.equal(JSON.parse(restorationRow(s)).state, 'passed');
+});
+
+test('restoration invariant verification failure cannot leave an eligible passed journal', async t => {
+  const s = await restorationSetup(t), original = sourceRow(s), before = ledger(s);
+  await assert.rejects(deployRelease({ ...s, verifyRestoration: async () => {
+    assert.equal(JSON.parse(restorationRow(s)).state, 'deployed');
+    throw new ReleaseError('restoration_snapshot_changed');
+  } }), { code: 'restoration_snapshot_changed' });
+  assert.equal(JSON.parse(restorationRow(s)).state, 'failed'); assert.equal((await readJSON(s.privateFile)).state, 'failed');
+  assert.deepEqual(sourceRow(s), original); assert.equal(ledger(s), before);
+  assert.equal(s.events.filter(event => event === 'deploy').length, 1); assert.equal(s.events.filter(event => event === 'smoke').length, 1);
+  assert.equal(s.database.prepare('SELECT scans_paused FROM operational_control').get().scans_paused, 1);
+});
+
+test('restoration compares sealed artifact bytes and digest with its immutable source association before deploying', async t => {
+  for (const field of ['artifactDigest', 'bytesDigest']) {
+    const s = await restorationSetup(t), before = ledger(s);
+    s.release[field] = 'f'.repeat(64);
+    if (field === 'artifactDigest') {
+      s.original.artifactDigest = s.release.artifactDigest;
+      s.restoration.originalReleaseRecord = JSON.stringify(s.original);
+      s.database.prepare('UPDATE audit_events SET details_json=? WHERE id=?').run(s.restoration.originalReleaseRecord, s.restoration.originalReleaseId);
+    }
+    const original = sourceRow(s);
+    await assert.rejects(deployRelease(s), { code: 'staging_restoration_artifact_changed' });
+    assert.equal(JSON.parse(restorationRow(s)).state, 'failed'); assert.equal(s.events.includes('deploy'), false);
+    assert.deepEqual(sourceRow(s), original); assert.equal(ledger(s), before);
+  }
+});
+
+test('ambiguous restoration claim is never retried, overwritten or followed by a deployment', async t => {
+  const s = await restorationSetup(t), original = sourceRow(s), before = ledger(s), write = s.api.write;
+  let claimed = false;
+  s.api.write = async (method, path, body) => {
+    const result = await write(method, path, body);
+    if (!claimed && body.sql.startsWith('INSERT INTO audit_events')) { claimed = true; throw new ReleaseError('ambiguous_claim'); }
+    return result;
+  };
+  await assert.rejects(deployRelease(s), { code: 'ambiguous_claim' });
+  const prior = restorationRow(s);
+  assert.equal(JSON.parse(prior).state, 'preparing'); assert.equal(s.mutations.length, 1);
+  assert.equal(s.events.includes('pause'), false); assert.equal(s.events.includes('deploy'), false);
+  await assert.rejects(deployRelease(s), /UNIQUE/);
+  assert.equal(restorationRow(s), prior); assert.deepEqual(sourceRow(s), original); assert.equal(ledger(s), before);
+  assert.equal(s.events.includes('pause'), false); assert.equal(s.events.includes('deploy'), false);
+});
+
+test('original source changes before or during claim cannot create a restoration journal', async t => {
+  for (const duringClaim of [false, true]) {
+    const s = await restorationSetup(t), before = ledger(s), changed = JSON.stringify({ ...s.original, state: 'failed' });
+    const changeSource = () => s.database.prepare('UPDATE audit_events SET details_json=? WHERE id=?').run(changed, s.restoration.originalReleaseId);
+    if (duringClaim) {
+      const write = s.api.write;
+      s.api.write = async (method, path, body) => { if (body.sql.startsWith('INSERT INTO audit_events')) changeSource(); return write(method, path, body); };
+    } else changeSource();
+    await assert.rejects(deployRelease(s));
+    assert.equal(restorationRow(s), undefined); assert.equal(sourceRow(s).details_json, changed); assert.equal(ledger(s), before);
+    assert.equal(s.events.includes('pause'), false); assert.equal(s.events.includes('deploy'), false);
+    assert.equal(s.mutations.length, duringClaim ? 1 : 0);
+  }
+});
+
+test('original source change after deployment stops journal completion without overwriting that source or ledger', async t => {
+  const s = await restorationSetup(t), before = ledger(s), changed = JSON.stringify({ ...s.original, state: 'failed' }), cli = s.cli;
+  s.cli = async args => {
+    await cli(args);
+    if (args[0] === 'deploy') s.database.prepare('UPDATE audit_events SET details_json=? WHERE id=?').run(changed, s.restoration.originalReleaseId);
+  };
+  await assert.rejects(deployRelease(s), { code: 'staging_restoration_journal_changed' });
+  assert.equal(JSON.parse(restorationRow(s)).state, 'prepared'); assert.equal(sourceRow(s).details_json, changed); assert.equal(ledger(s), before);
+  assert.equal(s.events.filter(event => event === 'deploy').length, 1); assert.equal(s.events.includes('smoke'), false);
+  assert.equal(s.database.prepare('SELECT scans_paused FROM operational_control').get().scans_paused, 1);
+});
+
+test('restoration journal compare-and-swap preserves unexpected own-row changes', async t => {
+  const s = await restorationSetup(t), original = sourceRow(s), before = ledger(s), cli = s.cli;
+  let changed;
+  s.cli = async args => {
+    await cli(args);
+    if (args[0] === 'deploy') {
+      changed = JSON.stringify({ ...JSON.parse(restorationRow(s)), state: 'failed', externalReview: true });
+      s.database.prepare('UPDATE audit_events SET details_json=? WHERE id=?').run(changed, s.journalId);
+    }
+  };
+  await assert.rejects(deployRelease(s), { code: 'staging_restoration_journal_changed' });
+  assert.equal(restorationRow(s), changed); assert.deepEqual(sourceRow(s), original); assert.equal(ledger(s), before);
+  assert.equal(s.events.filter(event => event === 'deploy').length, 1); assert.equal(s.events.includes('smoke'), false);
+});
+
+test('ambiguous final restoration persistence is not downgraded or replayed', async t => {
+  const s = await restorationSetup(t), original = sourceRow(s), before = ledger(s), write = s.api.write;
+  let passedWrites = 0;
+  s.api.write = async (method, path, body) => {
+    const result = await write(method, path, body);
+    if (body.sql.startsWith('UPDATE audit_events') && JSON.parse(body.params[1]).state === 'passed') {
+      passedWrites++; throw new ReleaseError('ambiguous_final_persistence');
+    }
+    return result;
+  };
+  await assert.rejects(deployRelease(s), { code: 'ambiguous_final_persistence' });
+  const prior = restorationRow(s);
+  assert.equal(JSON.parse(prior).state, 'passed'); assert.equal(passedWrites, 1);
+  await assert.rejects(deployRelease(s), /UNIQUE/);
+  assert.equal(restorationRow(s), prior); assert.deepEqual(sourceRow(s), original); assert.equal(ledger(s), before);
+  assert.equal(s.events.filter(event => event === 'deploy').length, 1); assert.equal(s.events.filter(event => event === 'verify-restoration').length, 1);
+});

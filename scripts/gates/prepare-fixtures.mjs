@@ -8,6 +8,7 @@ import { loadManifests, verifyArtifact } from '../release/artifact.mjs';
 import { deploymentCredentials, inspectDeployment } from '../release/deploy.mjs';
 import { RemoteOperations } from '../ops/control.mjs';
 import { buildFixtureBatch } from './fixture.mjs';
+import { resolveFixtureRelease } from './release-record.mjs';
 import { gateError, privatePath, readPrivateJSON, writePrivateJSON } from './private-files.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
@@ -46,7 +47,7 @@ export function argumentsFor(argv) {
   return options;
 }
 
-async function inspectTarget({ api, accountId, state, peer, operator, request, ownerEmail, clientId, now }, expectedPending = 0) {
+async function inspectTarget({ api, accountId, state, peer, operator, request, ownerEmail, clientId, now, bytesDigest }, expectedPending = 0) {
   const snapshot = await inspectDeployment(api, accountId, state, peer,
     { after: true, commit: request.release.commit, ownerEmail, clientId, nowMs: now() * 1000 });
   check(snapshot.hardOff && snapshot.version === request.release.versionId, 'fixture_version_mismatch');
@@ -66,14 +67,8 @@ async function inspectTarget({ api, accountId, state, peer, operator, request, o
     controls[0].production_enabled === 0 && controls[0].development_enabled === 1 &&
     nonnegative(controls[0].development_cap) && controls[0].development_cap <= 1_000_000 &&
     controls[0].schedules === 0 && controls[0].unfinished === expectedPending, 'fixture_database_not_idle');
-  const releaseId = `release-${request.release.runId}-${request.release.runAttempt}-staging`;
-  const records = await operator.query("SELECT details_json FROM audit_events WHERE id=? AND event_type='release_record' AND subject_id='release'", [releaseId]);
-  check(records.length === 1, 'fixture_release_record_missing');
-  const record = JSON.parse(records[0].details_json);
-  check(record.schemaVersion === 1 && record.environment === 'staging' && record.state === 'passed' && record.scansPaused === true &&
-    record.commit === request.release.commit && record.runId === request.release.runId && record.runAttempt === request.release.runAttempt &&
-    record.artifactDigest === request.release.artifactDigest && record.deployedVersion === snapshot.version, 'fixture_release_not_passed');
-  return { version: snapshot.version, bindings: settings.bindings, releaseRecord: records[0].details_json };
+  const releaseRecord = await resolveFixtureRelease({ operator, release: request.release, bytesDigest });
+  return { version: snapshot.version, bindings: settings.bindings, releaseRecord };
 }
 
 async function verifyPrepared(operator, batch, request) {
@@ -122,7 +117,8 @@ export async function prepareFixtures({ requestFile, artifactDir, outputDir, man
     sourceCommit: request.release.commit, now: preparedAt });
   api ??= new CloudflareAPI(credentials.token);
   const operator = new RemoteOperations({ api, accountId: credentials.accountId, manifest: state, now });
-  const target = { api, accountId: credentials.accountId, ownerEmail: credentials.ownerEmail, clientId, state, peer, operator, request, now };
+  const target = { api, accountId: credentials.accountId, ownerEmail: credentials.ownerEmail, clientId, state, peer, operator, request, now,
+    bytesDigest: release.bytesDigest };
   const before = await inspectTarget(target);
   const output = resolve(outputDir);
   await privatePath(join(output, 'intent.json'), { createParent: true });

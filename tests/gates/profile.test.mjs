@@ -10,12 +10,12 @@ async function setup(t, stage = 'pilot') {
   db.exec('PRAGMA foreign_keys=ON'); await applyMigrations(db, 'migrations');
   const state = manifest('staging'), peer = manifest('production'), now = 1_800_000_000;
   const request = { schemaVersion: 1, environment: 'staging', runId: 'profile-synthetic', stage, scheduledAt: now + 1800,
-    release: { commit: 'a'.repeat(40), runId: '12345', runAttempt: '1', artifactDigest: 'b'.repeat(64), versionId: 'version-source' } };
+    release: { commit: 'a'.repeat(40), runId: '12345', runAttempt: '1', artifactDigest: 'b'.repeat(64), versionId: '00000000-0000-4000-8000-000000000001' } };
   const batch = await buildFixtureBatch({ runId: request.runId, stage, scheduledAt: request.scheduledAt, sourceCommit: request.release.commit, now });
   db.exec('BEGIN IMMEDIATE');
   for (const statement of batch.statements) db.prepare(statement.sql).run(...statement.params);
   db.exec('COMMIT');
-  const release = { schemaVersion: 1, environment: 'staging', state: 'passed', scansPaused: true, ...request.release, deployedVersion: 'version-source' };
+  const release = { schemaVersion: 1, environment: 'staging', state: 'passed', scansPaused: true, ...request.release, deployedVersion: '00000000-0000-4000-8000-000000000001' };
   const saveRelease = () => db.prepare("INSERT INTO audit_events VALUES('release-12345-1-staging','release_record','release',?,?) ON CONFLICT(id) DO UPDATE SET details_json=excluded.details_json")
     .run(now, JSON.stringify(release)); saveRelease();
   const prepared = { schemaVersion: 1, operation: 'prepare_staging_fixtures', state: 'prepared', createdAt: now, completedAt: now,
@@ -23,7 +23,7 @@ async function setup(t, stage = 'pilot') {
     artifactDigest: request.release.artifactDigest, bytesDigest: 'c'.repeat(64), expected: batch.expected,
     scanIds: batch.scanIds, configIds: batch.configIds, businessIds: batch.businessIds, approvalId: batch.approvalId,
     scansPaused: true, workerHardOff: true };
-  const remote = { version: 'version-source', settings: { bindings: [
+  const remote = { version: '00000000-0000-4000-8000-000000000001', settings: { bindings: [
     { name: 'DB', type: 'd1', id: state.database.id }, { name: 'JOBS', type: 'queue', queue_name: state.queue.name },
     { name: 'ASSETS', type: 'assets' },
     ...Object.entries({ SCANS_ENABLED: 'false', LOCAL_IDENTITY: 'false', ENVIRONMENT: 'staging', PROVIDER_MODE: 'fixture',
@@ -34,9 +34,11 @@ async function setup(t, stage = 'pilot') {
     async get(path) {
       if (path.endsWith('/subscriptions')) return [];
       if (path.endsWith('/settings')) return structuredClone(remote.settings);
+      if (path.endsWith('/versions?per_page=1')) return { items: [{ id: remote.latestVersion ?? remote.version }] };
+      if (path.includes('/versions/')) return { id: remote.version, resources: { bindings: structuredClone(remote.versionBindings ?? remote.settings.bindings) } };
       if (path.endsWith('/subdomain')) return { enabled: false, previews_enabled: false };
       if (path.endsWith('/schedules')) return { schedules: remote.cron };
-      if (path.endsWith('/deployments')) return { deployments: [{ created_on: '2027-01-01', versions: [{ version_id: remote.version, percentage: 100 }] }] };
+      if (path.endsWith('/deployments') || path.endsWith('/deployments?per_page=1')) return { deployments: [{ created_on: '2027-01-01', versions: [{ version_id: remote.version, percentage: 100 }] }] };
       if (path.includes('/access/apps/')) return { domain: state.hostname, type: 'self_hosted', aud: state.access.audience };
       assert.fail('Unexpected API read');
     },
@@ -58,7 +60,7 @@ async function setup(t, stage = 'pilot') {
         assert.deepEqual(Object.keys(patch), ['bindings']); remote.patch = patch;
         remote.settings.bindings = patch.bindings.map(binding => binding.type === 'inherit'
           ? structuredClone(remote.settings.bindings.find(item => item.name === binding.name)) : binding);
-        remote.version = 'version-profile'; remote.afterPatch?.();
+        remote.version = '00000000-0000-4000-8000-000000000002'; remote.afterPatch?.();
         if (remote.mode === 'ambiguous') throw new Error('PRIVATE ambiguous response');
         return {};
       }
@@ -82,13 +84,62 @@ function assertPaused(s) {
   assert.equal(s.remote.settings.bindings.find(binding => binding.name === 'SCANS_ENABLED').text, 'false');
 }
 
+function restoreSource(s) {
+  const originalId = 'release-12345-1-staging';
+  const originalRaw = s.db.prepare('SELECT details_json FROM audit_events WHERE id=?').get(originalId).details_json;
+  const restoredId = `${originalId}-restore-oversized`;
+  s.prepared.request.release.versionId = s.remote.version = '00000000-0000-4000-8000-000000000005';
+  const restored = { ...s.release, deployedVersion: s.remote.version, bytesDigest: s.prepared.bytesDigest,
+    restoration: { id: 'oversized', originalReleaseId: originalId, originalReleaseRecord: originalRaw } };
+  s.db.prepare("INSERT INTO audit_events VALUES(?,'release_record','release',?,?)")
+    .run(restoredId, s.options.now(), JSON.stringify(restored));
+  return { originalId, originalRaw, restoredId, restored };
+}
+
+test('restored source profile keeps the original release and records the actual restored source version', async t => {
+  const s = await setup(t, 'oversized'), restored = restoreSource(s);
+  const result = await configureFixtureProfile(s.options);
+  assert.equal(result.beforeVersion, restored.restored.deployedVersion); assert.equal(result.fixtureScenario, 'oversized');
+  assert.equal(s.db.prepare('SELECT details_json FROM audit_events WHERE id=?').get(restored.originalId).details_json, restored.originalRaw);
+  assertPaused(s);
+});
+
+for (const changed of ['originalId', 'restoredId']) test(`profile journal rejects a concurrent ${changed} record change`, async t => {
+  const s = await setup(t, 'oversized'), restored = restoreSource(s);
+  s.remote.beforeJournal = () => s.db.prepare("UPDATE audit_events SET details_json=json_set(details_json,'$.state','failed') WHERE id=?")
+    .run(restored[changed]);
+  await assert.rejects(configureFixtureProfile(s.options));
+  assert.equal(s.remote.patches, 1); assert.equal(s.remote.result, null);
+  assert.equal(s.db.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE event_type='staging_fixture_profile'").get().n, 0);
+  assertPaused(s);
+});
+
+test('an undeployed newer version refuses inherited bindings before PATCH', async t => {
+  const s = await setup(t); s.remote.latestVersion = '00000000-0000-4000-8000-000000000009';
+  await assert.rejects(configureFixtureProfile(s.options));
+  assert.equal(s.remote.patches, 0); assert.equal(s.remote.journals, 0); assertPaused(s);
+});
+
+test('version resources must match full live bindings before PATCH', async t => {
+  const s = await setup(t); s.remote.versionBindings = structuredClone(s.remote.settings.bindings);
+  s.remote.versionBindings.find(binding => binding.name === 'SCANS_ENABLED').text = 'true';
+  await assert.rejects(configureFixtureProfile(s.options));
+  assert.equal(s.remote.patches, 0); assert.equal(s.remote.journals, 0); assertPaused(s);
+});
+
+test('a newly uploaded undeployed version after PATCH prevents a configured journal', async t => {
+  const s = await setup(t); s.remote.afterPatch = () => { s.remote.latestVersion = '00000000-0000-4000-8000-000000000009'; };
+  await assert.rejects(configureFixtureProfile(s.options));
+  assert.equal(s.remote.patches, 1); assert.equal(s.remote.journals, 0); assert.equal(s.remote.result, null); assertPaused(s);
+});
+
 for (const [stage, scenario] of [['pilot', 'near_limit'], ['oversized', 'oversized']]) {
   test(`${stage} changes only two bindings and journals the actual version while paused`, async t => {
     const s = await setup(t, stage), original = structuredClone(s.remote.settings.bindings);
     const result = await configureFixtureProfile(s.options);
     assert.equal(s.remote.patches, 1); assert.equal(s.remote.journals, 1);
     assert.deepEqual(s.remote.events, ['intent', 'patch', 'journal', 'result']);
-    assert.equal(result.beforeVersion, 'version-source'); assert.equal(result.afterVersion, 'version-profile');
+    assert.equal(result.beforeVersion, '00000000-0000-4000-8000-000000000001'); assert.equal(result.afterVersion, '00000000-0000-4000-8000-000000000002');
     assert.equal(result.artifactDigest, s.prepared.artifactDigest); assert.equal(result.bytesDigest, s.prepared.bytesDigest);
     assert.equal(result.fixtureScenario, scenario); assert.equal(result.until, s.options.until);
     assert.deepEqual(result.bindingsAfter, s.remote.settings.bindings);
@@ -112,7 +163,7 @@ const refused = [
   ['live mode', s => { s.remote.settings.bindings.find(binding => binding.name === 'PROVIDER_MODE').text = 'live'; }],
   ['provider credential', s => { s.remote.settings.bindings.push({ name: 'DATAFORSEO_APIKEY_BASE64', type: 'secret_text' }); }],
   ['active Cron', s => { s.remote.cron.push({ cron: '*/15 * * * *' }); }],
-  ['source version mismatch', s => { s.remote.version = 'version-unrelated'; }],
+  ['source version mismatch', s => { s.remote.version = '00000000-0000-4000-8000-000000000009'; }],
   ['refused release', s => { s.release.state = 'failed'; s.saveRelease(); }],
   ['changed source artifact', s => { s.release.artifactDigest = 'd'.repeat(64); s.saveRelease(); }],
   ['recovery active', s => { s.db.exec('UPDATE recovery_control SET active=1'); }],
@@ -149,7 +200,7 @@ test('ambiguous PATCH is never replayed or represented as configured', async t =
   const s = await setup(t); s.remote.mode = 'ambiguous';
   await assert.rejects(configureFixtureProfile(s.options));
   assert.equal(s.remote.patches, 1); assert.equal(s.remote.journals, 0); assert.equal(s.remote.result, null);
-  assert.equal(s.remote.intent.beforeVersion, 'version-source'); assertPaused(s);
+  assert.equal(s.remote.intent.beforeVersion, '00000000-0000-4000-8000-000000000001'); assertPaused(s);
   await assert.rejects(configureFixtureProfile(s.options)); assert.equal(s.remote.patches, 1);
 });
 

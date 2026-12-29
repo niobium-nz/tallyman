@@ -26,6 +26,7 @@ function started(db, id, at) { db.prepare("UPDATE jobs SET state='request_starte
 class CloudflareFixture {
   constructor(current, restored = current) {
     this.db = current; this.restored = restored; this.restoreCalls = 0; this.failSwitch = false;
+    this.versionCounter = 1; this.latestVersion = null; this.patchCalls = 0; this.versionReads = 0;
     this.schedules = [];
     this.queue = { queue_id: manifest.queue.id, queue_name: manifest.queue.name, settings: { delivery_paused: true } };
     this.settings = { bindings: [
@@ -34,6 +35,9 @@ class CloudflareFixture {
     ] };
   }
   async get(path) {
+    if (path.endsWith('/versions?per_page=1')) { this.versionReads++; return { items: [{ id: this.latestVersion ?? this.version() }] }; }
+    if (path.endsWith('/deployments?per_page=1')) return { deployments: [{ versions: [{ version_id: this.version(), percentage: 100 }] }] };
+    if (path.endsWith(`/versions/${this.version()}`)) return { id: this.version(), resources: { bindings: structuredClone(this.settings.bindings) } };
     if (path.endsWith('/schedules')) return { schedules: structuredClone(this.schedules) };
     if (path.endsWith(`/queues/${manifest.queue.id}`)) return structuredClone(this.queue);
     assert.match(path, /\/settings$/); return structuredClone(this.settings);
@@ -44,10 +48,11 @@ class CloudflareFixture {
   }
   async write(method, path, body) {
     if (path.endsWith('/settings')) {
-      assert.equal(method, 'PATCH'); if (this.failSwitch) throw new Error('Synthetic settings failure');
+      assert.equal(method, 'PATCH'); this.patchCalls++; if (this.failSwitch) throw new Error('Synthetic settings failure');
       const next = JSON.parse(await body.get('settings').text());
       this.settings.bindings = next.bindings.map(binding => binding.type === 'inherit'
         ? structuredClone(this.settings.bindings.find(current => current.name === binding.name)) : binding);
+      this.versionCounter++; this.afterPatch?.();
       return {};
     }
     assert.equal(method, 'POST'); assert.match(path, /\/query$/);
@@ -61,6 +66,7 @@ class CloudflareFixture {
     this.restoreCalls++; this.db = this.restored; return { result: {} };
   }
   text(name) { return this.settings.bindings.find(binding => binding.name === name)?.text; }
+  version() { return `00000000-0000-4000-8000-${String(this.versionCounter).padStart(12, '0')}`; }
 }
 function fixture(current = database(), previous = current) {
   const api = new CloudflareFixture(current, previous);
@@ -72,6 +78,44 @@ test('pause attempts the durable stop even if the Worker switch fails and never 
   const { api, operations } = fixture(); api.failSwitch = true;
   await assert.rejects(operations.pause('owner_pause'), { code: 'pause_incomplete_keep_stopped' });
   assert.equal(api.db.prepare('SELECT scans_paused FROM operational_control').get().scans_paused, 1);
+});
+test('a newer undeployed upload blocks inherit PATCH but pause still attempts the D1 stop', async () => {
+  const { api, operations } = fixture(); api.latestVersion = '00000000-0000-4000-8000-999999999999';
+  await assert.rejects(operations.pause('owner_pause'), { code: 'pause_incomplete_keep_stopped' });
+  assert.equal(api.patchCalls, 0); assert.equal(api.text('SCANS_ENABLED'), 'true');
+  assert.equal(api.db.prepare('SELECT scans_paused FROM operational_control').get().scans_paused, 1);
+});
+test('an apparent no-op hard-off cannot confirm a divergent active version and still attempts D1 pause', async () => {
+  const { api, operations } = fixture();
+  api.settings.bindings.find(binding => binding.name === 'SCANS_ENABLED').text = 'false';
+  api.latestVersion = '00000000-0000-4000-8000-999999999999';
+  await assert.rejects(operations.pause('owner_pause'), { code: 'pause_incomplete_keep_stopped' });
+  assert.equal(api.patchCalls, 0); assert.equal(api.versionReads, 1);
+  assert.equal(api.db.prepare('SELECT scans_paused FROM operational_control').get().scans_paused, 1);
+});
+test('recovery lock refuses a divergent inheritance source before mutation', async () => {
+  const { api, operations } = fixture(); await operations.pause('owner_pause'); const count = api.patchCalls;
+  api.latestVersion = '00000000-0000-4000-8000-999999999999';
+  await assert.rejects(operations.setRecoveryLock('incident'), { code: 'inheritance_latest_not_active' });
+  assert.equal(api.patchCalls, count); assert.equal(api.text('RECOVERY_LOCK'), undefined);
+});
+test('post-PATCH unrelated binding drift is caught while D1 is still stopped', async () => {
+  const { api, operations } = fixture();
+  api.afterPatch = () => { api.settings.bindings.find(binding => binding.name === 'DATAFORSEO_PASSWORD').text = 'synthetic-changed'; };
+  await assert.rejects(operations.pause('owner_pause'), { code: 'pause_incomplete_keep_stopped' });
+  assert.equal(api.patchCalls, 1); assert.equal(api.text('SCANS_ENABLED'), 'false');
+  assert.equal(api.db.prepare('SELECT scans_paused FROM operational_control').get().scans_paused, 1);
+});
+test('unchanged switches and recovery locks still verify active identity without PATCH', async () => {
+  const { api, operations } = fixture(); await operations.hardSwitch(true);
+  assert.equal(api.patchCalls, 0); assert.equal(api.versionReads, 1);
+  await operations.pause('owner_pause'); await operations.setRecoveryLock('clear');
+  const calls = api.patchCalls, reads = api.versionReads;
+  await operations.hardSwitch(false); await operations.setRecoveryLock('clear');
+  assert.equal(api.patchCalls, calls); assert.equal(api.versionReads, reads + 2);
+  api.latestVersion = '00000000-0000-4000-8000-999999999999';
+  await assert.rejects(operations.setRecoveryLock('clear'), { code: 'inheritance_latest_not_active' });
+  assert.equal(api.patchCalls, calls);
 });
 test('resume requires an existing phase approval and preserves unrelated Worker bindings', async () => {
   const { api, operations } = fixture();

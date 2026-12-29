@@ -81,6 +81,23 @@ async function setup(t, stage = 'pilot') {
     options: { requestFile, artifactDir: f.artifactDir, outputDir, manifestDir, lockfile: f.lockfile, env, api, now: () => now } };
 }
 
+test('a passed same-artifact restoration prepares a new cohort without replacing the original release', async t => {
+  const s = await setup(t, 'oversized'), originalId = `release-${s.context.runId}-${s.context.runAttempt}-staging`;
+  const originalRaw = s.db.prepare('SELECT details_json FROM audit_events WHERE id=?').get(originalId).details_json;
+  s.request.release.versionId = s.state.versionId = 'version-restored';
+  const restored = { ...s.releaseRecord, bytesDigest: s.release.bytesDigest, deployedVersion: s.state.versionId,
+    restoration: { id: 'oversized', originalReleaseId: originalId, originalReleaseRecord: originalRaw } };
+  s.db.prepare("INSERT INTO audit_events VALUES(?,'release_record','release',?,?)")
+    .run(`${originalId}-restore-oversized`, s.options.now(), JSON.stringify(restored));
+  await s.saveRequest();
+  const result = await prepareFixtures(s.options);
+  assert.equal(result.jobs, 100); assert.equal(s.state.batchCalls, 1);
+  assert.equal(s.db.prepare('SELECT details_json FROM audit_events WHERE id=?').get(originalId).details_json, originalRaw);
+  const receipt = JSON.parse(await readFile(join(s.options.outputDir, 'result.json'), 'utf8'));
+  assert.deepEqual(Object.keys(receipt.request.release).sort(), ['artifactDigest', 'commit', 'runAttempt', 'runId', 'versionId']);
+  assert.equal(receipt.request.release.versionId, s.state.versionId);
+});
+
 for (const [stage, jobs, scans] of [['pilot', 245, 1], ['oversized', 100, 2]]) {
   test(`${stage} prepares the real SQLite batch once and keeps both pauses`, async t => {
     const s = await setup(t, stage), result = await prepareFixtures(s.options);

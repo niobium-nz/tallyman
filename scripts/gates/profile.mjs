@@ -2,8 +2,10 @@
 import { validateManifest } from '../infra/reconcile.mjs';
 import { inspectDeployment } from '../release/deploy.mjs';
 import { RemoteOperations } from '../ops/control.mjs';
+import { verifyInheritanceSource } from '../ops/worker-version.mjs';
 import { validateRequest } from './prepare-fixtures.mjs';
 import { buildFixtureBatch } from './fixture.mjs';
+import { resolveFixtureRelease } from './release-record.mjs';
 import { gateError } from './private-files.mjs';
 
 const check = (value, code) => { if (!value) gateError(code); };
@@ -90,24 +92,17 @@ async function inspectDatabase({ operator, prepared, batch, journalId }) {
       scan.revision === 1 && scan.source_commit === prepared.request.release.commit &&
       same(JSON.parse(scan.config_json), JSON.parse(definition.params[3])), 'fixture_profile_prepared_jobs_changed');
   }
-  const release = prepared.request.release;
-  const rows = await operator.query("SELECT details_json FROM audit_events WHERE id=? AND event_type='release_record' AND subject_id='release'",
-    [`release-${release.runId}-${release.runAttempt}-staging`]);
-  check(rows.length === 1, 'fixture_profile_release_missing');
-  const record = JSON.parse(rows[0].details_json);
-  check(record.schemaVersion === 1 && record.environment === 'staging' && record.state === 'passed' && record.scansPaused === true &&
-    record.commit === release.commit && record.runId === release.runId && record.runAttempt === release.runAttempt &&
-    record.artifactDigest === release.artifactDigest && record.deployedVersion === release.versionId, 'fixture_profile_release_mismatch');
+  const releaseRecord = await resolveFixtureRelease({ operator, release: prepared.request.release, bytesDigest: prepared.bytesDigest });
   const approvals = await operator.query("SELECT details_json FROM audit_events WHERE id=? AND subject_id=? AND event_type='staging_fixture_prepared'",
     [batch.approvalId, batch.approvalId]);
   const statement = batch.statements[0];
   check(approvals.length === 1 && same(JSON.parse(approvals[0].details_json), JSON.parse(statement.params.at(-1))), 'fixture_profile_preparation_audit_mismatch');
-  return { releaseRecord: rows[0].details_json, preparationRecord: approvals[0].details_json };
+  return { releaseRecord, preparationRecord: approvals[0].details_json };
 }
 
 async function journalProfile({ operator, prepared, batch, journalId }, result, database) {
   const { bindingsAfter: _bindings, ...record } = result;
-  const details = JSON.stringify(record), ids = JSON.stringify(batch.scanIds), release = prepared.request.release;
+  const details = JSON.stringify(record), ids = JSON.stringify(batch.scanIds), release = database.releaseRecord;
   await operator.query(`INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json)
     VALUES(?,'staging_fixture_profile',?,?,CASE WHEN
       EXISTS(SELECT 1 FROM operational_control WHERE id=1 AND scans_paused=1)
@@ -118,11 +113,12 @@ async function journalProfile({ operator, prepared, batch, journalId }, result, 
       AND (SELECT COUNT(*) FROM jobs WHERE state IN ('pending','claimed','request_started'))=?
       AND (SELECT COUNT(*) FROM jobs j WHERE j.scan_id IN(SELECT value FROM json_each(?)) AND NOT ${touched})=?
       AND (SELECT COUNT(*) FROM scans WHERE id IN(SELECT value FROM json_each(?)) AND state='planned')=?
-      AND EXISTS(SELECT 1 FROM audit_events WHERE id=? AND event_type='release_record' AND details_json=?)
+      AND EXISTS(SELECT 1 FROM audit_events WHERE id=? AND event_type='release_record' AND subject_id='release' AND details_json=?)
+      AND EXISTS(SELECT 1 FROM audit_events WHERE id=? AND event_type='release_record' AND subject_id='release' AND details_json=?)
       AND EXISTS(SELECT 1 FROM audit_events WHERE id=? AND event_type='staging_fixture_prepared' AND details_json=?)
       THEN ? ELSE 'fixture_profile_guard_failed' END)`,
   [journalId, batch.approvalId, result.completedAt, batch.expected.jobs, ids, batch.expected.jobs, ids, batch.expected.scanCount,
-    `release-${release.runId}-${release.runAttempt}-staging`, database.releaseRecord, batch.approvalId, database.preparationRecord, details]);
+    release.recordId, release.recordRaw, release.originalId, release.originalRaw, batch.approvalId, database.preparationRecord, details]);
   const readback = await operator.query("SELECT details_json FROM audit_events WHERE id=? AND event_type='staging_fixture_profile' AND subject_id=?",
     [journalId, batch.approvalId]);
   check(readback.length === 1 && readback[0].details_json === details, 'fixture_profile_journal_readback_failed');
@@ -153,9 +149,13 @@ export async function configureFixtureProfile({ api, accountId, state, peer, pre
   bindings.push({ name: 'FIXTURE_SCENARIO', type: 'plain_text', text: scenario },
     { name: 'STAGING_BENCHMARK_UNTIL', type: 'plain_text', text: String(until) });
   const form = new FormData(); form.set('settings', new Blob([JSON.stringify({ bindings })], { type: 'application/json' }));
+  const inherited = await verifyInheritanceSource(api, operator.worker, before.bindings);
+  check(inherited.version === before.version, 'fixture_profile_source_version_mismatch');
   // Exactly one PATCH; even an ambiguous transport response must never be retried here.
   await api.write('PATCH', `${operator.worker}/settings`, form);
   const after = await inspectWorker(context);
+  const verified = await verifyInheritanceSource(api, operator.worker, after.bindings);
+  check(verified.version === after.version, 'fixture_profile_version_drift');
   check(same(inventory(before.bindings), inventory(after.bindings)), 'fixture_profile_binding_drift');
   for (const [name, text] of [['FIXTURE_SCENARIO', scenario], ['STAGING_BENCHMARK_UNTIL', String(until)]]) {
     check(after.bindings.filter(binding => binding.name === name && binding.type === 'plain_text' && binding.text === text).length === 1,

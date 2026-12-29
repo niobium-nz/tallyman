@@ -87,8 +87,32 @@ export async function inspectDeployment(api, accountId, state, peer, { after = f
 /** Injection points are for offline tests. CLI mode always installs the real adapters. */
 export async function deployRelease({ state, peer, release, artifactDir, outputDir, context, lockfile, accountId, api,
   cli = runCf, smoke = smokeReadOnly, wait = sleep, now = () => Math.floor(Date.now() / 1000), privateFile,
-  clientId, clientSecret, ownerEmail, inspect = inspectDeployment }) {
+  clientId, clientSecret, ownerEmail, inspect = inspectDeployment, restoration, verifyRestoration }) {
   check(clientId?.trim() && clientSecret?.trim(), 'missing_access_smoke_credentials');
+  let restore;
+  if (restoration !== undefined) {
+    check(typeof verifyRestoration === 'function', 'missing_staging_restoration_verifier');
+    check(restoration !== null && typeof restoration === 'object' && !Array.isArray(restoration) &&
+      Object.keys(restoration).sort().join(',') === 'id,originalReleaseId,originalReleaseRecord' &&
+      typeof restoration.id === 'string' && /^[a-z0-9][a-z0-9-]{0,31}$/.test(restoration.id) &&
+      state.environment === 'staging' && restoration.originalReleaseId === `release-${context.runId}-${context.runAttempt}-staging` &&
+      typeof restoration.originalReleaseRecord === 'string' && restoration.originalReleaseRecord.length <= 65536,
+    'invalid_staging_restoration');
+    let original;
+    try { original = JSON.parse(restoration.originalReleaseRecord); } catch { check(false, 'invalid_staging_restoration_source'); }
+    check(original && typeof original === 'object' && !Array.isArray(original) && !Object.hasOwn(original, 'restoration') &&
+      original.schemaVersion === 1 && original.environment === 'staging' && original.state === 'passed' && original.scansPaused === true &&
+      typeof context.commit === 'string' && /^[a-f0-9]{40}$/.test(context.commit) &&
+      typeof context.runId === 'string' && /^\d{1,30}$/.test(context.runId) &&
+      typeof context.runAttempt === 'string' && /^\d{1,10}$/.test(context.runAttempt) &&
+      original.commit === context.commit && original.commit === release.commit && original.runId === context.runId &&
+      original.runAttempt === context.runAttempt && release.runId === context.runId && release.runAttempt === context.runAttempt &&
+      typeof original.artifactDigest === 'string' && /^[a-f0-9]{64}$/.test(original.artifactDigest) &&
+      original.artifactDigest === release.artifactDigest && typeof original.deployedVersion === 'string' && idPattern.test(original.deployedVersion) &&
+      typeof release.bytesDigest === 'string' && /^[a-f0-9]{64}$/.test(release.bytesDigest) &&
+      (!Object.hasOwn(original, 'bytesDigest') || original.bytesDigest === release.bytesDigest), 'invalid_staging_restoration_source');
+    restore = { id: restoration.id, originalReleaseId: restoration.originalReleaseId, originalReleaseRecord: restoration.originalReleaseRecord };
+  }
   const query = (sql, params) => d1Query(api, accountId, state.database.id, sql, params);
   const snapshot = await inspect(api, accountId, state, peer, { clientId, ownerEmail });
   const tables = await query("SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('operational_control','audit_events','jobs','recovery_control')");
@@ -109,18 +133,53 @@ export async function deployRelease({ state, peer, release, artifactDir, outputD
   const record = { schemaVersion: 1, environment: state.environment, commit: release.commit,
     artifactDigest: release.artifactDigest, runId: context.runId, runAttempt: context.runAttempt,
     previousVersion: snapshot.version, bookmark: null, outstanding: null, deployedVersion: null,
-    state: 'preparing', scansPaused: snapshot.hardOff, rollback: 'manual schema-compatible Worker rollback only; never automatic D1 restore' };
+    state: 'preparing', scansPaused: snapshot.hardOff, rollback: 'manual schema-compatible Worker rollback only; never automatic D1 restore',
+    ...(restore ? { bytesDigest: release.bytesDigest, restoration: restore } : {}) };
+  const journalId = restore ? `${restore.originalReleaseId}-restore-${restore.id}` : `release-${context.runId}-${context.runAttempt}-${state.environment}`;
+  let priorRecord;
+  if (restore) {
+    check(snapshot.hardOff && ['operational_control', 'audit_events', 'jobs', 'recovery_control'].every(has), 'restoration_requires_paused_existing_database');
+    const original = await query("SELECT details_json FROM audit_events WHERE id=? AND event_type='release_record' AND subject_id='release'", [restore.originalReleaseId]);
+    check(original.length === 1 && original[0].details_json === restore.originalReleaseRecord, 'staging_restoration_source_changed');
+    const details = JSON.stringify(record);
+    // Claim outside the try block: a duplicate or ambiguous claim must not overwrite or retry the existing execution.
+    const claimed = await query(`INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json)
+      VALUES(?,'release_record','release',?,CASE WHEN
+        EXISTS(SELECT 1 FROM operational_control WHERE id=1 AND scans_paused=1)
+        AND EXISTS(SELECT 1 FROM recovery_control WHERE id=1 AND active=0)
+        AND EXISTS(SELECT 1 FROM spending_phases WHERE id='development' AND enabled=1)
+        AND EXISTS(SELECT 1 FROM spending_phases WHERE id='production' AND enabled=0)
+        AND NOT EXISTS(SELECT 1 FROM schedules) AND NOT EXISTS(SELECT 1 FROM businesses WHERE enabled<>0)
+        AND NOT EXISTS(SELECT 1 FROM jobs WHERE state IN ('pending','claimed','request_started'))
+        AND EXISTS(SELECT 1 FROM audit_events WHERE id=? AND event_type='release_record' AND subject_id='release' AND details_json=?)
+        THEN ? ELSE 'staging_restoration_preconditions_failed' END) RETURNING id`,
+    [journalId, now(), restore.originalReleaseId, restore.originalReleaseRecord, details]);
+    check(claimed.length === 1 && claimed[0].id === journalId, 'staging_restoration_claim_unconfirmed');
+    priorRecord = details;
+  }
   const persist = async () => {
     // File is mode 0600 and excluded from GitHub artifacts. D1 provides private
     // durability once its audit table exists; this is not an independent backup.
     await writeJSON(privateFile, record);
+    if (restore) {
+      const details = JSON.stringify(record);
+      const rows = await query(`UPDATE audit_events SET created_at=?,details_json=? WHERE id=? AND event_type='release_record'
+        AND subject_id='release' AND details_json=? AND json_extract(details_json,'$.state') NOT IN ('passed','failed')
+        AND EXISTS(SELECT 1 FROM audit_events source WHERE source.id=? AND source.event_type='release_record'
+          AND source.subject_id='release' AND source.details_json=?) RETURNING id`,
+      [now(), details, journalId, priorRecord, restore.originalReleaseId, restore.originalReleaseRecord]);
+      check(rows.length === 1 && rows[0].id === journalId, 'staging_restoration_journal_changed');
+      priorRecord = details;
+      return;
+    }
     if (auditAvailable) await query(`INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json) VALUES(?,'release_record','release',?,?)
       ON CONFLICT(id) DO UPDATE SET created_at=excluded.created_at,details_json=excluded.details_json`,
-    [`release-${context.runId}-${context.runAttempt}-${state.environment}`, now(), JSON.stringify(record)]);
+    [journalId, now(), JSON.stringify(record)]);
   };
   try {
+    if (restore) await writeJSON(privateFile, record);
     await pause();
-    if (has('jobs')) {
+    if (!restore && has('jobs')) {
       for (let attempt = 0; attempt < 4; attempt++) {
         const rows = await query("SELECT SUM(CASE WHEN state='request_started' THEN 1 ELSE 0 END) AS active,SUM(CASE WHEN state='unknown' THEN 1 ELSE 0 END) AS unknown FROM jobs WHERE state IN ('request_started','unknown')");
         record.outstanding = { requestStarted: Number(rows[0]?.active ?? 0), unknown: Number(rows[0]?.unknown ?? 0) };
@@ -129,15 +188,21 @@ export async function deployRelease({ state, peer, release, artifactDir, outputD
         await wait(10000);
       }
     }
-    const bookmark = await api.get(`/accounts/${accountId}/d1/database/${state.database.id}/time_travel/bookmark`);
-    check(typeof bookmark.bookmark === 'string' && bookmark.bookmark.length > 0 && bookmark.bookmark.length <= 200, 'time_travel_bookmark_unavailable');
-    record.bookmark = bookmark.bookmark; record.state = 'before_migrations'; await persist();
-    await prepareArtifact({ artifactDir, outputDir, context, lockfile, state });
+    if (!restore) {
+      const bookmark = await api.get(`/accounts/${accountId}/d1/database/${state.database.id}/time_travel/bookmark`);
+      check(typeof bookmark.bookmark === 'string' && bookmark.bookmark.length > 0 && bookmark.bookmark.length <= 200, 'time_travel_bookmark_unavailable');
+      record.bookmark = bookmark.bookmark; record.state = 'before_migrations'; await persist();
+    }
+    const prepared = await prepareArtifact({ artifactDir, outputDir, context, lockfile, state });
+    if (restore) check(prepared.artifactDigest === record.artifactDigest && prepared.bytesDigest === record.bytesDigest,
+      'staging_restoration_artifact_changed');
     await inspect(api, accountId, state, peer, { clientId, ownerEmail });
-    await cli(['d1', 'migrations', 'apply', state.database.id, '--dir', resolve(artifactDir, 'migrations'), '--mode', 'fixture']);
-    canPause = true; auditAvailable = true;
-    await pause();
-    record.state = 'migrated'; await persist();
+    if (!restore) {
+      await cli(['d1', 'migrations', 'apply', state.database.id, '--dir', resolve(artifactDir, 'migrations'), '--mode', 'fixture']);
+      canPause = true; auditAvailable = true;
+      await pause();
+    }
+    record.state = restore ? 'prepared' : 'migrated'; await persist();
     await inspect(api, accountId, state, peer, { clientId, ownerEmail });
     // Keep the tested fixture build context. Target bindings are metadata only.
     await cli(['deploy', '--prebuilt', '--provision=false', '--mode', 'fixture']);
@@ -146,6 +211,7 @@ export async function deployRelease({ state, peer, release, artifactDir, outputD
     record.deployedVersion = deployed.version; record.state = 'deployed'; await persist();
     const smokeResult = await smoke({ state, release, artifactDir, clientId, clientSecret });
     await pause();
+    if (restore) await verifyRestoration({ deployedVersion: record.deployedVersion });
     record.state = 'passed'; record.smokeCoverage = smokeResult.coverage; await persist();
     // Public receipt excludes identities, history, versions and Time Travel bookmarks.
     return { schemaVersion: 1, environment: state.environment, ...context, artifactDigest: release.artifactDigest,

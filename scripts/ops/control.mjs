@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { CPU_RECORD_ID, parseCpuSignal, sameUsageTarget, USAGE_MAX_BYTES } from '../../src/worker/usage.ts';
+import { verifyInheritanceSource } from './worker-version.mjs';
 
 export class OperationError extends Error {
   constructor(code) { super(code); this.name = 'OperationError'; this.code = code; }
@@ -82,11 +83,15 @@ export class RemoteOperations {
     requireValue(typeof value === 'string' && value.length <= 240, 'invalid_recovery_lock');
     const settings = await this.bindings();
     requireValue(settings.bindings.find(b => b.name === 'SCANS_ENABLED')?.text === 'false', 'recovery_requires_hard_stop');
+    await verifyInheritanceSource(this.api, this.worker, settings.bindings);
+    if (settings.bindings.some(b => b.name === 'RECOVERY_LOCK' && b.type === 'plain_text' && b.text === value)) return;
     const bindings = settings.bindings.filter(b => b.name !== 'RECOVERY_LOCK').map(b => ({ name: b.name, type: 'inherit' }));
     bindings.push({ name: 'RECOVERY_LOCK', type: 'plain_text', text: value });
     const form = new FormData();
     form.set('settings', new Blob([JSON.stringify({ bindings })], { type: 'application/json' }));
     await this.api.write('PATCH', `${this.worker}/settings`, form);
+    await verifyInheritanceSource(this.api, this.worker, [...settings.bindings.filter(b => b.name !== 'RECOVERY_LOCK'),
+      { name: 'RECOVERY_LOCK', type: 'plain_text', text: value }]);
     requireValue(await this.recoveryLock() === value, 'recovery_lock_not_confirmed');
   }
   async requireRecoveryLock(checkpoint) {
@@ -97,11 +102,14 @@ export class RemoteOperations {
     if (enabled) requireValue(!settings.bindings.some(b => b.name === 'RECOVERY_LOCK' && (b.type !== 'plain_text' || !['', 'clear'].includes(b.text))), 'recovery_lock_active');
     const current = settings.bindings.find(b => b.name === 'SCANS_ENABLED');
     requireValue(current?.type === 'plain_text' && ['true', 'false'].includes(current.text), 'scan_switch_unavailable');
+    await verifyInheritanceSource(this.api, this.worker, settings.bindings);
     if (current.text !== String(enabled)) {
       const form = new FormData();
       form.set('settings', new Blob([JSON.stringify({ bindings: settings.bindings.map(b => b.name === 'SCANS_ENABLED'
         ? { name: b.name, type: 'plain_text', text: String(enabled) } : { name: b.name, type: 'inherit' }) })], { type: 'application/json' }));
       await this.api.write('PATCH', `${this.worker}/settings`, form);
+      await verifyInheritanceSource(this.api, this.worker, settings.bindings.map(b => b.name === 'SCANS_ENABLED'
+        ? { name: b.name, type: 'plain_text', text: String(enabled) } : b));
     }
     const verified = await this.bindings();
     requireValue(verified.bindings.find(b => b.name === 'SCANS_ENABLED')?.text === String(enabled), 'scan_switch_not_confirmed');

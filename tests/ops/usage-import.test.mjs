@@ -25,13 +25,19 @@ function fixture() {
   const db = new DatabaseSync(':memory:'); databases.push(db);
   for (const name of readdirSync('migrations').filter(name => name.endsWith('.sql')).sort()) db.exec(readFileSync(`migrations/${name}`, 'utf8'));
   db.exec('UPDATE operational_control SET scans_paused=0');
-  const api = { writes: 0, beforeBatch: null, settings: { bindings: [
+  const api = { writes: 0, beforeBatch: null, versionCounter: 1, settings: { bindings: [
     { name: 'DB', type: 'd1', id: manifest.database.id }, { name: 'ENVIRONMENT', type: 'plain_text', text: 'production' },
     { name: 'JOBS', type: 'queue', queue_name: manifest.queue.name }, { name: 'SCANS_ENABLED', type: 'plain_text', text: 'true' },
-  ] }, async get() { return structuredClone(this.settings); }, async write(method, path, body) {
+  ] }, version() { return `00000000-0000-4000-8000-${String(this.versionCounter).padStart(12, '0')}`; }, async get(path) {
+    if (path.endsWith('/versions?per_page=1')) return { items: [{ id: this.version() }] };
+    if (path.endsWith('/deployments?per_page=1')) return { deployments: [{ versions: [{ version_id: this.version(), percentage: 100 }] }] };
+    if (path.endsWith(`/versions/${this.version()}`)) return { id: this.version(), resources: { bindings: structuredClone(this.settings.bindings) } };
+    assert.ok(path.endsWith('/settings')); return structuredClone(this.settings);
+  }, async write(method, path, body) {
     if (path.endsWith('/settings')) {
       assert.equal(method, 'PATCH'); this.writes++;
-      this.settings.bindings = JSON.parse(await body.get('settings').text()).bindings.map(b => b.type === 'inherit' ? this.settings.bindings.find(old => old.name === b.name) : b); return {};
+      this.settings.bindings = JSON.parse(await body.get('settings').text()).bindings.map(b => b.type === 'inherit' ? this.settings.bindings.find(old => old.name === b.name) : b);
+      this.versionCounter++; return {};
     }
     assert.equal(method, 'POST'); assert.ok(path.endsWith('/query'));
     const execute = row => ({ success: true, results: db.prepare(row.sql).all(...(row.params ?? [])) });
