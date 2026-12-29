@@ -127,7 +127,7 @@ export class TallymanRepository {
   async getScan(id: string): Promise<ScanRow | null> {
     return this.statement('SELECT * FROM scans WHERE id=?', [id]).first<ScanRow>();
   }
-  async admitScan(input: AdmissionInput): Promise<AdmissionResult> {
+  async admitScan(input: AdmissionInput, beforeOperation: () => void = () => {}): Promise<AdmissionResult> {
     identifier(input.id); identifier(input.businessId); identifier(input.configId);
     timestamp(input.now); timestamp(input.scheduledAt);
     if (input.phase !== 'development' && input.phase !== 'production') throw new Error('explicit_spending_phase_required');
@@ -155,8 +155,10 @@ export class TallymanRepository {
     }
     if (!/^\d{4}-(0[1-9]|1[0-2])$/u.test(month)) throw new Error('invalid_budget_month');
     if (input.scheduledAt > input.now || input.now >= input.scheduledAt + 86400) return { admitted: false, reason: 'paused_or_ineligible' };
+    beforeOperation();
     const existing = await this.findScan(input.businessId, input.scheduleSlot);
     if (existing) return { admitted: false, reason: 'duplicate', scan: existing };
+    beforeOperation();
     const batch = [
       this.statement(`INSERT INTO monthly_budgets(month,cap_microusd,policy_revision)
         SELECT ?,MIN(json_extract(config_json,'$.limits.monthlyBudgetMicrousd'),?),source_commit FROM configs WHERE id=? AND ${RECOVERY_INACTIVE}
@@ -180,12 +182,15 @@ export class TallymanRepository {
       WHERE business_id=? AND next_slot=? AND EXISTS(SELECT 1 FROM scans WHERE id=?) AND ${RECOVERY_INACTIVE}`,
     [input.mode.nextSlot, input.mode.nextDueAt, input.businessId, input.scheduleSlot, input.id]));
     try {
+      beforeOperation();
       const results = await this.db.batch(batch);
       if (!success(results[2]!)) return { admitted: false, reason: 'paused_or_ineligible' };
+      beforeOperation();
       const scan = await this.getScan(input.id);
       if (!scan) throw new Error('admission_result_unavailable');
       return { admitted: true, scan };
     } catch (error) {
+      beforeOperation();
       const concurrent = await this.findScan(input.businessId, input.scheduleSlot);
       if (concurrent) return { admitted: false, reason: 'duplicate', scan: concurrent };
       const message = String(error);

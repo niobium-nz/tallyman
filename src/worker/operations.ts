@@ -18,12 +18,14 @@ function cutoffMonths(now: number, months: number): number {
 const EPHEMERAL_AUDIT = "('queue_publication','queue_delivery','scan_admission','schedule_checked','missed_schedule','scan_deadline','operation_observation')";
 const RECOVERY_INACTIVE = 'EXISTS(SELECT 1 FROM recovery_control WHERE id=1 AND active=0)';
 /** Bounded retention and alert evaluation. No network, notifications, or provider submissions. */
-export async function runOperations(repository: TallymanRepository, now: number, usage?: UsageObservation): Promise<OperationSummary> {
+export async function runOperations(repository: TallymanRepository, now: number, usage?: UsageObservation,
+  beforeOperation: () => void = () => {}): Promise<OperationSummary> {
   if (!Number.isSafeInteger(now) || now <= 0) throw new TypeError('Invalid operations clock');
   const day = Math.floor(now / 86400) * 86400;
   const month = new Intl.DateTimeFormat('en-NZ', { timeZone: 'Pacific/Auckland', year: 'numeric', month: '2-digit' }).formatToParts(new Date(now * 1000));
   const monthParts = Object.fromEntries(month.map((part) => [part.type, part.value]));
   const budgetMonth = `${monthParts.year}-${monthParts.month}`;
+  beforeOperation();
   const row = await repository.db.prepare(`SELECT c.scans_paused,r.active,
     (SELECT created_at FROM audit_events WHERE subject_id='dispatcher' AND event_type='dispatcher_heartbeat' ORDER BY created_at DESC LIMIT 1) AS heartbeat,
     (SELECT COUNT(*) FROM (SELECT id FROM jobs WHERE state='unknown' UNION SELECT job_id FROM recovery_evidence WHERE review_state='unreviewed')) AS unknown_jobs,
@@ -41,6 +43,7 @@ export async function runOperations(repository: TallymanRepository, now: number,
   alert(row.unknown_jobs > 0, 'unknown_paid_outcome'); alert(row.overdue > 0, 'scan_overdue'); alert(row.expired > 0, 'scan_deadline_passed');
   alert(row.monthly_reserved >= 4_000_000, 'monthly_budget_warning'); alert(row.development_reserved >= 800_000, 'development_budget_warning');
   alert(row.queue_ops >= 5000, 'queue_usage_warning'); alert(row.queue_ops >= 7500, 'queue_usage_stop', 'stop');
+  beforeOperation();
   const records = await repository.db.prepare('SELECT id,details_json FROM audit_events WHERE id IN (?,?)').bind(USAGE_RECORD_ID, CPU_RECORD_ID)
     .all<{ id: string; details_json: string }>();
   const stored = records.results.find(record => record.id === USAGE_RECORD_ID)?.details_json;
@@ -62,6 +65,7 @@ export async function runOperations(repository: TallymanRepository, now: number,
     deletedJobs: 0, deletedSummaries: 0, deletedAuditEvents: 0, unknownJobs: row.unknown_jobs, overdueScans: row.overdue,
     monthlyReservedMicrousd: row.monthly_reserved, developmentReservedMicrousd: row.development_reserved, queueOperations: row.queue_ops };
   if (summary.recoveryActive) return summary; // Do not alter a database during incident checkpoint/restore work.
+  beforeOperation();
   // Recovery may start after the reads above. Every write checks the current
   // barrier, and one atomic batch prevents recovery from interleaving writes.
   const statements = [];
@@ -99,6 +103,7 @@ export async function runOperations(repository: TallymanRepository, now: number,
       .bind(now, JSON.stringify({ alerts, usageObservedAt: usage?.capturedAt ?? null })),
     repository.db.prepare('SELECT c.scans_paused,r.active FROM operational_control c JOIN recovery_control r ON r.id=c.id WHERE c.id=1'),
   );
+  beforeOperation();
   const results = await repository.db.batch(statements);
   const current = results.at(-1)?.results[0] as { scans_paused: number; active: number } | undefined;
   if (!current) throw new Error('operations_control_missing');

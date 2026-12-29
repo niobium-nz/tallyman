@@ -1,17 +1,26 @@
 import { TallymanRepository } from '../db/repository';
 import { dispatchPending } from './dispatcher';
-import { recoveryLocked, validateEnvironment, type Env } from './env';
+import { recoveryLocked, stagingBenchmarkExpired, validateEnvironment, type Env } from './env';
 import { maintainCollector } from './maintenance';
 import { runOperations } from './operations';
 
 export const OPERATIONS_CRON = '45 * * * *';
 const RECOVERY_INACTIVE = 'EXISTS(SELECT 1 FROM recovery_control WHERE id=1 AND active=0)';
+class BenchmarkExpired extends Error {}
+// Helpers call this before each new remote operation. Already-issued work cannot be cancelled.
+const benchmarkGuard = (env: Env): (() => void) => () => {
+  if (stagingBenchmarkExpired(env)) throw new BenchmarkExpired('benchmark_expired');
+};
 /** Retention runs separately from dispatch so one invocation cannot combine both workloads. */
 export async function runCron(cron: string, env: Env, options: ScheduledOptions = {}): Promise<void> {
   validateEnvironment(env);
-  if (recoveryLocked(env)) return;
+  if (recoveryLocked(env) || stagingBenchmarkExpired(env)) return;
   if (cron === OPERATIONS_CRON) {
-    await runOperations(options.repository ?? new TallymanRepository(env.DB), options.now ?? Math.floor(Date.now() / 1000));
+    try {
+      await runOperations(options.repository ?? new TallymanRepository(env.DB), options.now ?? Math.floor(Date.now() / 1000), undefined, benchmarkGuard(env));
+    } catch (error) {
+      if (!(error instanceof BenchmarkExpired)) throw error;
+    }
   } else {
     await runScheduled(env, options);
   }
@@ -59,12 +68,24 @@ export interface ScheduledResult { admission: string; published: number }
 export async function runScheduled(env: Env, options: ScheduledOptions = {}): Promise<ScheduledResult> {
   validateEnvironment(env);
   if (recoveryLocked(env)) return { admission: 'recovery_locked', published: 0 };
+  if (stagingBenchmarkExpired(env)) return { admission: 'benchmark_expired', published: 0 };
+  try {
+    return await runScheduledActive(env, options, benchmarkGuard(env));
+  } catch (error) {
+    if (error instanceof BenchmarkExpired) return { admission: 'benchmark_expired', published: 0 };
+    throw error;
+  }
+}
+
+async function runScheduledActive(env: Env, options: ScheduledOptions, beforeOperation: () => void): Promise<ScheduledResult> {
   const now = options.now ?? Math.floor(Date.now() / 1000);
   const repository = options.repository ?? new TallymanRepository(env.DB);
+  beforeOperation();
   await repository.db.prepare(`INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json)
     VALUES ('dispatcher-heartbeat','dispatcher_heartbeat','dispatcher',?,'{}')
     ON CONFLICT(id) DO UPDATE SET created_at=excluded.created_at`).bind(now).run();
-  await maintainCollector(repository, now);
+  await maintainCollector(repository, now, beforeOperation);
+  beforeOperation();
   const due = await repository.db.prepare(`SELECT q.business_id,q.active_config_id,q.next_slot,q.next_due_at
     FROM schedules q JOIN businesses b ON b.id=q.business_id WHERE q.next_due_at<=? AND b.enabled=1 AND ${RECOVERY_INACTIVE}
     ORDER BY COALESCE((SELECT a.created_at FROM audit_events a WHERE a.id='schedule-check:'||q.business_id),0),
@@ -73,11 +94,13 @@ export async function runScheduled(env: Env, options: ScheduledOptions = {}): Pr
   let admission = 'none_due';
   if (due) {
     const next = nextWeeklySlot(now);
+    beforeOperation();
     await repository.db.prepare(`INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json)
       SELECT ?,'schedule_checked',?,?,'{}' WHERE ${RECOVERY_INACTIVE}
       ON CONFLICT(id) DO UPDATE SET created_at=excluded.created_at WHERE ${RECOVERY_INACTIVE}`)
       .bind(`schedule-check:${due.business_id}`, due.business_id, now).run();
     if (now >= due.next_due_at + 86400) {
+      beforeOperation();
       await repository.db.batch([
         repository.db.prepare(`INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json)
           SELECT ?,'missed_schedule',?,?,'{}' WHERE ${RECOVERY_INACTIVE} ON CONFLICT(id) DO NOTHING`)
@@ -92,20 +115,23 @@ export async function runScheduled(env: Env, options: ScheduledOptions = {}): Pr
         phase: env.ENVIRONMENT === 'production' ? 'production' : 'development', now,
         scheduledAt: due.next_due_at, scheduleSlot: due.next_slot, hardEnabled: env.SCANS_ENABLED === 'true',
         mode: { kind: 'scheduled', nextSlot: next.slot, nextDueAt: next.dueAt },
-      });
+      }, beforeOperation);
       admission = result.admitted ? 'admitted' : result.reason;
       if (!result.admitted && result.reason === 'duplicate') {
+        beforeOperation();
         await repository.db.prepare(`UPDATE schedules SET next_slot=?,next_due_at=?
           WHERE business_id=? AND next_slot=? AND next_due_at=? AND ${RECOVERY_INACTIVE}`)
           .bind(next.slot, next.dueAt, due.business_id, due.next_slot, due.next_due_at).run();
       }
+      beforeOperation();
       await repository.db.prepare(`INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json)
         SELECT ?,'scan_admission',?,?,? WHERE ${RECOVERY_INACTIVE}
         ON CONFLICT(id) DO UPDATE SET created_at=excluded.created_at,details_json=excluded.details_json WHERE ${RECOVERY_INACTIVE}`)
         .bind(`admission:${due.business_id}:${due.next_slot}`, due.business_id, now, JSON.stringify({ result: admission })).run();
     }
   }
+  beforeOperation();
   const recovery = await repository.db.prepare('SELECT active FROM recovery_control WHERE id=1').first<{ active: number }>();
   if (recovery?.active !== 0) return { admission: 'recovery_locked', published: 0 };
-  return { admission, published: await dispatchPending(repository, env, now) };
+  return { admission, published: await dispatchPending(repository, env, now, beforeOperation) };
 }

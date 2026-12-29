@@ -187,3 +187,16 @@ test('request and CLI accept only explicit staging preparation', () => {
     assert.throws(() => argumentsFor(args));
   assert.throws(() => validateRequest({ schemaVersion: 1 }));
 });
+
+test('preparation receipt preserves the batch timestamp across second boundaries', async t => {
+  const s = await setup(t); let clock = s.options.now();
+  s.options.now = () => clock++;
+  await prepareFixtures(s.options);
+  const receipt = JSON.parse(await readFile(join(s.options.outputDir, 'result.json'), 'utf8'));
+  const batch = await buildFixtureBatch({ runId: receipt.request.runId, stage: receipt.request.stage,
+    scheduledAt: receipt.request.scheduledAt, sourceCommit: receipt.request.release.commit, now: receipt.createdAt });
+  const audit = s.db.prepare('SELECT created_at,details_json FROM audit_events WHERE id=?').get(receipt.approvalId);
+  assert.equal(audit.created_at, receipt.createdAt);
+  assert.equal(audit.details_json, batch.statements[0].params.at(-1));
+  assert.ok(receipt.completedAt > receipt.createdAt);
+});

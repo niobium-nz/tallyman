@@ -117,8 +117,9 @@ export async function prepareFixtures({ requestFile, artifactDir, outputDir, man
   const release = await verifyArtifact({ artifactDir, lockfile, context: request.release });
   check(release.artifactDigest === request.release.artifactDigest, 'fixture_artifact_mismatch');
   const { state, peer } = await loadManifests(manifestDir, 'staging');
+  const preparedAt = now();
   const batch = await buildFixtureBatch({ runId: request.runId, stage: request.stage, scheduledAt: request.scheduledAt,
-    sourceCommit: request.release.commit, now: now() });
+    sourceCommit: request.release.commit, now: preparedAt });
   api ??= new CloudflareAPI(credentials.token);
   const operator = new RemoteOperations({ api, accountId: credentials.accountId, manifest: state, now });
   const target = { api, accountId: credentials.accountId, ownerEmail: credentials.ownerEmail, clientId, state, peer, operator, request, now };
@@ -132,7 +133,7 @@ export async function prepareFixtures({ requestFile, artifactDir, outputDir, man
     try { await lstat(join(output, name)); gateError('fixture_output_exists'); }
     catch (error) { if (error.code !== 'ENOENT') throw error; }
   }
-  const intent = { schemaVersion: 1, operation: 'prepare_staging_fixtures', state: 'intent', createdAt: now(), request,
+  const intent = { schemaVersion: 1, operation: 'prepare_staging_fixtures', state: 'intent', createdAt: preparedAt, request,
     target: { environment: 'staging', workerName: state.workerName, databaseId: state.database.id, queueId: state.queue.id },
     artifactDigest: release.artifactDigest, bytesDigest: release.bytesDigest, expected: batch.expected,
     scanIds: batch.scanIds, configIds: batch.configIds, businessIds: batch.businessIds, approvalId: batch.approvalId };

@@ -15,8 +15,10 @@ export async function reserveDeliveryOperations(repository: TallymanRepository, 
 }
 
 /** Reserve a conservative queue envelope before publishing; an ambiguous send remains counted. */
-export async function dispatchPending(repository: TallymanRepository, env: Pick<Env, 'JOBS' | 'SCANS_ENABLED'>, now: number): Promise<number> {
+export async function dispatchPending(repository: TallymanRepository, env: Pick<Env, 'JOBS' | 'SCANS_ENABLED'>, now: number,
+  beforeOperation: () => void = () => {}): Promise<number> {
   if (env.SCANS_ENABLED !== 'true') return 0;
+  beforeOperation();
   const candidates = await repository.db.prepare(`SELECT j.id,j.scan_id FROM jobs j JOIN scans s ON s.id=j.scan_id
     JOIN businesses b ON b.id=s.business_id JOIN spending_phases p ON p.id=s.spend_phase
     WHERE j.state='pending' AND j.paid_attempts=0 AND s.deadline_at>? AND b.enabled=1 AND p.enabled=1
@@ -28,6 +30,7 @@ export async function dispatchPending(repository: TallymanRepository, env: Pick<
   const reserved: Array<{ publicationId: string; message: JobMessage }> = [];
   for (const candidate of candidates.results) {
     const publicationId = crypto.randomUUID();
+    beforeOperation();
     const admitted = await repository.db.prepare(`INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json)
       SELECT ?,'queue_publication',j.id,?,? FROM jobs j JOIN scans s ON s.id=j.scan_id
       JOIN businesses b ON b.id=s.business_id JOIN spending_phases p ON p.id=s.spend_phase
@@ -46,7 +49,9 @@ export async function dispatchPending(repository: TallymanRepository, env: Pick<
   }
   if (!reserved.length) return 0;
   // A thrown send can still have accepted messages. Leave counted intents for bounded repair.
+  beforeOperation();
   await env.JOBS.sendBatch(reserved.map(({ message }) => ({ body: message, contentType: 'json' as const })));
+  beforeOperation();
   await repository.db.batch(reserved.flatMap(({ publicationId, message }) => [
     repository.db.prepare("UPDATE jobs SET last_enqueued_at=? WHERE id=? AND state='pending'").bind(now, message.jobId),
     repository.db.prepare("UPDATE audit_events SET details_json=? WHERE id=?")
