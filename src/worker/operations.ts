@@ -85,16 +85,16 @@ export async function runOperations(repository: TallymanRepository, now: number,
       AND EXISTS(SELECT 1 FROM operational_control WHERE id=1 AND scans_paused=1)`)
       .bind(crypto.randomUUID(), now, JSON.stringify({ reason: stop.code })),
   );
-  // At most 100 terminal detail rows, 100 expired summaries and 100 known-ephemeral audit rows per run.
+  // At most 25 terminal detail rows, 25 expired summaries and 100 known-ephemeral audit rows per run.
   const cutoff = cutoffMonths(now, 13);
   const retentionIndex = statements.length;
   statements.push(
     repository.db.prepare(`DELETE FROM jobs WHERE ${RECOVERY_INACTIVE} AND id IN(SELECT j.id FROM jobs j JOIN scans s ON s.id=j.scan_id
       WHERE s.scheduled_at<? AND s.state IN ('complete','partial','cancelled') AND j.state IN ('succeeded','failed','cancelled') AND (j.paid_attempts=0 OR j.started_at<?)
-      ORDER BY s.scheduled_at,j.id LIMIT 100)`).bind(cutoff, day),
+      ORDER BY s.scheduled_at,j.id LIMIT 25)`).bind(cutoff, day),
     repository.db.prepare(`DELETE FROM scan_summaries WHERE ${RECOVERY_INACTIVE} AND (scan_id,keyword_id) IN(SELECT z.scan_id,z.keyword_id FROM scan_summaries z
       JOIN scans s ON s.id=z.scan_id WHERE s.scheduled_at<? AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.scan_id=z.scan_id AND j.keyword_id=z.keyword_id)
-      ORDER BY s.scheduled_at,z.scan_id,z.keyword_id LIMIT 100)`).bind(cutoff),
+      ORDER BY s.scheduled_at,z.scan_id,z.keyword_id LIMIT 25)`).bind(cutoff),
     repository.db.prepare(`DELETE FROM audit_events WHERE ${RECOVERY_INACTIVE} AND id IN(SELECT id FROM audit_events WHERE event_type IN ${EPHEMERAL_AUDIT}
       AND created_at<? AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.id=audit_events.subject_id AND j.state IN ('pending','claimed','request_started','unknown')) ORDER BY created_at,id LIMIT 100)`).bind(now - 30 * 86400),
     repository.db.prepare(`INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json)

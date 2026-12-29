@@ -1,4 +1,5 @@
 import type { D1Database, D1PreparedStatement, D1Result } from '@cloudflare/workers-types';
+import { claimJobStatement } from './claim';
 import {
   APPLICATION_MONTHLY_CAP_MICROUSD, DEVELOPMENT_CAP_MICROUSD, MAX_DAILY_PAID_ATTEMPTS,
   prepareConfig, type PreparedConfig, type TrackerConfig,
@@ -204,9 +205,8 @@ export class TallymanRepository {
     return this.statement('SELECT * FROM jobs WHERE id=?', [id]).first<JobRow>();
   }
   async claimJob(id: string, token: string, now: number): Promise<JobRow | null> {
-    identifier(token, 'claim token'); timestamp(now);
-    return this.statement(`UPDATE jobs SET state='claimed',claim_token=?,lease_until=? WHERE id=? AND state='pending' AND paid_attempts=0
-      AND EXISTS(SELECT 1 FROM scans WHERE scans.id=jobs.scan_id AND deadline_at>?) AND ${RECOVERY_INACTIVE} RETURNING *`, [token, now + 60, id, now]).first<JobRow>();
+    const { sql, params } = claimJobStatement({ id, token, now });
+    return this.statement(sql, params).first<JobRow>();
   }
   async startPaidAttempt(id: string, token: string, now: number, hardEnabled: boolean): Promise<JobRow | null> {
     timestamp(now);

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { TallymanRepository, type AdmissionInput } from '../../src/db/repository';
+import { claimJobStatement } from '../../src/db/claim';
 import { configFixture } from './fixtures';
 import { SqliteD1 } from './sqlite-d1';
 
@@ -208,6 +209,27 @@ describe('D1 repository SQL against SQLite', () => {
     await repository.claimJob(id, 'new-owner', NOW + 61);
     expect(await repository.startPaidAttempt(id, 'old-owner', NOW + 61, true)).toBeNull();
     expect(await repository.startPaidAttempt(id, 'new-owner', NOW + 61, true)).not.toBeNull();
+  });
+  it('recovers exactly 25 shared unpaid claims at their natural 60-second boundary without changing reservations', async () => {
+    const db = database(); const repository = await ready(db); await activate(repository); await repository.admitScan(scheduled());
+    await repository.setPaused(true, 'Prepare unpaid claim recovery', NOW);
+    db.sqlite.exec('UPDATE businesses SET enabled=0');
+    const ids = db.sqlite.prepare('SELECT id FROM jobs ORDER BY id LIMIT 25').all().map(row => String(row.id));
+    const scans = db.sqlite.prepare('SELECT * FROM scans').all(), phases = db.sqlite.prepare('SELECT * FROM spending_phases').all();
+    for (const [index, id] of ids.entries()) {
+      if (index % 2 === 0) {
+        const statement = claimJobStatement({ id, token: `owner-${index}`, now: NOW });
+        expect(db.sqlite.prepare(statement.sql).all(...statement.params)).toHaveLength(1);
+      } else expect(await repository.claimJob(id, `owner-${index}`, NOW)).not.toBeNull();
+    }
+    expect(db.sqlite.prepare("SELECT count(*) n FROM jobs WHERE state='claimed' AND paid_attempts=0 AND lease_until=?").get(NOW + 60)?.n).toBe(25);
+    await repository.recoverExpiredClaims(NOW + 59);
+    expect(db.sqlite.prepare("SELECT count(*) n FROM jobs WHERE state='claimed'").get()?.n).toBe(25);
+    await repository.recoverExpiredClaims(NOW + 60);
+    expect(db.sqlite.prepare("SELECT count(*) n FROM jobs WHERE state='pending' AND claim_token IS NULL AND lease_until IS NULL AND paid_attempts=0").get()?.n).toBe(245);
+    expect(db.sqlite.prepare('SELECT * FROM scans').all()).toEqual(scans);
+    expect(db.sqlite.prepare('SELECT * FROM spending_phases').all()).toEqual(phases);
+    expect(db.sqlite.prepare('SELECT scans_paused FROM operational_control').get()?.scans_paused).toBe(1);
   });
   it('uses calibration approval IDs idempotently within the ordinary budget and refuses expanded scope', async () => {
     const db = database(); const repository = await ready(db, true);

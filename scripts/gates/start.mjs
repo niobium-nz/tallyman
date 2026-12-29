@@ -2,6 +2,7 @@
 import { join, resolve } from 'node:path';
 import { lstat } from 'node:fs/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { CloudflareAPI } from '../infra/cloudflare.mjs';
 import { RemoteOperations } from '../ops/control.mjs';
 import { loadManifests, verifyArtifact } from '../release/artifact.mjs';
@@ -10,6 +11,8 @@ import { CPU_RECORD_ID } from '../../src/worker/usage.ts';
 import { QUOTAS } from './contract.mjs';
 import { buildFixtureActivation } from './activation.mjs';
 import { configureFixtureProfile } from './profile.mjs';
+import { inspectFixtureQueue } from './queue-control.mjs';
+import { validateClaimPreparation, verifyClaimProfile } from './claimed-profile.mjs';
 import { gateError, privatePath, readPrivateJSON, writePrivateJSON } from './private-files.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
@@ -65,21 +68,8 @@ async function cronInventory(api, accountId, state, installed = false) {
   return total;
 }
 
-async function queueInventory(api, accountId, state) {
-  const path = `/accounts/${accountId}/queues/${state.queue.id}`;
-  const queue = await api.get(path), consumers = await api.list(`${path}/consumers`);
-  check(queue?.queue_id === state.queue.id && queue.queue_name === state.queue.name &&
-    queue.settings?.delivery_paused === false && queue.settings?.delivery_delay === 0 && queue.settings?.message_retention_period === 86400 &&
-    Array.isArray(queue.producers) && queue.producers.length === 1 && queue.producers[0].type === 'worker' &&
-    queue.producers[0].script === state.workerName && (queue.producers_total_count === undefined || queue.producers_total_count === 1) &&
-    Array.isArray(consumers) && consumers.length === 1 && (queue.consumers_total_count === undefined || queue.consumers_total_count === 1),
-  'activation_queue_ownership_or_pause');
-  const consumer = consumers[0], wanted = { batch_size: 1, max_concurrency: 2, max_retries: 3, max_wait_time_ms: 1000, retry_delay: 60 };
-  check(consumer.type === 'worker' && consumer.script_name === state.workerName && !consumer.dead_letter_queue &&
-    typeof consumer.consumer_id === 'string' && /^[A-Za-z0-9-]{8,128}$/.test(consumer.consumer_id) &&
-    Object.entries(wanted).every(([key, value]) => consumer.settings?.[key] === value), 'activation_queue_consumer');
-  return JSON.stringify({ id: queue.queue_id, name: queue.queue_name, producer: state.workerName, consumerId: consumer.consumer_id,
-    settings: wanted, retention: 86400, delay: 0, paused: false });
+async function queueInventory(api, accountId, state, deliveryPaused = false) {
+  return JSON.stringify(await inspectFixtureQueue({ api, accountId, state, deliveryPaused }));
 }
 
 async function requirePaused(operator) {
@@ -108,14 +98,17 @@ async function privateOutput(outputDir) {
 }
 
 /** Trusted operator command. Injection points are for offline SQLite/API tests only. */
-export async function startFixtures({ preparedFile, artifactDir, headroomFile, until, outputDir, quiescenceVerified,
+export async function startFixtures({ preparedFile, claimsFile, artifactDir, headroomFile, until, outputDir, quiescenceVerified,
   headroomReviewed, manifestDir = join(root, 'infra/environments'), lockfile = join(root, 'package-lock.json'),
   env = process.env, api, now = () => Math.floor(Date.now() / 1000) }) {
   check(quiescenceVerified === true && headroomReviewed === true, 'activation_owner_review_required');
   check(typeof now === 'function' && !Object.keys(env).some(key => key.toUpperCase().startsWith('DATAFORSEO') && env[key] !== undefined),
     'activation_provider_credentials_forbidden');
   const prepared = (await readPrivateJSON(preparedFile, 65536)).value;
-  const initial = await buildFixtureActivation({ prepared, now: now(), until, cpuSnapshot: null });
+  const claims = claimsFile === undefined ? null : validateClaimPreparation(
+    (await readPrivateJSON(claimsFile, 262144)).value, prepared, until, now());
+  const claimReceipt = claims?.claimReceipt;
+  const initial = await buildFixtureActivation({ prepared, claimReceipt, now: now(), until, cpuSnapshot: null });
   const headroom = validateHeadroom((await readPrivateJSON(headroomFile, 32768)).value, now() * 1000, initial.expected.jobs);
   const release = await verifyArtifact({ artifactDir, context: prepared.request.release, lockfile });
   check(release.artifactDigest === prepared.artifactDigest && release.bytesDigest === prepared.bytesDigest, 'activation_artifact_mismatch');
@@ -128,13 +121,18 @@ export async function startFixtures({ preparedFile, artifactDir, headroomFile, u
   const operator = new RemoteOperations({ api, accountId, manifest: state, now });
   const inspection = { after: true, commit: prepared.request.release.commit, ownerEmail, clientId, nowMs: now() * 1000 };
   const before = await inspectDeployment(api, accountId, state, peer, inspection);
-  check(before.hardOff && before.version === prepared.request.release.versionId, 'activation_source_version_mismatch');
+  check(before.hardOff && before.version === (claims?.profile.afterVersion ?? prepared.request.release.versionId), 'activation_source_version_mismatch');
   await requirePaused(operator);
+  if (claims) {
+    await verifyClaimProfile({ api, operator, prepared, claims });
+    requireBindings(claims.profile.bindingsAfter, prepared, until, false);
+  }
   const cpuRows = await operator.query('SELECT details_json FROM audit_events WHERE id=?', [CPU_RECORD_ID]);
   check(cpuRows.length <= 1, 'activation_cpu_inventory');
   const cpuSnapshot = cpuRows[0]?.details_json ?? null;
-  await buildFixtureActivation({ prepared, now: now(), until, cpuSnapshot });
-  const queueBefore = await queueInventory(api, accountId, state);
+  await buildFixtureActivation({ prepared, claimReceipt, now: now(), until, cpuSnapshot });
+  const queueBefore = await queueInventory(api, accountId, state, !!claims);
+  if (claims) check(isDeepStrictEqual(JSON.parse(queueBefore), claims.queueSnapshot), 'activation_claim_queue_drift');
   await cronInventory(api, accountId, state);
   const output = await privateOutput(outputDir);
   const intent = { schemaVersion: 1, operation: 'activate_staging_fixtures', state: 'intent', createdAt: now(),
@@ -142,23 +140,28 @@ export async function startFixtures({ preparedFile, artifactDir, headroomFile, u
     scanIds: prepared.scanIds, businessIds: prepared.businessIds,
     request: prepared.request, target: prepared.target, preparedApprovalId: prepared.approvalId, approvalId: initial.approvalId,
     artifactDigest: release.artifactDigest, bytesDigest: release.bytesDigest, until,
-    quiescenceVerified: true, headroomReviewed: true, headroom, expected: initial.expected, measurementGate: 'not_evaluated' };
+    quiescenceVerified: true, headroomReviewed: true, headroom, expected: initial.expected, measurementGate: 'not_evaluated',
+    ...(claims ? { claimReceipt, profileReused: true, queueDeliveryPaused: true } : {}) };
   await writePrivateJSON(join(output, 'intent.json'), intent);
   try {
-    const profile = await configureFixtureProfile({ api, accountId, state, peer, prepared, ownerEmail, clientId, until,
+    const reused = claims ? await verifyClaimProfile({ api, operator, prepared, claims }) : null;
+    const profile = reused ? reused.profile : await configureFixtureProfile({ api, accountId, state, peer, prepared, ownerEmail, clientId, until,
       quiescenceVerified, now,
       recordIntent: value => writePrivateJSON(join(output, 'profile-intent.json'), value),
       recordResult: value => writePrivateJSON(join(output, 'profile-result.json'), value) });
-    await buildFixtureActivation({ prepared, now: now(), until, cpuSnapshot });
+    if (claims) await writePrivateJSON(join(output, 'profile-result.json'), profile);
+    await buildFixtureActivation({ prepared, claimReceipt, now: now(), until, cpuSnapshot });
     validateHeadroom(headroom, now() * 1000, initial.expected.jobs);
     await requirePaused(operator);
     const profiled = await operator.bindings(); requireBindings(profiled.bindings, prepared, until, false);
     check(bindingInventory(profiled.bindings) === bindingInventory(profile.bindingsAfter), 'activation_profile_binding_drift');
-    check(await queueInventory(api, accountId, state) === queueBefore, 'activation_queue_drift');
+    check(await queueInventory(api, accountId, state, !!claims) === queueBefore, 'activation_queue_drift');
     await cronInventory(api, accountId, state);
     // No automatic retry. This is the only Cron mutation and never installs the operations or weekly schedule.
-    await api.write('PUT', `${operator.worker}/schedules`, [{ cron: DISPATCH_CRON }]);
-    await cronInventory(api, accountId, state, true);
+    if (!claims) {
+      await api.write('PUT', `${operator.worker}/schedules`, [{ cron: DISPATCH_CRON }]);
+      await cronInventory(api, accountId, state, true);
+    }
     await requirePaused(operator);
     await operator.hardSwitch(true);
     const enabled = await operator.bindings(); requireBindings(enabled.bindings, prepared, until, true);
@@ -167,18 +170,25 @@ export async function startFixtures({ preparedFile, artifactDir, headroomFile, u
       { after: false, ownerEmail, clientId, nowMs: now() * 1000 });
     check(!deployed.hardOff, 'activation_hard_switch_not_enabled');
     await requirePaused(operator);
-    await cronInventory(api, accountId, state, true);
-    check(await queueInventory(api, accountId, state) === queueBefore, 'activation_queue_drift');
+    await cronInventory(api, accountId, state, !claims);
+    check(await queueInventory(api, accountId, state, !!claims) === queueBefore, 'activation_queue_drift');
     validateHeadroom(headroom, now() * 1000, initial.expected.jobs);
     const latestCpu = await operator.query('SELECT details_json FROM audit_events WHERE id=?', [CPU_RECORD_ID]);
     check(latestCpu.length <= 1 && (latestCpu[0]?.details_json ?? null) === cpuSnapshot, 'activation_cpu_changed');
-    const activation = await buildFixtureActivation({ prepared, now: now(), until, cpuSnapshot });
+    const activation = await buildFixtureActivation({ prepared, claimReceipt, now: now(), until, cpuSnapshot });
     // One atomic call only. A lost/malformed response is an incident, never permission to replay it.
-    const results = await operator.batch(activation.statements);
+    const results = await operator.batch([...(reused ? [reused.guard] : []), ...activation.statements]);
     check(results.at(-1)?.results?.length === 1 && results.at(-1).results[0].scans_paused === 0, 'activation_pause_clear_unconfirmed');
     const marker = await operator.query("SELECT details_json FROM audit_events WHERE id=? AND event_type='staging_fixture_activated' AND subject_id=?",
       [activation.approvalId, prepared.approvalId]);
     check(marker.length === 1 && marker[0].details_json === activation.statements[0].params.at(-1), 'activation_audit_unconfirmed');
+    if (claims) {
+      // Maintenance repairs expired claims even while scans are paused. Install Cron only after activation.
+      await cronInventory(api, accountId, state);
+      await api.write('PUT', `${operator.worker}/schedules`, [{ cron: DISPATCH_CRON }]);
+      await cronInventory(api, accountId, state, true);
+      check(await queueInventory(api, accountId, state, true) === queueBefore, 'activation_queue_drift');
+    }
     const finalBindings = await operator.bindings(); requireBindings(finalBindings.bindings, prepared, until, true);
     check(bindingInventory(finalBindings.bindings) === bindingInventory(enabled.bindings), 'activation_final_binding_drift');
     const final = await inspectDeployment(api, accountId, state, peer, { after: false, ownerEmail, clientId, nowMs: now() * 1000 });
@@ -188,7 +198,7 @@ export async function startFixtures({ preparedFile, artifactDir, headroomFile, u
     await writePrivateJSON(join(output, 'result.json'), { ...intent, state: 'activated', completedAt, expected: activation.expected,
       profile, activatedVersion: final.version, scansPaused: false, workerHardOff: false });
     return { ok: true, operation: 'start_staging_fixtures', scans: activation.expected.scanCount, jobs: activation.expected.jobs,
-      scansPaused: false, workerHardOff: false, measurementGate: 'not_evaluated' };
+      scansPaused: false, workerHardOff: false, measurementGate: 'not_evaluated', ...(claims ? { queueDeliveryPaused: true } : {}) };
   } catch (error) {
     // Cron may remain installed. Independent hard-off plus D1 pause is the safe failure state.
     try { await operator.pause('staging_fixture_start_failed'); }
@@ -202,7 +212,7 @@ export function argumentsFor(argv) {
   const options = {}, flags = ['--apply', '--quiescence-verified', '--headroom-reviewed'];
   for (let index = 1; index < argv.length; index++) {
     const key = argv[index];
-    check([...flags, '--environment', '--prepared', '--artifact-dir', '--headroom', '--until', '--output-dir', '--manifest-dir'].includes(key) &&
+    check([...flags, '--environment', '--prepared', '--claims', '--artifact-dir', '--headroom', '--until', '--output-dir', '--manifest-dir'].includes(key) &&
       !Object.hasOwn(options, key), 'invalid_activation_arguments');
     options[key] = flags.includes(key) ? true : argv[++index];
     check(options[key] === true || (typeof options[key] === 'string' && options[key].length > 0 && !options[key].startsWith('--')), 'invalid_activation_arguments');
@@ -214,7 +224,7 @@ export function argumentsFor(argv) {
 }
 export async function main(argv = process.argv.slice(2), env = process.env) {
   const args = argumentsFor(argv);
-  console.log(JSON.stringify(await startFixtures({ preparedFile: args['--prepared'], artifactDir: args['--artifact-dir'],
+  console.log(JSON.stringify(await startFixtures({ preparedFile: args['--prepared'], claimsFile: args['--claims'], artifactDir: args['--artifact-dir'],
     headroomFile: args['--headroom'], until: Number(args['--until']), outputDir: args['--output-dir'],
     quiescenceVerified: true, headroomReviewed: true, manifestDir: args['--manifest-dir'], env })));
 }

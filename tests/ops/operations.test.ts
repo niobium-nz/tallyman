@@ -47,9 +47,12 @@ describe('bounded operational maintenance', () => {
     audit.run('active-queue', 'queue_publication', ids[0]!, OLD, '{}');
     audit.run('release', 'release_approved', 'release-id', OLD, '{}');
     const first = await runOperations(repository, NOW, usage());
-    expect(first.deletedJobs).toBe(100); expect(first.deletedAuditEvents).toBe(100);
+    expect(first.deletedJobs).toBe(25); expect(first.deletedAuditEvents).toBe(100);
     expect(first.unknownJobs).toBe(1); expect(first.alerts.map(a => a.code)).toContain('unknown_paid_outcome');
-    await runOperations(repository, NOW, usage()); await runOperations(repository, NOW, usage());
+    for (let batch = 0; batch < 9; batch++) {
+      const result = await runOperations(repository, NOW, usage());
+      expect(result.deletedJobs).toBeLessThanOrEqual(25); expect(result.deletedSummaries).toBeLessThanOrEqual(25);
+    }
     expect(db.sqlite.prepare('SELECT COUNT(*) AS n FROM jobs').get()?.n).toBe(3);
     expect(db.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE id IN ('active-queue','release')").get()?.n).toBe(2);
     expect(db.sqlite.prepare('SELECT SUM(reserved_microusd) AS total FROM scans').get()?.total).toBe(612500);

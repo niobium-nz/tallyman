@@ -28,8 +28,8 @@ const budgetsWithinCaps = `NOT EXISTS(
   GROUP BY held.group_key HAVING p.id IS NULL OR (p.cumulative_cap_microusd IS NOT NULL AND SUM(held.amount)>p.cumulative_cap_microusd)
 )`;
 
-/** One atomic RemoteOperations.batch only. Never execute these statements separately or retry an ambiguous result. */
-export async function buildFixtureActivation({ prepared, now, until, cpuSnapshot, ...extra } = {}) {
+/** Shared validation for pure claim preparation and activation builders. No database operations. */
+export async function prepareFixtureControl({ prepared, now, until, cpuSnapshot, ...extra } = {}) {
   check(Object.keys(extra).length === 0 && exact(prepared, ['schemaVersion', 'operation', 'state', 'createdAt', 'request',
     'target', 'artifactDigest', 'bytesDigest', 'expected', 'scanIds', 'configIds', 'businessIds', 'approvalId',
     'completedAt', 'scansPaused', 'workerHardOff']), 'invalid_fixture_prepared');
@@ -56,6 +56,70 @@ export async function buildFixtureActivation({ prepared, now, until, cpuSnapshot
     catch { gateError('invalid_fixture_cpu_snapshot'); }
     check(sameUsageTarget(signal, prepared.target) && signal.reviewedAt !== null, 'fixture_cpu_review_required');
   }
+  return { prepared, request, batch, now, until, cpuSnapshot };
+}
+
+export function fixtureClaimJobIds(batch) {
+  check(batch.expected.stage === 'oversized' && batch.expected.jobs === 100, 'fixture_claims_require_oversized');
+  return batch.expected.scans.flatMap(scan => {
+    const keywords = batch.statements.find(statement => statement.sql.startsWith('INSERT INTO keywords') && statement.params[0] === scan.configId);
+    const points = batch.statements.find(statement => statement.sql.startsWith('INSERT INTO grid_points') && statement.params[0] === scan.configId);
+    return JSON.parse(keywords.params[1]).flatMap(keyword => JSON.parse(points.params[1])
+      .map(point => `${scan.scanId}:${keyword.id}:${point.pointIndex}`));
+  }).sort().slice(0, 25);
+}
+
+/** Receipts are a narrow exception for the exact untouched claims made by the staging builder. */
+export function validateFixtureClaimReceipt(receipt, context, { expired = true } = {}) {
+  const { batch, request, prepared, now, until } = context;
+  check(exact(receipt, ['schemaVersion', 'runId', 'stage', 'preparedApprovalId', 'claimApprovalId', 'claimedAt', 'leaseUntil', 'until', 'claims']) &&
+    receipt.schemaVersion === 1 && receipt.runId === request.runId && receipt.stage === 'oversized' && request.stage === 'oversized' &&
+    receipt.preparedApprovalId === batch.approvalId && receipt.claimApprovalId === `${batch.approvalId}-claims` &&
+    timestamp(receipt.claimedAt) && receipt.claimedAt >= prepared.completedAt && receipt.claimedAt >= request.scheduledAt &&
+    receipt.claimedAt <= now && receipt.leaseUntil === receipt.claimedAt + 60 && receipt.leaseUntil < request.scheduledAt + DAY &&
+    timestamp(receipt.until) && receipt.until === until && receipt.leaseUntil < until &&
+    (!expired || receipt.leaseUntil <= now) && Array.isArray(receipt.claims) && receipt.claims.length === 25,
+  'invalid_fixture_claim_receipt');
+  const wanted = fixtureClaimJobIds(batch), tokens = new Set();
+  for (const [index, claim] of receipt.claims.entries()) {
+    check(exact(claim, ['jobId', 'token', 'leaseUntil']) && claim.jobId === wanted[index] &&
+      typeof claim.token === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(claim.token) &&
+      !tokens.has(claim.token) && claim.leaseUntil === receipt.leaseUntil, 'invalid_fixture_claim_receipt');
+    tokens.add(claim.token);
+  }
+  return receipt;
+}
+
+/** Shared job-state assertion for pending preparation and the exact 25-claim exception. */
+export function fixtureJobGuard(batch, claimReceipt) {
+  const claims = JSON.stringify(claimReceipt?.claims ?? []), scans = JSON.stringify(batch.scanIds);
+  return { sql: `NOT EXISTS(SELECT 1 FROM jobs j LEFT JOIN json_each(?) c ON j.id=json_extract(c.value,'$.jobId')
+    WHERE j.scan_id IN(SELECT value FROM json_each(?)) AND (
+      (c.value IS NULL AND (j.state<>'pending' OR j.claim_token IS NOT NULL OR j.lease_until IS NOT NULL))
+      OR (c.value IS NOT NULL AND (j.state<>'claimed' OR j.claim_token IS NOT json_extract(c.value,'$.token')
+        OR j.lease_until IS NOT json_extract(c.value,'$.leaseUntil')))
+      OR j.paid_attempts<>0 OR j.last_enqueued_at IS NOT NULL OR j.started_at IS NOT NULL OR j.finished_at IS NOT NULL
+      OR j.outcome IS NOT NULL OR j.rank IS NOT NULL OR j.observed_at IS NOT NULL OR j.provider_task_id IS NOT NULL
+      OR j.provider_cost_microusd IS NOT NULL OR j.error_code IS NOT NULL OR j.id<>j.scan_id||':'||j.keyword_id||':'||j.point_index))
+    AND (SELECT COUNT(*) FROM json_each(?) c JOIN jobs j ON j.id=json_extract(c.value,'$.jobId')
+      WHERE j.scan_id IN(SELECT value FROM json_each(?)))=?`,
+  params: [claims, scans, claims, scans, claimReceipt ? 25 : 0] };
+}
+
+/** The same atomic control/cohort/budget guard backs both trusted staging transitions. */
+export function fixtureControlStatement(context, { kind = 'activation', claimReceipt } = {}) {
+  const { prepared, request, batch, now, until, cpuSnapshot } = context;
+  check(kind === 'activation' || kind === 'claims', 'invalid_fixture_control_kind');
+  if (claimReceipt !== undefined) validateFixtureClaimReceipt(claimReceipt, context, { expired: kind === 'activation' });
+  check(kind !== 'claims' || claimReceipt !== undefined, 'invalid_fixture_claim_receipt');
+  const existingClaims = kind === 'activation' ? claimReceipt : undefined;
+  const jobs = fixtureJobGuard(batch, existingClaims);
+  const claimAudit = existingClaims
+    ? { sql: `EXISTS(SELECT 1 FROM audit_events WHERE id=? AND event_type='staging_fixture_claims_prepared'
+        AND subject_id=? AND created_at=? AND details_json=?)
+        AND (SELECT COUNT(*) FROM audit_events WHERE event_type='staging_fixture_claims_prepared' AND subject_id=?)=1`,
+      params: [existingClaims.claimApprovalId, batch.approvalId, existingClaims.claimedAt, JSON.stringify(existingClaims), batch.approvalId] }
+    : { sql: "NOT EXISTS(SELECT 1 FROM audit_events WHERE event_type='staging_fixture_claims_prepared' AND subject_id=?)", params: [batch.approvalId] };
 
   // Reuse the canonical preparation payload and config bytes rather than accepting values from an operator file.
   const preparedAudit = batch.statements[0].params.at(-1);
@@ -65,15 +129,16 @@ export async function buildFixtureActivation({ prepared, now, until, cpuSnapshot
     return { ...scan, configJson: config.params[3], scheduleSlot: reservation.params[3] };
   });
   const scanIds = JSON.stringify(batch.scanIds), businessIds = JSON.stringify(batch.businessIds);
-  const approvalId = `${batch.approvalId}-activated`;
-  const details = JSON.stringify({ schemaVersion: 1, runId: request.runId, stage: request.stage,
+  const approvalId = kind === 'claims' ? claimReceipt.claimApprovalId : `${batch.approvalId}-activated`;
+  const details = JSON.stringify(kind === 'claims' ? claimReceipt : { schemaVersion: 1, runId: request.runId, stage: request.stage,
     sourceCommit: request.release.commit, artifactDigest: prepared.artifactDigest, bytesDigest: prepared.bytesDigest,
     preparedApprovalId: batch.approvalId, scheduledAt: request.scheduledAt, activatedAt: now, until,
     scanIds: batch.scanIds, configIds: batch.configIds, businessIds: batch.businessIds,
-    jobs: batch.expected.jobs, reservedMicrousd: batch.expected.reservedMicrousd, phase: 'development', providerMode: 'fixture' });
+    jobs: batch.expected.jobs, reservedMicrousd: batch.expected.reservedMicrousd, phase: 'development', providerMode: 'fixture',
+    ...(existingClaims ? { claimApprovalId: existingClaims.claimApprovalId } : {}) });
   const dayStart = Math.floor(now / DAY) * DAY;
-  const statements = [{ sql: `INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json)
-    VALUES(?,'staging_fixture_activated',?,?,CASE WHEN
+  return { approvalId, details, statement: { sql: `INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json)
+    VALUES(?,'${kind === 'claims' ? 'staging_fixture_claims_prepared' : 'staging_fixture_activated'}',?,?,CASE WHEN
       EXISTS(SELECT 1 FROM operational_control WHERE id=1 AND scans_paused=1)
       AND EXISTS(SELECT 1 FROM recovery_control WHERE id=1 AND active=0 AND blocked_before<?)
       AND EXISTS(SELECT 1 FROM spending_phases WHERE id='development' AND enabled=1 AND cumulative_cap_microusd BETWEEN 0 AND 1000000)
@@ -81,6 +146,7 @@ export async function buildFixtureActivation({ prepared, now, until, cpuSnapshot
       AND NOT EXISTS(SELECT 1 FROM schedules)
       AND EXISTS(SELECT 1 FROM audit_events WHERE id=? AND subject_id=? AND event_type='staging_fixture_prepared' AND created_at=? AND details_json=?)
       AND NOT EXISTS(SELECT 1 FROM audit_events WHERE id=? OR (event_type='staging_fixture_activated' AND subject_id=?))
+      AND ${claimAudit.sql}
       AND (SELECT details_json FROM audit_events WHERE id=?) IS ?
       AND (SELECT COUNT(*) FROM businesses WHERE id IN(SELECT value FROM json_each(?)) AND enabled=0)=?
       AND NOT EXISTS(SELECT 1 FROM businesses WHERE enabled=1)
@@ -99,11 +165,7 @@ export async function buildFixtureActivation({ prepared, now, until, cpuSnapshot
           OR (SELECT COUNT(*) FROM grid_points p WHERE p.config_id=s.config_id)<>json_extract(w.value,'$.points')
           OR (SELECT COUNT(*) FROM keywords k WHERE k.config_id=s.config_id)<>json_extract(w.value,'$.keywords')
           OR (SELECT COUNT(*) FROM jobs j WHERE j.scan_id=s.id)<>json_extract(w.value,'$.jobs'))
-      AND NOT EXISTS(SELECT 1 FROM jobs WHERE scan_id IN(SELECT value FROM json_each(?)) AND
-        (state<>'pending' OR paid_attempts<>0 OR claim_token IS NOT NULL OR lease_until IS NOT NULL OR last_enqueued_at IS NOT NULL
-          OR started_at IS NOT NULL OR finished_at IS NOT NULL OR outcome IS NOT NULL OR rank IS NOT NULL OR observed_at IS NOT NULL
-          OR provider_task_id IS NOT NULL OR provider_cost_microusd IS NOT NULL OR error_code IS NOT NULL
-          OR id<>scan_id||':'||keyword_id||':'||point_index))
+      AND ${jobs.sql}
       AND NOT EXISTS(SELECT 1 FROM jobs WHERE state IN('pending','claimed','request_started') AND scan_id NOT IN(SELECT value FROM json_each(?)))
       AND NOT EXISTS(SELECT 1 FROM recovery_evidence WHERE job_id IN(SELECT id FROM jobs WHERE scan_id IN(SELECT value FROM json_each(?))))
       AND NOT EXISTS(SELECT 1 FROM recovery_slots r JOIN scans s ON s.business_id=r.business_id AND s.schedule_slot=r.schedule_slot
@@ -115,10 +177,18 @@ export async function buildFixtureActivation({ prepared, now, until, cpuSnapshot
       ))+?<=245
       THEN ? ELSE 'fixture_activation_preconditions_failed' END)`,
   params: [approvalId, batch.approvalId, now, request.scheduledAt,
-    batch.approvalId, batch.approvalId, prepared.createdAt, preparedAudit, approvalId, batch.approvalId,
+    batch.approvalId, batch.approvalId, prepared.createdAt, preparedAudit, approvalId, batch.approvalId, ...claimAudit.params,
     CPU_RECORD_ID, cpuSnapshot, businessIds, batch.expected.businessCount, scanIds, batch.expected.scanCount,
     JSON.stringify(wanted), batch.expected.budgetMonth, prepared.createdAt, request.release.commit, prepared.createdAt,
-    scanIds, scanIds, scanIds, scanIds, dayStart, dayStart + DAY, dayStart, dayStart + DAY, batch.expected.jobs, details] },
+    ...jobs.params, scanIds, scanIds, scanIds, dayStart, dayStart + DAY, dayStart, dayStart + DAY, batch.expected.jobs, details] } };
+}
+
+/** One atomic RemoteOperations.batch only. Never execute these statements separately or retry an ambiguous result. */
+export async function buildFixtureActivation({ claimReceipt, ...input } = {}) {
+  const context = await prepareFixtureControl(input);
+  const { batch, now, until, cpuSnapshot } = context, businessIds = JSON.stringify(batch.businessIds);
+  const { statement, approvalId, details } = fixtureControlStatement(context, { claimReceipt });
+  const statements = [statement,
   { sql: 'UPDATE businesses SET enabled=1 WHERE id IN(SELECT value FROM json_each(?))', params: [businessIds] },
   { sql: `UPDATE operational_control SET scans_paused=CASE WHEN scans_paused=1
       AND EXISTS(SELECT 1 FROM recovery_control WHERE id=1 AND active=0)
@@ -129,5 +199,6 @@ export async function buildFixtureActivation({ prepared, now, until, cpuSnapshot
       THEN 0 ELSE 2 END,reason='staging_fixture_activation',updated_at=? WHERE id=1 RETURNING scans_paused`,
     params: [CPU_RECORD_ID, cpuSnapshot, approvalId, batch.approvalId, details, batch.expected.businessCount,
       businessIds, batch.expected.businessCount, now] }];
-  return { statements, approvalId, expected: { ...batch.expected, businessesEnabled: true, scansPaused: false, activatedAt: now, until } };
+  return { statements, approvalId, expected: { ...batch.expected, businessesEnabled: true, scansPaused: false, activatedAt: now, until,
+    ...(claimReceipt ? { jobState: 'pending_or_claimed', claimedJobs: 25, pendingJobs: 75 } : {}) } };
 }

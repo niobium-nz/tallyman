@@ -91,8 +91,8 @@ export async function setupFixtureStart(t, stage = 'pilot') {
         assert.ok(path.endsWith(`/${f.state.workerName}/schedules`));
         assert.deepEqual(body, remote.stopping ? [] : [{ cron: CRON }]);
         assert.equal((await privateJSON('profile-result.json')).state, 'configured');
-        assert.equal(db.prepare('SELECT scans_paused FROM operational_control').get().scans_paused, 1);
-        assert.equal(remote.settings.bindings.find(binding => binding.name === 'SCANS_ENABLED').text, 'false');
+        assert.equal(db.prepare('SELECT scans_paused FROM operational_control').get().scans_paused, remote.repair && !remote.stopping ? 0 : 1);
+        assert.equal(remote.settings.bindings.find(binding => binding.name === 'SCANS_ENABLED').text, remote.repair && !remote.stopping ? 'true' : 'false');
         remote.cronWrites++; remote.events.push('cron'); remote.cron = structuredClone(body); await remote.afterCron?.();
         if (remote.ambiguous === 'cron') throw new Error('PRIVATE ambiguous Cron'); return {};
       }
