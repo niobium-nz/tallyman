@@ -11,7 +11,7 @@ function parse(argv) {
   const [command, ...rest] = argv;
   if (![...mutating, 'status', 'unknown'].includes(command)) throw new OperationError('choose_explicit_operation');
   const options = {};
-  const booleans = new Set(['apply', 'checkpoint-retained', 'reviewed', 'acknowledge-alerts']);
+  const booleans = new Set(['apply', 'checkpoint-retained', 'quiescence-verified', 'reviewed', 'acknowledge-alerts']);
   const values = new Set(['environment', 'manifest', 'reason', 'phase', 'approval-id', 'checkpoint', 'timestamp', 'out', 'cursor']);
   for (let n = 0; n < rest.length; n++) {
     const key = rest[n]?.replace(/^--/, '');
@@ -66,7 +66,8 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     result = { collectionPaused: true, privateCheckpointWritten: true, requiresDurableCopy: true };
   } else {
     const checkpoint = await loadPrivate(options.checkpoint); validateCheckpoint(checkpoint, manifest);
-    if (command === 'recovery-restore') result = await operator.restore(checkpoint, { timestamp: options.timestamp, checkpointRetained: options['checkpoint-retained'] });
+    if (command === 'recovery-restore') result = await operator.restore(checkpoint, { timestamp: options.timestamp,
+      checkpointRetained: options['checkpoint-retained'], quiescenceVerified: options['quiescence-verified'] });
     if (command === 'recovery-inspect') {
       const inspected = await operator.inspectRecovery(checkpoint);
       result = { collectionPaused: true, integrityOk: inspected.integrity.length === 1 && Object.values(inspected.integrity[0])[0] === 'ok',

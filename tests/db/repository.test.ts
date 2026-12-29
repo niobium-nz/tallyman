@@ -114,6 +114,75 @@ describe('D1 repository SQL against SQLite', () => {
     expect(await repository.startPaidAttempt(id, 'claim-one', NOW, true)).toBeNull();
     expect((await repository.getJob(id))?.paid_attempts).toBe(0);
   });
+  it.each([false, true])('keeps admission and budget policies frozen when recovery starts before its batch (existing month: %s)', async (existingMonth) => {
+    const db = database(); const repository = await ready(db);
+    const config = configFixture();
+    config.limits.monthlyBudgetMicrousd = 2_000_000;
+    config.limits.developmentPhaseBudgetMicrousd = 750_000;
+    await repository.importConfig(config, { ...metadata, id: 'lower-policy', revision: 2 });
+    await repository.activateConfig({ businessId: 'fixture-business', configId: 'lower-policy', nextSlot: '2027-01-06', nextDueAt: NOW, now: NOW - 1 });
+    if (existingMonth) db.sqlite.exec("INSERT INTO monthly_budgets VALUES('2027-01',5000000,'checkpoint-policy')");
+    const snapshot = () => ({
+      budgets: db.sqlite.prepare('SELECT * FROM monthly_budgets').all(),
+      phases: db.sqlite.prepare('SELECT * FROM spending_phases ORDER BY id').all(),
+      schedules: db.sqlite.prepare('SELECT * FROM schedules').all(),
+      scans: db.sqlite.prepare('SELECT * FROM scans').all(),
+      jobs: db.sqlite.prepare('SELECT * FROM jobs').all(),
+    });
+    const before = snapshot(); const batch = db.batch.bind(db);
+    let batches = 0;
+    db.batch = async (statements) => {
+      batches++;
+      // The admission read has completed. Its policy writes must observe this barrier too.
+      db.sqlite.exec('UPDATE recovery_control SET active=1; UPDATE operational_control SET scans_paused=1;');
+      return batch(statements);
+    };
+    expect(await repository.admitScan(scheduled({ configId: 'lower-policy' })))
+      .toEqual({ admitted: false, reason: 'paused_or_ineligible' });
+    expect(batches).toBe(1);
+    expect(snapshot()).toEqual(before);
+  });
+  it('freezes expired claims and late results if recovery begins before their write batch', async () => {
+    const db = database(); const repository = await ready(db, true);
+    await repository.admitScan(scheduled({ scheduleSlot: 'manual:recovery', mode: { kind: 'calibration', approvalId: 'recovery', budgetMonth: '2027-01' } }));
+    const ids = db.sqlite.prepare('SELECT id FROM jobs ORDER BY point_index').all().map(row => String(row.id));
+    await repository.claimJob(ids[0]!, 'unspent-owner', NOW);
+    await repository.claimJob(ids[1]!, 'paid-owner', NOW);
+    await repository.startPaidAttempt(ids[1]!, 'paid-owner', NOW, true);
+    const before = db.sqlite.prepare('SELECT * FROM jobs ORDER BY id').all();
+    const batch = db.batch.bind(db);
+    db.batch = async (statements) => {
+      db.sqlite.exec('UPDATE recovery_control SET active=1');
+      return batch(statements);
+    };
+    await repository.recoverExpiredClaims(NOW + 121);
+    expect(await repository.claimJob(ids[2]!, 'new-owner', NOW + 121)).toBeNull();
+    expect(await repository.startPaidAttempt(ids[0]!, 'unspent-owner', NOW + 1, true)).toBeNull();
+    expect(await repository.recordOutcome(ids[1]!, 'paid-owner', {
+      state: 'failed', errorCode: 'provider_error', pauseReason: 'provider_budget', providerCostMicrousd: 3000,
+    }, NOW + 122)).toBe(false);
+    expect(db.sqlite.prepare('SELECT * FROM jobs ORDER BY id').all()).toEqual(before);
+    expect(db.sqlite.prepare('SELECT scans_paused FROM operational_control').get()?.scans_paused).toBe(0);
+    expect(db.sqlite.prepare('SELECT reserved_microusd FROM scans').get()?.reserved_microusd).toBe(7500);
+    expect(db.sqlite.prepare('SELECT COUNT(*) AS n FROM scan_summaries').get()?.n).toBe(0);
+  });
+  it.each([false, true])('freezes finalization and existing summaries when recovery starts before commit (existing summary: %s)', async (existingSummary) => {
+    const db = database(); const repository = await ready(db, true);
+    await repository.admitScan(scheduled({ scheduleSlot: 'manual:finalize', mode: { kind: 'calibration', approvalId: 'finalize', budgetMonth: '2027-01' } }));
+    db.sqlite.prepare("UPDATE jobs SET state='cancelled',finished_at=?,error_code='fixture_cancelled'").run(NOW + 1);
+    if (existingSummary) await repository.finalizeScan('scan-one', NOW + 1);
+    const snapshot = () => ({
+      scan: db.sqlite.prepare('SELECT * FROM scans').all(),
+      summaries: db.sqlite.prepare('SELECT * FROM scan_summaries').all(),
+    });
+    const before = snapshot(); const batch = db.batch.bind(db);
+    db.batch = async (statements) => {
+      db.sqlite.exec('UPDATE recovery_control SET active=1');
+      return batch(statements);
+    };
+    await repository.finalizeScan('scan-one', NOW + 2);
+    expect(snapshot()).toEqual(before);
+  });
   it('reserves dispatch authority once and preserves unknown evidence through lease expiry', async () => {
     const db = database(); const repository = await ready(db); await activate(repository); await repository.admitScan(scheduled());
     const id = String(db.sqlite.prepare('SELECT id FROM jobs LIMIT 1').get()?.id);

@@ -1,21 +1,24 @@
 import type { TallymanRepository } from '../db/repository';
 
+const RECOVERY_INACTIVE = 'EXISTS(SELECT 1 FROM recovery_control WHERE id=1 AND active=0)';
+
 /** Recover bounded claims, expire at most one <=245-job scan, finalize one terminal scan. */
 export async function maintainCollector(repository: TallymanRepository, now: number): Promise<void> {
   await repository.recoverExpiredClaims(now, 25);
   const expired = await repository.db.prepare(`SELECT id FROM scans WHERE state IN ('planned','running')
-    AND deadline_at<=? ORDER BY deadline_at,id LIMIT 1`).bind(now).first<{ id: string }>();
+    AND deadline_at<=? AND ${RECOVERY_INACTIVE} ORDER BY deadline_at,id LIMIT 1`).bind(now).first<{ id: string }>();
   if (expired) {
     await repository.db.batch([
       repository.db.prepare(`UPDATE jobs SET state='cancelled',finished_at=?,error_code='scan_deadline'
-        WHERE scan_id=? AND state IN ('pending','claimed') AND paid_attempts=0`).bind(now, expired.id),
+        WHERE scan_id=? AND state IN ('pending','claimed') AND paid_attempts=0 AND ${RECOVERY_INACTIVE}`).bind(now, expired.id),
       repository.db.prepare(`UPDATE jobs SET state='unknown',finished_at=?,error_code='scan_deadline'
-        WHERE scan_id=? AND state='request_started' AND paid_attempts=1`).bind(now, expired.id),
+        WHERE scan_id=? AND state='request_started' AND paid_attempts=1 AND ${RECOVERY_INACTIVE}`).bind(now, expired.id),
       repository.db.prepare(`INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json)
-        VALUES (?,'scan_deadline',?,?,'{}') ON CONFLICT(id) DO NOTHING`).bind(`deadline:${expired.id}`, expired.id, now),
+        SELECT ?,'scan_deadline',?,?,'{}' WHERE ${RECOVERY_INACTIVE}
+        ON CONFLICT(id) DO NOTHING`).bind(`deadline:${expired.id}`, expired.id, now),
     ]);
   }
-  const terminal = await repository.db.prepare(`SELECT s.id FROM scans s WHERE s.state IN ('planned','running')
+  const terminal = await repository.db.prepare(`SELECT s.id FROM scans s WHERE s.state IN ('planned','running') AND ${RECOVERY_INACTIVE}
     AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.scan_id=s.id AND j.state IN ('pending','claimed','request_started'))
     ORDER BY s.scheduled_at,s.id LIMIT 1`).first<{ id: string }>();
   if (terminal) await repository.finalizeScan(terminal.id, now);

@@ -33,6 +33,7 @@ export type StoredOutcome = (
 ) & { pauseReason?: string };
 
 const success = (result: D1Result): boolean => result.success && result.meta.changes > 0;
+const RECOVERY_INACTIVE = 'EXISTS(SELECT 1 FROM recovery_control WHERE id=1 AND active=0)';
 function timestamp(value: number, label = 'timestamp'): void {
   if (!Number.isSafeInteger(value) || value < 0) throw new Error(`Invalid ${label}`);
 }
@@ -99,9 +100,9 @@ export class TallymanRepository {
     if (input.nextDueAt <= input.now) throw new Error('activation_requires_future_slot');
     if (!matchesWeeklySlot(input.nextDueAt, input.nextSlot)) throw new Error('slot_time_mismatch');
     const result = await this.statement(`INSERT INTO schedules(business_id,active_config_id,timezone,next_slot,next_due_at)
-      SELECT business_id,id,'Pacific/Auckland',?,? FROM configs WHERE id=? AND business_id=?
+      SELECT business_id,id,'Pacific/Auckland',?,? FROM configs WHERE id=? AND business_id=? AND ${RECOVERY_INACTIVE}
       ON CONFLICT(business_id) DO UPDATE SET active_config_id=excluded.active_config_id,timezone=excluded.timezone,
-        next_slot=excluded.next_slot,next_due_at=excluded.next_due_at`,
+        next_slot=excluded.next_slot,next_due_at=excluded.next_due_at WHERE ${RECOVERY_INACTIVE}`,
     [input.nextSlot, input.nextDueAt, input.configId, input.businessId]).run();
     if (!success(result)) throw new Error('configuration_not_found');
   }
@@ -158,24 +159,25 @@ export class TallymanRepository {
     if (existing) return { admitted: false, reason: 'duplicate', scan: existing };
     const batch = [
       this.statement(`INSERT INTO monthly_budgets(month,cap_microusd,policy_revision)
-        SELECT ?,MIN(json_extract(config_json,'$.limits.monthlyBudgetMicrousd'),?),source_commit FROM configs WHERE id=?
-        ON CONFLICT(month) DO UPDATE SET cap_microusd=MIN(monthly_budgets.cap_microusd,excluded.cap_microusd)`, [month, APPLICATION_MONTHLY_CAP_MICROUSD, input.configId]),
+        SELECT ?,MIN(json_extract(config_json,'$.limits.monthlyBudgetMicrousd'),?),source_commit FROM configs WHERE id=? AND ${RECOVERY_INACTIVE}
+        ON CONFLICT(month) DO UPDATE SET cap_microusd=MIN(monthly_budgets.cap_microusd,excluded.cap_microusd)
+        WHERE ${RECOVERY_INACTIVE}`, [month, APPLICATION_MONTHLY_CAP_MICROUSD, input.configId]),
       this.statement(`UPDATE spending_phases SET cumulative_cap_microusd=MIN(cumulative_cap_microusd,?,
-        COALESCE((SELECT json_extract(config_json,'$.limits.developmentPhaseBudgetMicrousd') FROM configs WHERE id=?),?)) WHERE id='development'`,
+        COALESCE((SELECT json_extract(config_json,'$.limits.developmentPhaseBudgetMicrousd') FROM configs WHERE id=?),?)) WHERE id='development' AND ${RECOVERY_INACTIVE}`,
       [DEVELOPMENT_CAP_MICROUSD, input.configId, DEVELOPMENT_CAP_MICROUSD]),
       this.statement(`INSERT INTO scans(id,business_id,config_id,schedule_slot,scheduled_at,budget_month,spend_phase,
         expected_jobs,unit_reservation_microusd,reserved_microusd,state,created_at,deadline_at)
         SELECT ?,c.business_id,c.id,?,?,?,?,(SELECT COUNT(*) FROM keywords WHERE config_id=c.id)*(SELECT COUNT(*) FROM grid_points WHERE config_id=c.id),
         2500,(SELECT COUNT(*) FROM keywords WHERE config_id=c.id)*(SELECT COUNT(*) FROM grid_points WHERE config_id=c.id)*2500,'planned',?,?
         FROM configs c JOIN businesses b ON b.id=c.business_id WHERE c.id=? AND c.business_id=? AND b.enabled=1
-        AND EXISTS (SELECT 1 FROM operational_control WHERE id=1 AND scans_paused=0) AND ${scheduleCondition}`,
+        AND EXISTS (SELECT 1 FROM operational_control WHERE id=1 AND scans_paused=0) AND ${RECOVERY_INACTIVE} AND ${scheduleCondition}`,
       [input.id, input.scheduleSlot, input.scheduledAt, month, input.phase, input.now, input.scheduledAt + 86400, input.configId, input.businessId, ...scheduleValues]),
       this.statement(`INSERT INTO jobs(id,scan_id,config_id,keyword_id,point_index)
         SELECT s.id||':'||k.id||':'||p.point_index,s.id,s.config_id,k.id,p.point_index FROM scans s
-        JOIN keywords k ON k.config_id=s.config_id JOIN grid_points p ON p.config_id=s.config_id WHERE s.id=?`, [input.id]),
+        JOIN keywords k ON k.config_id=s.config_id JOIN grid_points p ON p.config_id=s.config_id WHERE s.id=? AND ${RECOVERY_INACTIVE}`, [input.id]),
     ];
     if (input.mode.kind === 'scheduled') batch.push(this.statement(`UPDATE schedules SET next_slot=?,next_due_at=?
-      WHERE business_id=? AND next_slot=? AND EXISTS(SELECT 1 FROM scans WHERE id=?)`,
+      WHERE business_id=? AND next_slot=? AND EXISTS(SELECT 1 FROM scans WHERE id=?) AND ${RECOVERY_INACTIVE}`,
     [input.mode.nextSlot, input.mode.nextDueAt, input.businessId, input.scheduleSlot, input.id]));
     try {
       const results = await this.db.batch(batch);
@@ -199,7 +201,7 @@ export class TallymanRepository {
   async claimJob(id: string, token: string, now: number): Promise<JobRow | null> {
     identifier(token, 'claim token'); timestamp(now);
     return this.statement(`UPDATE jobs SET state='claimed',claim_token=?,lease_until=? WHERE id=? AND state='pending' AND paid_attempts=0
-      AND EXISTS(SELECT 1 FROM scans WHERE scans.id=jobs.scan_id AND deadline_at>?) RETURNING *`, [token, now + 60, id, now]).first<JobRow>();
+      AND EXISTS(SELECT 1 FROM scans WHERE scans.id=jobs.scan_id AND deadline_at>?) AND ${RECOVERY_INACTIVE} RETURNING *`, [token, now + 60, id, now]).first<JobRow>();
   }
   async startPaidAttempt(id: string, token: string, now: number, hardEnabled: boolean): Promise<JobRow | null> {
     timestamp(now);
@@ -209,6 +211,7 @@ export class TallymanRepository {
     return this.statement(`UPDATE jobs SET state='request_started',paid_attempts=1,started_at=?,lease_until=?
       WHERE id=? AND state='claimed' AND claim_token=? AND lease_until>? AND paid_attempts=0
       AND EXISTS(SELECT 1 FROM operational_control WHERE id=1 AND scans_paused=0)
+      AND ${RECOVERY_INACTIVE}
       AND EXISTS(SELECT 1 FROM scans s JOIN businesses b ON b.id=s.business_id JOIN spending_phases p ON p.id=s.spend_phase
         WHERE s.id=jobs.scan_id AND s.deadline_at>? AND b.enabled=1 AND p.enabled=1
         AND s.reserved_microusd=s.expected_jobs*s.unit_reservation_microusd)
@@ -239,15 +242,15 @@ export class TallymanRepository {
     const measured = result.state === 'succeeded';
     const statements = [this.statement(`UPDATE jobs SET state=?,outcome=?,rank=?,observed_at=?,provider_task_id=?,
       provider_cost_microusd=?,error_code=?,finished_at=? WHERE id=? AND claim_token=? AND paid_attempts=1
-      AND state IN ('request_started','unknown')`,
+      AND state IN ('request_started','unknown') AND ${RECOVERY_INACTIVE}`,
     [result.state, measured ? result.outcome : null, measured && result.outcome === 'ranked' ? result.rank : null,
       measured ? result.observedAt : null, result.providerTaskId ?? null, cost, measured ? null : result.errorCode, now, id, token])];
     if (result.pauseReason) statements.push(this.statement(`UPDATE operational_control SET scans_paused=1,reason=?,updated_at=?
-      WHERE id=1 AND EXISTS(SELECT 1 FROM jobs WHERE id=? AND claim_token=? AND paid_attempts=1
+      WHERE id=1 AND ${RECOVERY_INACTIVE} AND EXISTS(SELECT 1 FROM jobs WHERE id=? AND claim_token=? AND paid_attempts=1
         AND state=? AND finished_at=? AND error_code IS ? AND provider_task_id IS ?)`,
     [result.pauseReason, now, id, token, result.state, now, measured ? null : result.errorCode, result.providerTaskId ?? null]));
     if (cost !== null) statements.push(this.statement(`UPDATE operational_control SET scans_paused=1,reason='Unexpected provider cost',updated_at=?
-      WHERE id=1 AND EXISTS(SELECT 1 FROM jobs j JOIN scans s ON s.id=j.scan_id WHERE j.id=? AND j.provider_cost_microusd>s.unit_reservation_microusd)`, [now, id]));
+      WHERE id=1 AND ${RECOVERY_INACTIVE} AND EXISTS(SELECT 1 FROM jobs j JOIN scans s ON s.id=j.scan_id WHERE j.id=? AND j.provider_cost_microusd>s.unit_reservation_microusd)`, [now, id]));
     // If this is a late result for an already finalized scan, rebuild its summaries and
     // completion state in the same batch. Nothing becomes visible halfway through reconciliation.
     statements.push(...this.finalizationStatements('(SELECT scan_id FROM jobs WHERE id=?)', id, now));
@@ -255,7 +258,7 @@ export class TallymanRepository {
     return success(results[0]!);
   }
   private finalizationStatements(scanExpression: string, id: string, now: number): D1PreparedStatement[] {
-    const terminal = `NOT EXISTS(SELECT 1 FROM jobs open WHERE open.scan_id=s.id AND open.state IN ('pending','claimed','request_started'))
+    const terminal = `${RECOVERY_INACTIVE} AND NOT EXISTS(SELECT 1 FROM jobs open WHERE open.scan_id=s.id AND open.state IN ('pending','claimed','request_started'))
       AND (SELECT COUNT(*) FROM jobs all_jobs WHERE all_jobs.scan_id=s.id)=s.expected_jobs`;
     return [
       this.statement(`INSERT INTO scan_summaries(scan_id,keyword_id,expected_count,measured_count,rank_score_sum,top3_count,top10_count,finalized_at)
@@ -281,9 +284,9 @@ export class TallymanRepository {
     timestamp(now);
     if (!Number.isInteger(limit) || limit < 1 || limit > 25) throw new Error('invalid_recovery_limit');
     await this.db.batch([
-      this.statement(`UPDATE jobs SET state='pending',claim_token=NULL,lease_until=NULL WHERE id IN
+      this.statement(`UPDATE jobs SET state='pending',claim_token=NULL,lease_until=NULL WHERE ${RECOVERY_INACTIVE} AND id IN
         (SELECT id FROM jobs WHERE state='claimed' AND paid_attempts=0 AND lease_until<=? ORDER BY lease_until,id LIMIT ?)`, [now, limit]),
-      this.statement(`UPDATE jobs SET state='unknown',finished_at=?,error_code='stale_paid_intent' WHERE id IN
+      this.statement(`UPDATE jobs SET state='unknown',finished_at=?,error_code='stale_paid_intent' WHERE ${RECOVERY_INACTIVE} AND id IN
         (SELECT id FROM jobs WHERE state='request_started' AND lease_until<=? ORDER BY lease_until,id LIMIT ?)`, [now, now, limit]),
     ]);
   }

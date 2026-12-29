@@ -5,7 +5,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { RemoteOperations, validateCheckpoint } from '../../scripts/ops/control.mjs';
 
 const NOW = Date.parse('2027-01-06T12:00:00Z') / 1000;
-const manifest = { environment: 'production', workerName: 'tallyman-production', database: { id: '00000000-0000-4000-8000-000000000001' }, queue: { id: '00000000-0000-4000-8000-000000000002' } };
+const manifest = { environment: 'production', workerName: 'tallyman-production', database: { id: '00000000-0000-4000-8000-000000000001' }, queue: { id: '00000000-0000-4000-8000-000000000002', name: 'tallyman-production-jobs' } };
 const databases = [];
 afterEach(() => { for (const db of databases.splice(0)) db.close(); });
 function database(schema = 3) {
@@ -26,12 +26,18 @@ function started(db, id, at) { db.prepare("UPDATE jobs SET state='request_starte
 class CloudflareFixture {
   constructor(current, restored = current) {
     this.db = current; this.restored = restored; this.restoreCalls = 0; this.failSwitch = false;
+    this.schedules = [];
+    this.queue = { queue_id: manifest.queue.id, queue_name: manifest.queue.name, settings: { delivery_paused: true } };
     this.settings = { bindings: [
       { name: 'DB', type: 'd1', id: manifest.database.id }, { name: 'ENVIRONMENT', type: 'plain_text', text: 'production' },
       { name: 'SCANS_ENABLED', type: 'plain_text', text: 'true' }, { name: 'DATAFORSEO_PASSWORD', type: 'secret_text', text: 'synthetic-private-marker' },
     ] };
   }
-  async get(path) { assert.match(path, /\/settings$/); return structuredClone(this.settings); }
+  async get(path) {
+    if (path.endsWith('/schedules')) return { schedules: structuredClone(this.schedules) };
+    if (path.endsWith(`/queues/${manifest.queue.id}`)) return structuredClone(this.queue);
+    assert.match(path, /\/settings$/); return structuredClone(this.settings);
+  }
   execute({ sql, params = [] }) {
     if (sql.includes('CREATE TABLE recovery_control')) { this.db.exec(sql); return { success: true, results: [] }; }
     return { success: true, results: this.db.prepare(sql).all(...params) };
@@ -127,7 +133,7 @@ test('restore keeps an external lock, reinstates accounting and slots, and never
   assert.equal(checkpoint.payload.evidence.length, 2); assert.equal(api.text('SCANS_ENABLED'), 'false');
   assert.match(api.text('RECOVERY_LOCK'), /^[a-f0-9-]+:[a-f0-9]{64}$/);
   await assert.rejects(operations.restore(checkpoint, { timestamp: new Date((NOW - 1000) * 1000).toISOString(), checkpointRetained: false }), { code: 'durable_checkpoint_copy_required' });
-  await operations.restore(checkpoint, { timestamp: new Date((NOW - 1000) * 1000).toISOString(), checkpointRetained: true });
+  await operations.restore(checkpoint, { timestamp: new Date((NOW - 1000) * 1000).toISOString(), checkpointRetained: true, quiescenceVerified: true });
   assert.equal(api.restoreCalls, 1); assert.equal(api.db.prepare('SELECT active FROM recovery_control').get().active, 0);
   await assert.rejects(operations.resume({ phase: 'production', approvalId: 'release-id', acknowledgeAlerts: true }), { code: 'recovery_lock_active' });
   assert.equal((await operations.inspectRecovery(checkpoint)).foreignKeys.length, 0);
@@ -147,10 +153,28 @@ test('restore keeps an external lock, reinstates accounting and slots, and never
   assert.equal(next.payload.totals.find(row => row.kind === 'month').reserved_microusd, 15000);
   assert.equal(next.payload.evidence.length, 2); assert.equal(next.payload.slots.length, 3);
 });
+test('restore requires reviewed quiescence, disabled Cron, paused owned Queue delivery and settled claims', async () => {
+  const { api, operations } = fixture();
+  const checkpoint = await operations.prepareRecovery();
+  const options = { timestamp: new Date((NOW - 500) * 1000).toISOString(), checkpointRetained: true };
+  await assert.rejects(operations.restore(checkpoint, options), { code: 'background_quiescence_review_required' });
+  options.quiescenceVerified = true;
+  api.schedules = [{ cron: '*/15 * * * *' }];
+  await assert.rejects(operations.restore(checkpoint, options), { code: 'recovery_cron_must_be_disabled' });
+  api.schedules = []; api.queue.settings.delivery_paused = false;
+  await assert.rejects(operations.restore(checkpoint, options), { code: 'recovery_queue_delivery_must_be_paused' });
+  api.queue.settings.delivery_paused = true; api.queue.queue_id = 'unowned-queue';
+  await assert.rejects(operations.restore(checkpoint, options), { code: 'recovery_queue_delivery_must_be_paused' });
+  api.queue.queue_id = manifest.queue.id;
+  api.db.prepare("UPDATE jobs SET state='claimed',claim_token='prior-invocation',lease_until=? WHERE id='old:0'").run(NOW + 60);
+  await assert.rejects(operations.restore(checkpoint, options), { code: 'inflight_requests_wait_before_restore' });
+  assert.equal(api.restoreCalls, 0); assert.equal(api.text('SCANS_ENABLED'), 'false');
+  assert.equal(api.db.prepare('SELECT scans_paused FROM operational_control').get().scans_paused, 1);
+});
 test('restore can reinstall migration 3 on a supported schema 2 snapshot while stopped', async () => {
   const { api, operations } = fixture(database(), database(2));
   const checkpoint = await operations.prepareRecovery();
-  await operations.restore(checkpoint, { timestamp: new Date((NOW - 500) * 1000).toISOString(), checkpointRetained: true });
+  await operations.restore(checkpoint, { timestamp: new Date((NOW - 500) * 1000).toISOString(), checkpointRetained: true, quiescenceVerified: true });
   await operations.applyRecoveryBarrier(checkpoint);
   assert.equal(api.db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name='recovery_evidence'").get().n, 1);
   assert.equal(api.text('SCANS_ENABLED'), 'false');

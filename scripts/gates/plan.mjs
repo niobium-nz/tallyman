@@ -142,12 +142,12 @@ export function planWorkload(input, { now = Date.now() } = {}) {
     requiredWorkloadControls: [
       'Keep executable bytes identical. Use one near_limit version for the complete pilot/dispatch window, then pause and drain before the oversized repair window; record version readback.',
       'Retain per-invocation workload counts; the 100 scheduled samples are a representative mix, never 100 claimed full batches.',
-      'Fixture timestamps are not weekly or calibration admission inputs. A separate staging-only seed tool must preserve all schema/budget guards and start jobs pending.',
-      'Prepare 25 already-reserved unspent repair candidates from the oversized scans; preserve intent and the four-publication ceiling.',
+      'Fixture timestamps are not weekly or calibration admission inputs. The staging-only preparation tool preserves schema/budget guards and leaves pending jobs and businesses disabled.',
+      'Prepare 25 real unpaid claims from already-reserved oversized jobs, let leases expire and record actual claim recovery. Publication repair separately requires genuine prior publication evidence and the four-publication ceiling; never fabricate timestamps or audit rows.',
       'Run dispatch/repair and operations cron windows separately to isolate scheduled telemetry; no simultaneous scheduled workload is implied.',
       'Do not replay or reset paid jobs, remove reservations, increase budgets, import production identities, or attach provider credentials.',
       'Recheck budgets, UTC-day attempts and measured account headroom before each work window; stop if the allocation no longer fits.',
-      'Additional history, control or retention fixtures are not funded by the 345-job allocation; use already-accounted fixtures or replan within remaining capacity.',
+      'Additional history, control or retention fixtures are not funded by the 345-job allocation; use already-accounted fixtures or replan within remaining capacity. Audit cleanup alone does not prove maximum terminal-job retention work.',
       'Maintain the normal 24-hour scan deadlines; timing is a proposal and does not guarantee queue completion.',
       'Build and measure real workloads before collecting telemetry. This planner creates no fixtures, triggers, requests or proofs.',
     ] };

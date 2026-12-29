@@ -5,6 +5,7 @@ import { maintainCollector } from './maintenance';
 import { runOperations } from './operations';
 
 export const OPERATIONS_CRON = '45 * * * *';
+const RECOVERY_INACTIVE = 'EXISTS(SELECT 1 FROM recovery_control WHERE id=1 AND active=0)';
 /** Retention runs separately from dispatch so one invocation cannot combine both workloads. */
 export async function runCron(cron: string, env: Env, options: ScheduledOptions = {}): Promise<void> {
   validateEnvironment(env);
@@ -65,7 +66,7 @@ export async function runScheduled(env: Env, options: ScheduledOptions = {}): Pr
     ON CONFLICT(id) DO UPDATE SET created_at=excluded.created_at`).bind(now).run();
   await maintainCollector(repository, now);
   const due = await repository.db.prepare(`SELECT q.business_id,q.active_config_id,q.next_slot,q.next_due_at
-    FROM schedules q JOIN businesses b ON b.id=q.business_id WHERE q.next_due_at<=? AND b.enabled=1
+    FROM schedules q JOIN businesses b ON b.id=q.business_id WHERE q.next_due_at<=? AND b.enabled=1 AND ${RECOVERY_INACTIVE}
     ORDER BY COALESCE((SELECT a.created_at FROM audit_events a WHERE a.id='schedule-check:'||q.business_id),0),
       q.next_due_at,q.business_id LIMIT 1`).bind(now)
     .first<{ business_id: string; active_config_id: string; next_slot: string; next_due_at: number }>();
@@ -73,14 +74,15 @@ export async function runScheduled(env: Env, options: ScheduledOptions = {}): Pr
   if (due) {
     const next = nextWeeklySlot(now);
     await repository.db.prepare(`INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json)
-      VALUES (?,'schedule_checked',?,?,'{}') ON CONFLICT(id) DO UPDATE SET created_at=excluded.created_at`)
+      SELECT ?,'schedule_checked',?,?,'{}' WHERE ${RECOVERY_INACTIVE}
+      ON CONFLICT(id) DO UPDATE SET created_at=excluded.created_at WHERE ${RECOVERY_INACTIVE}`)
       .bind(`schedule-check:${due.business_id}`, due.business_id, now).run();
     if (now >= due.next_due_at + 86400) {
       await repository.db.batch([
         repository.db.prepare(`INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json)
-          VALUES (?,'missed_schedule',?,?,'{}') ON CONFLICT(id) DO NOTHING`)
+          SELECT ?,'missed_schedule',?,?,'{}' WHERE ${RECOVERY_INACTIVE} ON CONFLICT(id) DO NOTHING`)
           .bind(`missed:${due.business_id}:${due.next_slot}`, due.business_id, now),
-        repository.db.prepare(`UPDATE schedules SET next_slot=?,next_due_at=? WHERE business_id=? AND next_slot=? AND next_due_at=?`)
+        repository.db.prepare(`UPDATE schedules SET next_slot=?,next_due_at=? WHERE business_id=? AND next_slot=? AND next_due_at=? AND ${RECOVERY_INACTIVE}`)
           .bind(next.slot, next.dueAt, due.business_id, due.next_slot, due.next_due_at),
       ]);
       admission = 'missed_schedule';
@@ -94,13 +96,16 @@ export async function runScheduled(env: Env, options: ScheduledOptions = {}): Pr
       admission = result.admitted ? 'admitted' : result.reason;
       if (!result.admitted && result.reason === 'duplicate') {
         await repository.db.prepare(`UPDATE schedules SET next_slot=?,next_due_at=?
-          WHERE business_id=? AND next_slot=? AND next_due_at=?`)
+          WHERE business_id=? AND next_slot=? AND next_due_at=? AND ${RECOVERY_INACTIVE}`)
           .bind(next.slot, next.dueAt, due.business_id, due.next_slot, due.next_due_at).run();
       }
       await repository.db.prepare(`INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json)
-        VALUES (?,'scan_admission',?,?,?) ON CONFLICT(id) DO UPDATE SET created_at=excluded.created_at,details_json=excluded.details_json`)
+        SELECT ?,'scan_admission',?,?,? WHERE ${RECOVERY_INACTIVE}
+        ON CONFLICT(id) DO UPDATE SET created_at=excluded.created_at,details_json=excluded.details_json WHERE ${RECOVERY_INACTIVE}`)
         .bind(`admission:${due.business_id}:${due.next_slot}`, due.business_id, now, JSON.stringify({ result: admission })).run();
     }
   }
+  const recovery = await repository.db.prepare('SELECT active FROM recovery_control WHERE id=1').first<{ active: number }>();
+  if (recovery?.active !== 0) return { admission: 'recovery_locked', published: 0 };
   return { admission, published: await dispatchPending(repository, env, now) };
 }

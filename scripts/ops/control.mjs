@@ -195,13 +195,28 @@ export class RemoteOperations {
     await this.setRecoveryLock(`${recoveryId}:${checkpoint.digest}`);
     return checkpoint;
   }
-  async restore(checkpoint, { timestamp, checkpointRetained }) {
+  async restore(checkpoint, { timestamp, checkpointRetained, quiescenceVerified }) {
     const p = validateCheckpoint(checkpoint, this.manifest);
     requireValue(checkpointRetained === true, 'durable_checkpoint_copy_required');
+    requireValue(quiescenceVerified === true, 'background_quiescence_review_required');
     const target = Math.floor(Date.parse(timestamp) / 1000);
     requireValue(integer(target) && target >= this.now() - 7 * 86400 && target <= p.capturedAt && target <= this.now(), 'restore_outside_seven_day_window');
     await this.pause('recovery_restore');
     await this.requireRecoveryLock(checkpoint);
+    // Restoring D1 can restore active=0. Invocations carrying pre-lock bindings
+    // must have ended before that interval; the owner verifies their quiescence.
+    // Current inventories alone cannot prove that an older invocation finished.
+    const schedulesResult = await this.api.get(`${this.worker}/schedules`);
+    const schedules = schedulesResult.schedules ?? schedulesResult;
+    requireValue(Array.isArray(schedules) && schedules.length === 0, 'recovery_cron_must_be_disabled');
+    requireValue(this.manifest.queue?.id && this.manifest.queue?.name, 'recovery_queue_target_missing');
+    const account = this.worker.split('/workers/')[0];
+    const queue = await this.api.get(`${account}/queues/${this.manifest.queue.id}`);
+    requireValue(queue.queue_id === this.manifest.queue.id && queue.queue_name === this.manifest.queue.name &&
+      queue.settings?.delivery_paused === true, 'recovery_queue_delivery_must_be_paused');
+    const inflight = await this.query(`SELECT COUNT(*) AS n FROM jobs
+      WHERE (state='claimed' AND lease_until>?) OR (state='request_started' AND started_at>?)`, [this.now(), this.now() - 120]);
+    requireValue(inflight[0]?.n === 0, 'inflight_requests_wait_before_restore');
     // This mutation is NEVER automatically retried, even if its response is lost.
     await this.api.request('POST', `${this.database}/time_travel/restore`, undefined, { timestamp: new Date(target * 1000).toISOString() });
     await this.pause('recovery_restored_keep_stopped');

@@ -123,6 +123,43 @@ describe('bounded durable queue delivery', () => {
     expect(event.message.ack).toHaveBeenCalledOnce();
     expect(db.sqlite.prepare('SELECT COUNT(*) AS n FROM audit_events').get()?.n).toBe(before);
   });
+  it.each(['due', 'missed', 'duplicate'] as const)('preserves schedule and accounting when recovery starts after reading the %s slot', async (kind) => {
+    const { db, env, repository, sendBatch } = await setup(1);
+    if (kind === 'duplicate') {
+      await runScheduled(env, { now: NOW, repository });
+      db.sqlite.prepare("UPDATE schedules SET next_slot='2027-01-06',next_due_at=?").run(NOW);
+      sendBatch.mockClear();
+    }
+    const snapshot = () => ({
+      schedules: db.sqlite.prepare('SELECT * FROM schedules').all(),
+      scans: db.sqlite.prepare('SELECT * FROM scans').all(),
+      jobs: db.sqlite.prepare('SELECT * FROM jobs').all(),
+      budgets: db.sqlite.prepare('SELECT * FROM monthly_budgets').all(),
+      phases: db.sqlite.prepare('SELECT * FROM spending_phases ORDER BY id').all(),
+      audit: db.sqlite.prepare("SELECT * FROM audit_events WHERE id<>'dispatcher-heartbeat' ORDER BY id").all(),
+    });
+    const before = snapshot(); const prepare = db.prepare.bind(db);
+    let activated = false;
+    vi.spyOn(db, 'prepare').mockImplementation((sql) => {
+      const statement = prepare(sql);
+      if (sql.includes('FROM schedules q JOIN businesses')) {
+        const first = statement.first.bind(statement);
+        statement.first = async <T>(column?: string): Promise<T | null> => {
+          const due = column === undefined ? await first<T>() : await first<T>(column);
+          expect(due).not.toBeNull();
+          db.sqlite.exec('UPDATE recovery_control SET active=1; UPDATE operational_control SET scans_paused=1;');
+          activated = true;
+          return due;
+        };
+      }
+      return statement;
+    });
+    expect(await runScheduled(env, { now: NOW + (kind === 'missed' ? 86400 : 0), repository }))
+      .toEqual({ admission: 'recovery_locked', published: 0 });
+    expect(activated).toBe(true);
+    expect(snapshot()).toEqual(before);
+    expect(sendBatch).not.toHaveBeenCalled();
+  });
   it('serializes concurrent publication intents and permits at most three repair copies', async () => {
     const { db, env, repository, queued } = await setup(1);
     await runScheduled({ ...env, JOBS: { sendBatch: vi.fn() } as unknown as Queue<JobMessage> }, { now: NOW });
@@ -256,6 +293,29 @@ describe('consumer paid-intent boundary', () => {
 });
 
 describe('collector completion and recovery', () => {
+  it('preserves jobs and deadline audit if recovery starts after selecting an expired scan', async () => {
+    const { db, env, repository, queued } = await setup(3); await runScheduled(env, { now: NOW });
+    // Both leases are still live when the scan deadline is reached.
+    await repository.claimJob(queued[0]!.jobId, 'unspent-owner', NOW + 86390);
+    await repository.claimJob(queued[1]!.jobId, 'paid-owner', NOW + 86390);
+    await repository.startPaidAttempt(queued[1]!.jobId, 'paid-owner', NOW + 86390, true);
+    const snapshot = () => ({
+      jobs: db.sqlite.prepare('SELECT * FROM jobs ORDER BY id').all(),
+      scans: db.sqlite.prepare('SELECT * FROM scans').all(),
+      summaries: db.sqlite.prepare('SELECT * FROM scan_summaries').all(),
+      audit: db.sqlite.prepare('SELECT * FROM audit_events ORDER BY id').all(),
+    });
+    const before = snapshot(); const batch = db.batch.bind(db);
+    let batches = 0;
+    db.batch = async (statements) => {
+      batches++;
+      if (batches === 2) db.sqlite.exec('UPDATE recovery_control SET active=1');
+      return batch(statements);
+    };
+    await maintainCollector(repository, NOW + 86400);
+    expect(batches).toBe(2);
+    expect(snapshot()).toEqual(before);
+  });
   it('expires a scan into partial/unknown results and keeps reservations and paid evidence', async () => {
     const { db, env, repository, queued } = await setup(3); await runScheduled(env, { now: NOW });
     const job = queued[0]!;
