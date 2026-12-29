@@ -204,6 +204,7 @@ export class TallymanRepository {
   async startPaidAttempt(id: string, token: string, now: number, hardEnabled: boolean): Promise<JobRow | null> {
     timestamp(now);
     if (!hardEnabled) return null;
+    const day = Math.floor(now / 86400) * 86400;
     // The indexed count and conditional state update execute in one D1 write statement.
     return this.statement(`UPDATE jobs SET state='request_started',paid_attempts=1,started_at=?,lease_until=?
       WHERE id=? AND state='claimed' AND claim_token=? AND lease_until>? AND paid_attempts=0
@@ -211,8 +212,10 @@ export class TallymanRepository {
       AND EXISTS(SELECT 1 FROM scans s JOIN businesses b ON b.id=s.business_id JOIN spending_phases p ON p.id=s.spend_phase
         WHERE s.id=jobs.scan_id AND s.deadline_at>? AND b.enabled=1 AND p.enabled=1
         AND s.reserved_microusd=s.expected_jobs*s.unit_reservation_microusd)
-      AND (SELECT COUNT(*) FROM jobs WHERE paid_attempts=1 AND started_at>=? AND started_at<?)<? RETURNING *`,
-    [now, now + 120, id, token, now, now, Math.floor(now / 86400) * 86400, (Math.floor(now / 86400) + 1) * 86400, MAX_DAILY_PAID_ATTEMPTS]).first<JobRow>();
+      AND (SELECT COUNT(*) FROM (
+        SELECT id FROM jobs WHERE paid_attempts=1 AND started_at>=? AND started_at<?
+        UNION SELECT job_id FROM recovery_evidence WHERE started_at>=? AND started_at<?))<? RETURNING *`,
+    [now, now + 120, id, token, now, now, day, day + 86400, day, day + 86400, MAX_DAILY_PAID_ATTEMPTS]).first<JobRow>();
   }
   async loadJobInput(id: string): Promise<{ job: JobRow; config: TrackerConfig; keyword: string; latitude: number; longitude: number } | null> {
     const row = await this.statement(`SELECT j.*,c.config_json,k.term,p.latitude,p.longitude FROM jobs j

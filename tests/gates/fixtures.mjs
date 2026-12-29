@@ -14,6 +14,7 @@ export function syntheticFixture() {
     scenarios: Object.entries(SCENARIOS).map(([id, handler], index) => ({
       id, handler, from: NOW - 60000, to: NOW - 1000, expectedInvocations: 100, complete: true,
       rawProofSha256: proof, workloadProofSha256: proof, cpuPrecision: 'floor-ms',
+      workload: { maximumInvocations: 100, partialInvocations: 0, idleInvocations: 0 },
       cold: { reproducible: true, observedInvocations: 1, proofSha256: proof },
       operations: { source: 'cloudflare_d1_meta_and_queue_usage', d1RowsRead: 100, d1RowsWritten: 10, queueOperations: 3, proofSha256: proof },
       samples: Array.from({ length: 100 }, (_, n) => ({ id: sha256(`SYNTHETIC-${index}-${n}`), versionId: 'synthetic-version', at: NOW - 2000, cpuMs: n % 10, wallMs: 20, outcome: 'ok' })),

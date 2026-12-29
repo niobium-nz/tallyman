@@ -8,17 +8,17 @@ Keep all evidence outside this public checkout, directories mode 0700 and files 
 
 Record exact tested commit, sealed artifact digest, bundle/assets digest and actual deployed version readback. The CLI verifies all sealed build/migration bytes. Every sampled version must map to that same artifact; fixture binding changes may produce several versions.
 
-Collect at least **100 complete, distinct deployed invocations per scenario** with invocation logging enabled, sampling rate 1, CPU, wall time, outcome, version, measured D1/Queue operations and private workload proof:
+Collect at least **100 complete, distinct deployed invocations per representative scenario** with invocation logging enabled, sampling rate 1, CPU, wall time, outcome, version, measured D1/Queue operations and private workload proof:
 
 - `fetch_cold_auth`: protected JWT verification, including observed cold Worker/JWKS retrieval.
 - `fetch_protected_assets`: protected Worker-first static routing and cache behavior.
 - `fetch_max_grid`: authenticated 9 x 9 grid API read and representative history.
-- `scheduled_dispatch_25` and `scheduled_repair_25`: full bounded 25-job/row workloads.
+- `scheduled_dispatch_25` and `scheduled_repair_25`: representative dispatch/repair ticks, including measured full 25-job/row workloads.
 - `scheduled_operations`: actual operations-only `45 * * * *` branch with representative retention work.
 - `queue_results_100`: batch-1 consumer using the production adapter/parser and 100 synthetic result items.
 - `queue_near_limit` and `queue_over_limit`: accepted near-1-MiB body and rejected oversized body through that same parser.
 
-Include cold execution where reproducible and document limitations. Workload proofs must establish the labelled workload; idle ticks cannot count as maximum-batch samples. Staging `FIXTURE_SCENARIO=ranked`, `near_limit`, `oversized` exercise the real adapter. Fixture generation adds conservative CPU overhead. No provider credentials, paid calls, budget bypasses or changed executable bytes are permitted. This collector does not trigger work, reset data or change configuration.
+Include cold execution where reproducible and document limitations. Each scenario records `workload.maximumInvocations`, `partialInvocations` and `idleInvocations`, summing to its complete telemetry count. Scheduled scenarios must include measured maximum work and disclose the actual mix; the design requires 100 representative invocations, not 100 newly admitted full batches. The private workload proof must map each invocation ID to its actual work and support those counts. Idle ticks never count as maximum-work measurements. Fetch and queue scenarios require the labelled workload for every sample. All samples, including idle ticks and failures, remain subject to the CPU gate. Review the workload distribution alongside the raw proof; a count or hash alone is not evidence of maximum work. Staging `FIXTURE_SCENARIO=ranked`, `near_limit`, `oversized` exercise the real adapter. Fixture generation adds conservative CPU overhead. No provider credentials, paid calls, budget bypasses or changed executable bytes are permitted. This collector does not trigger work, reset data or change configuration.
 
 Also require a complete 245-job fixture run, zero unknown/failed/duplicate attempts or external provider calls, dispatch batch 25, queue batch 1 and concurrency at most 2. Every control in `CHECKS` must pass with proof: owner/machine auth, invalid identities, protected assets, alternate hosts, isolation, pause, external recovery lock, restored daily/budget caps and no paid replay.
 
@@ -47,7 +47,7 @@ Current response shape is `result.events.events`, total `result.events.count`, c
 
 All `QUOTAS` entries require actual Cloudflare source, scope, observation window, measured usage and planned additional usage. Daily windows start at current UTC midnight; observations/window ends must be within one hour. Storage/seats use current inventory. Missing metrics are unknown, never zero.
 
-Checked account limits: 100,000 requests/day, 10,000 Queue operations/day, 5 million D1 reads/day, 100,000 writes/day, 500 million log bytes/day, 5 GiB D1 storage, 10 databases, 50 Access seats. Application stops: 7,500 Queue operations, 2.5 million reads, 50,000 writes/day and 350 MiB/database. Forecasts must leave positive headroom. Queue forecast requires `245 * 3 * 10 = 7,350` retry/repair operations plus measured usage; benchmark consumption may require a later UTC window. D1 forecasts use measured amplification, not the design's estimated 30-60 writes/job.
+Checked account limits: 100,000 requests/day, 10,000 Queue operations/day, 5 million D1 reads/day, 100,000 writes/day, 500 million log bytes/day, 5 GiB D1 storage, 10 databases, 50 Access seats. Application stops: 7,500 Queue operations, 2.5 million reads, 50,000 writes/day and 350 MB (350,000,000 bytes)/database. Forecasts must leave positive headroom. Queue forecast requires `245 * 3 * 10 = 7,350` retry/repair operations plus measured usage; benchmark consumption may require a later UTC window. D1 forecasts use measured amplification, not the design's estimated 30-60 writes/job.
 
 Use supported dashboard/Analytics/GraphQL usage datasets, preserving UTC window, scope and sampling limitations. Adaptive invocation percentiles do not replace individual CPU observations. Actual D1 `meta.rows_read`/`rows_written` and Queue counters/usage support operation totals. No paid Logpush, Tail Worker, R2 or extra infrastructure is required.
 

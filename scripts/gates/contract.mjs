@@ -11,7 +11,8 @@ export const CHECKS = Object.freeze([
   'hard_switch_and_d1_pause', 'recovery_lock_survives_restore', 'restored_jobs_no_paid_replay',
   'restored_daily_and_budget_caps', 'rollback_preserves_recovery_lock',
 ]);
-// Binary units match Cloudflare storage allowances. Daily totals share the whole account.
+// Account storage uses binary units; the application's approved 350 MB stop is decimal.
+// Daily totals share the whole account.
 export const QUOTAS = Object.freeze({
   account_requests: { limit: 100000, scope: 'account', daily: true },
   account_queue_operations: { limit: 10000, scope: 'account', daily: true },
@@ -24,7 +25,7 @@ export const QUOTAS = Object.freeze({
   application_queue_operations: { limit: 7500, scope: 'application', daily: true },
   application_d1_rows_read: { limit: 2500000, scope: 'application', daily: true },
   application_d1_rows_written: { limit: 50000, scope: 'application', daily: true },
-  database_bytes: { limit: 350 * 1024 ** 2, scope: 'database', daily: false },
+  database_bytes: { limit: 350_000_000, scope: 'database', daily: false },
 });
 const object = properties => ({ type: 'object', properties, required: Object.keys(properties), additionalProperties: false });
 const text = { type: 'string', minLength: 1, maxLength: 128 };
@@ -47,6 +48,7 @@ export const evidenceSchema = {
       id: enumeration(Object.keys(SCENARIOS)), handler: enumeration(['fetch', 'scheduled', 'queue']),
       from: integer, to: integer, expectedInvocations: integer, complete: bool, rawProofSha256: hash,
       workloadProofSha256: hash, cpuPrecision: enumeration(['floor-ms']),
+      workload: object({ maximumInvocations: integer, partialInvocations: integer, idleInvocations: integer }),
       cold: object({ reproducible: bool, observedInvocations: integer, proofSha256: hash }),
       operations: object({ source: enumeration(['cloudflare_d1_meta_and_queue_usage']), d1RowsRead: integer, d1RowsWritten: integer, queueOperations: integer, proofSha256: hash }),
       samples: array(object({ id: hash, versionId: text, at: integer, cpuMs: number, wallMs: number, outcome: text }), 2000),

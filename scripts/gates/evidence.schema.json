@@ -168,6 +168,32 @@
               "floor-ms"
             ]
           },
+          "workload": {
+            "type": "object",
+            "properties": {
+              "maximumInvocations": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "partialInvocations": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "idleInvocations": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": [
+              "maximumInvocations",
+              "partialInvocations",
+              "idleInvocations"
+            ],
+            "additionalProperties": false
+          },
           "cold": {
             "type": "object",
             "properties": {
@@ -288,6 +314,7 @@
           "rawProofSha256",
           "workloadProofSha256",
           "cpuPrecision",
+          "workload",
           "cold",
           "operations",
           "samples"

@@ -99,6 +99,20 @@ describe('Auckland scheduling', () => {
 });
 
 describe('bounded durable queue delivery', () => {
+  it('acknowledges a restored daily-cap stop without retrying or calling the provider', async () => {
+    const { db, env, queued } = await setup(1);
+    await runScheduled(env, { now: NOW });
+    const insert = db.sqlite.prepare("INSERT INTO recovery_evidence VALUES('incident',?,?,'unknown',?,NULL,'reviewed_unknown')");
+    for (let index = 0; index < 245; index++) insert.run(`lost-job-${index}`, 'lost-scan', NOW - 1);
+    const collect = vi.fn();
+    const event = delivery(queued[0]!);
+    await consumeBatch(event.batch, env, { now: () => NOW, collect });
+    expect(collect).not.toHaveBeenCalled();
+    expect(event.message.ack).toHaveBeenCalledOnce();
+    expect(event.message.retry).not.toHaveBeenCalled();
+    expect(db.sqlite.prepare('SELECT SUM(paid_attempts) AS n FROM jobs').get()?.n).toBe(0);
+  });
+
   it('freezes background database writes while external recovery is locked', async () => {
     const { db, env } = await setup(1);
     const recovering = { ...env, SCANS_ENABLED: 'false', RECOVERY_LOCK: 'incident:checkpoint' };

@@ -39,7 +39,7 @@ The application's budget month is the planned local schedule date's month. An ad
 
 ## Dispatch capacity and completion time
 
-Production has one `*/15 * * * *` Cron Trigger. Each tick admits/publishes at most **25 approved jobs**, including bounded repair work within the dispatch allowance. A 245-job scan needs ten ticks, so allow **about 2.5 hours to publish it**. An immediate first tick can shorten that to about 2 hours 15 minutes; late triggers, repair work, and queue/provider delays can lengthen it. This is a capacity estimate, not a punctuality guarantee. Alert if the scan remains unfinished after six hours.
+Production has `*/15 * * * *` for dispatch and a separate operations-only `45 * * * *` trigger for bounded hourly maintenance. This is 96 dispatch plus 24 operations invocations per day; neither trigger is activated before deployed validation. Each tick admits/publishes at most **25 approved jobs**, including bounded repair work within the dispatch allowance. A 245-job scan needs ten ticks, so allow **about 2.5 hours to publish it**. An immediate first tick can shorten that to about 2 hours 15 minutes; late triggers, repair work, and queue/provider delays can lengthen it. This is a capacity estimate, not a punctuality guarantee. Alert if the scan remains unfinished after six hours.
 
 The Queue consumer uses **batch size one and maximum concurrency two**. Each invocation performs at most one provider operation. The configuration bounds per-invocation work and peak provider load; it does not increase the Free CPU limit. Do not move all 245 searches or all historical aggregation into one scheduled invocation.
 
@@ -49,7 +49,7 @@ Allowances are shared with other applications in the same account. Production an
 
 | Service | Verified Free limit | Pilot use and consequence |
 | --- | --- | --- |
-| Workers | 100,000 requests/day; 10 ms HTTP and Cron CPU; 128 MB/isolate | 96 scheduler ticks/day plus bounded API/queue traffic is small. Authentication and parsing can still exceed CPU. |
+| Workers | 100,000 requests/day; 10 ms HTTP and Cron CPU; 128 MB/isolate | 120 scheduled invocations/day across dispatch and maintenance plus bounded API/queue traffic is small. Authentication and parsing can still exceed CPU. |
 | Worker subrequests | 50 external/invocation; 1,000 internal-service subrequests | One external provider request/job; keep database work and authentication bounded. Redirects count. |
 | Cron | 5 triggers/account; UTC execution | One recurring trigger handles scheduling and repair. Local Wednesday noon requires timezone-aware due-time calculation for Auckland daylight saving. |
 | Cron/Queue duration | 15-minute wall-clock limit/invocation | Waiting on I/O is not CPU, but long wall time cannot compensate for excess CPU. |

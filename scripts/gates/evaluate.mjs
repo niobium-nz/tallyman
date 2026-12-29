@@ -16,10 +16,13 @@ export function assessScenario(scenario, deploymentIds, now) {
   const cold = scenario.cold.observedInvocations <= samples.length &&
     (!scenario.cold.reproducible || scenario.cold.observedInvocations > 0) &&
     (scenario.id !== 'fetch_cold_auth' || scenario.cold.observedInvocations > 0);
+  const load = scenario.workload;
+  const workload = load.maximumInvocations + load.partialInvocations + load.idleInvocations === samples.length &&
+    load.maximumInvocations > 0 && (scenario.handler === 'scheduled' || load.maximumInvocations === samples.length);
   // Logs floor CPU to whole ms: 9 proves <10; 10 does not prove <=10.
   // This is precision handling, not a voluntary p95/p99 CPU budget.
   const cpu = samples.every(sample => Number.isInteger(sample.cpuMs) && sample.cpuMs < 10 && sample.outcome === 'ok');
-  return { complete: complete && cold, cpu, invocationCount: samples.length,
+  return { complete: complete && cold && workload, cpu, invocationCount: samples.length, workload: load,
     cpuMaxReportedMs: Math.max(...samples.map(sample => sample.cpuMs)),
     cpuP95ReportedMs: percentile(samples.map(sample => sample.cpuMs), .95),
     wallP95ReportedMs: percentile(samples.map(sample => sample.wallMs), .95),

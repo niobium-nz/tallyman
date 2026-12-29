@@ -4,7 +4,7 @@ Status: approved baseline with owner review comments incorporated, 2026-12-29. I
 
 ## Recommendation
 
-Build one small TypeScript application on Cloudflare Workers with Static Assets, D1, Queues, one Cron Trigger and Access. Use DataForSEO Live for ranking collection. React and Vite produce a static browser application; the Worker exposes a read-only JSON API and background handlers. There is no server to patch, separate frontend hosting service, custom password store or continuously running process.
+Build one small TypeScript application on Cloudflare Workers with Static Assets, D1, Queues, separate dispatch/maintenance Cron Triggers and Access. Use DataForSEO Live for ranking collection. React and Vite produce a static browser application; the Worker exposes a read-only JSON API and background handlers. There is no server to patch, separate frontend hosting service, custom password store or continuously running process.
 
 The pilot's volume fits published free request, queue and storage allowances. **Free CPU feasibility is an explicit release gate**, especially cold JWT validation and parsing a real 100-result provider response. The target is $0 Cloudflare spend, not an unconditional guarantee. Ranking data still costs about $2.12 per annualized month for the initial 245 searches/week. [Cost and capacity](cost-model.md) identifies the limits and alternatives.
 

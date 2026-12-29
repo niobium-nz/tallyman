@@ -41,6 +41,20 @@ test('rounded CPU boundary, any CPU-limit failure and unexpected outcome block t
   }
   const f = syntheticFixture(); f.evidence.scenarios[0].samples[0].cpuMs = 0; assert.equal(run(f).public.checks.cpu, 'passed');
 });
+test('scheduled samples disclose their workload mix and include measured maximum work', () => {
+  const f = syntheticFixture(), scenario = f.evidence.scenarios.find(s => s.id === 'scheduled_dispatch_25');
+  scenario.workload = { maximumInvocations: 9, partialInvocations: 1, idleInvocations: 90 };
+  assert.equal(run(f).public.checks.telemetry, 'passed');
+  assert.deepEqual(run(f).private.scenarios.scheduled_dispatch_25.workload, scenario.workload);
+  scenario.workload = { maximumInvocations: 0, partialInvocations: 10, idleInvocations: 90 };
+  assert.equal(run(f).public.checks.telemetry, 'failed');
+  scenario.workload = { maximumInvocations: 9, partialInvocations: 0, idleInvocations: 90 };
+  assert.equal(run(f).public.checks.telemetry, 'failed');
+  scenario.workload = { maximumInvocations: 9, partialInvocations: 1, idleInvocations: 90 };
+  const queue = f.evidence.scenarios.find(s => s.id === 'queue_results_100');
+  queue.workload = { maximumInvocations: 99, partialInvocations: 0, idleInvocations: 1 };
+  assert.equal(run(f).public.checks.telemetry, 'failed');
+});
 test('HTTP API p95 above five seconds adds only an advisory', () => {
   const f = syntheticFixture(); f.evidence.scenarios.find(s => s.id === 'fetch_max_grid').samples.forEach(s => { s.wallMs = 6000; });
   const report = run(f); assert.deepEqual(report.public.advisories, ['http_api_p95_over_5_seconds']);
@@ -68,6 +82,7 @@ test('headroom includes all account quotas, operational stops, current UTC windo
     e => { e.quotas[0].windowStart -= 86400000; }, e => { e.quotas[0].scope = 'application'; },
     e => { e.forecast.queueRetryRepairMultiplier = 9; }, e => { e.quotas.find(q => q.id === 'account_queue_operations').plannedAdditional = 735; },
     e => { e.quotas.find(q => q.id === 'application_queue_operations').used = 151; },
+    e => { e.quotas.find(q => q.id === 'database_bytes').used = 350_000_000; },
   ]) { const f = syntheticFixture(); alter(f.evidence); assert.equal(run(f).public.checks.headroom, 'failed'); }
 });
 test('all private proofs must be present and byte verified; public output contains aggregate status only', () => {
