@@ -2,7 +2,7 @@
 
 These commands are implementation tooling, tested with synthetic SQLite/API fixtures. They have not exercised live D1 Time Travel or proved Cloudflare Free CPU behavior. They never call DataForSEO, reset paid attempts, release reservations, or enable a paid plan. Run trusted code with the approved protected account token; use the same serialized deployment/operations lock as release CI. Do not run a deployment concurrently with these commands.
 
-The committed environment manifest selects the Worker/database. Inject `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` privately. The token needs the selected D1 database and Worker settings permissions. Never put credential values on command lines or enable shell tracing. Worker settings changes inherit every existing binding except the explicit scan switch and incident recovery lock; after each change the tool verifies the DB binding, environment, and switch again.
+The committed environment manifest selects the Worker/database. Inject `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` privately. Operations need `D1 Write` and `Workers Scripts Write`, restricted to the selected account; do not assume database-specific permission scoping. D1 Read cannot execute mutating SQL. Workers Scripts Write also covers the Queue and schedule inventory used before restoration. The current Time Travel restore endpoint omits permission-group metadata, so actual restore authorization remains part of the deployed rehearsal. Never put credential values on command lines or enable shell tracing. Worker settings changes inherit every existing binding except the explicit scan switch and incident recovery lock; after each change the tool verifies the DB binding, environment, and switch again.
 
 ## Routine controls
 
