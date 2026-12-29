@@ -1,0 +1,71 @@
+# Infrastructure bootstrap
+
+This privileged Node 24 tool reconciles the approved Cloudflare infrastructure using documented REST APIs. It does not deploy application code, migrate data, call the ranking provider, enable scans, or enable Cron Triggers. Initial Workers return HTTP 503 and contain no private data. Existing application code is never overwritten by bootstrap.
+
+Run from a trusted repository checkout with protected environment values already injected by the runner:
+
+```sh
+node scripts/infra/bootstrap.mjs --plan --environment staging
+node scripts/infra/bootstrap.mjs --apply --environment staging
+node scripts/infra/bootstrap.mjs --plan --environment production
+node scripts/infra/bootstrap.mjs --apply --environment production
+node --test tests/infra/*.test.mjs
+```
+
+There is no default mode or cloud environment. `--plan` only reads remote state and does not create local files. `--apply` repeats discovery before mutations; it does not trust an old plan artifact. GitHub infrastructure jobs must use a shared concurrency group with `cancel-in-progress: false`, a protected environment, trusted source, and a durable manifest artifact. The local exclusive lock supplements that CI concurrency control; it cannot coordinate runners on different machines.
+
+## Required protected inputs
+
+Supply `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_ZONE_ID`, and `TALLYMAN_ACCESS_EMAILS` through environment secrets. The last value must contain exactly the single approved individual address, without wildcards, lists or a domain rule. None of these values is printed or persisted. Never pass secret values as CLI arguments or enable shell tracing.
+
+The infrastructure token must be able to read subscriptions, the selected zone and DNS, and manage Workers scripts/Custom Domains, D1, Queues, Access applications/policies, and the Access organization/identity providers. It also needs Access user inventory for the seat check and Workers Routes read for conflict detection. Use account and zone restrictions supported by the API; do not assume resource-level scoping. The one permitted subscription mutation is `POST /accounts/{account_id}/subscriptions` with exactly `rate_plan.id=teams_free`, for initial Free Access enrollment. It may need an account billing/subscription permission beyond ordinary deployment permissions. Existing subscriptions are never modified, upgraded or cancelled. The application deployment token should not have this initial-enrollment permission.
+
+If subscription inspection or enrollment is denied, the script exits with an HTTP status and numerical error codes, never raw API messages. A missing billing profile or owner-only prerequisite must be resolved through the protected setup flow before retrying. A 403 is never treated as a nonexistent resource. There is no fallback that assumes Free or enables a paid plan. Existing organization settings are reused without changes. If email one-time PIN authentication is absent, the tool adds that identity provider and restricts the application to it.
+
+The inventory verifies the selected zone belongs to the supplied account, active subscriptions have no paid Workers or Access plan, resource count headroom, D1 current storage, and Access seat headroom. The absence of a Workers paid subscription is the default Free case. This does **not** establish available request, queue-operation, D1 read/write or log-ingestion quotas for the current day. Those shared usage measurements, deployed CPU checks, and owner-authenticated frontend/API checks remain release gates. Unknown D1 sizes or Access seat flags stop the tool instead of counting as zero.
+
+## Manifest and application configuration
+
+Each environment persists an atomic checkpoint to `infra/environments/<environment>.json`. Override the directory with `--state-dir PATH`. The complete schema is below; null identifiers mean bootstrap has not reached that resource yet. Real identifiers are populated from API results, not invented or inferred from names.
+
+```json
+{
+  "schemaVersion": 1,
+  "environment": "staging",
+  "hostname": "staging.tallyman.niobium.co.nz",
+  "workerName": "tallyman-staging",
+  "ownership": { "marker": "tallyman:v1:staging", "workerCreated": false },
+  "database": { "name": "tallyman-staging", "id": null },
+  "queue": { "name": "tallyman-staging-jobs", "id": null },
+  "access": { "applicationId": null, "policyId": null, "audience": null, "issuer": null },
+  "domain": { "id": null }
+}
+```
+
+Production substitutes `production` for `staging` in resource names and uses `tallyman.niobium.co.nz`. Load both manifests before deployment and reject matching database, queue or Access application IDs. The CLI performs that validation on bootstrap and additionally checks live Worker bindings and queue producers/consumers. Public manifests may contain these resource identifiers, the issuer, audience and hostnames. Account/zone IDs, allowlists, raw inventories and API responses must never enter them. Unexpected schema fields are rejected.
+
+The application `cloudflare.config.ts` should consume `workerName`, `hostname`, `database.id/name`, `queue.id/name`, and `access.issuer/audience`. Keep `workersDev:false`, `previewUrls:false`, Worker-first static assets, and `SCANS_ENABLED=false` until the release controls authorize activation. Staging has no provider secrets. Queue consumption is batch 1, concurrency 2, three retries, 60-second retry delay. Retention is fixed to 86,400 seconds. Bootstrap intentionally refuses an already active schedule or enabled scans; an ordinary running production deployment uses the separate release/inspection workflow instead of bootstrap.
+
+## Ownership, recovery and readiness
+
+Existing resources must match their manifest identifiers and deterministic names. Name similarity alone is not ownership proof. Unknown resources, missing recorded resources, overlapping Access apps/path rules, additional policies, other queue consumers/producers, conflicting DNS records or Worker Routes stop reconciliation before mutation. No deletion, automatic adoption, hostname transfer, DNS-record write, R2 creation or certificate-plan change is implemented.
+
+Preserve checkpoints on **every** job outcome, including failed applies. A network failure during mutation is ambiguous; the API client never automatically replays it. If Cloudflare completed creation but the response or manifest checkpoint was lost, bootstrap deliberately refuses the now-unrecorded resource on the next run. Recover by inspecting that exact resource through the protected administrative channel, reviewing ownership, and restoring the permitted manifest fields. Do not delete the resource to make a retry pass. Validate the recovered manifest with `--plan`. A missing recorded resource likewise requires explicit recovery, not silent replacement. Keep failed artifacts private even though the manifest schema itself permits public review. Remove a stale local `.bootstrap.lock` only after confirming no apply is running.
+
+The Access app and exact single-owner policy are created and read back before a routable hostname is attached. Workers Custom Domains supplies managed DNS and the exact-host TLS certificate, including the multi-level staging hostname. The tool never creates a CNAME to `workers.dev`. It disables Workers subdomain previews and Custom Domain previews, reads all resources back, resolves the hostname, and requires a certificate-valid HTTPS redirect to the exact Access issuer for `/`, `/api/v1/health` and a static-asset path. These unauthenticated checks cannot prove owner login; that is a separate authenticated release smoke test.
+
+DNS/TLS/Access propagation is retried for about two minutes. A missing managed certificate identifier or failed readiness check exits nonzero and blocks promotion while preserving created state. Rerun after propagation; never bypass Access to make a smoke test pass. An empty successful action list on a second apply means no Cloudflare mutations were needed. The manifest file may still be atomically checkpointed.
+
+## API references
+
+Request shapes were checked against Cloudflare's official OpenAPI schema and documentation on 2026-12-30. Endpoint groups used:
+
+- [Account subscriptions](https://developers.cloudflare.com/api/resources/accounts/subresources/subscriptions/): inspect plans and enroll only `teams_free`.
+- [D1 databases](https://developers.cloudflare.com/api/resources/d1/subresources/database/): inventory and create.
+- [Queues](https://developers.cloudflare.com/api/resources/queues/): inventory, retention and Worker consumer settings.
+- [Workers scripts](https://developers.cloudflare.com/api/resources/workers/subresources/scripts/): a denying initial script, settings/subdomain/schedule inventory.
+- [Workers Custom Domains](https://developers.cloudflare.com/api/resources/workers/subresources/domains/) and [managed DNS/TLS behavior](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/).
+- [Access](https://developers.cloudflare.com/api/resources/zero_trust/subresources/access/): organization, identity provider, user, application and policy APIs.
+- [DNS records](https://developers.cloudflare.com/api/resources/dns/subresources/records/) and [Worker Routes](https://developers.cloudflare.com/api/resources/workers/subresources/routes/): read-only conflict inspection.
+
+Synthetic tests cover a clean bootstrap, separate environments, repeat-apply idempotency, dry-run behavior, private output, conflicting ownership/DNS/Access, route interception, capacity and paid-plan rejection, queue limits, prohibited staging secrets, ambiguous failures, pagination and Access/DNS/TLS readiness. They do not substitute for a protected live staging run.

@@ -1,0 +1,63 @@
+name: Infrastructure
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        type: choice
+        options: [staging, production]
+        required: true
+      apply:
+        description: Apply the reviewed bootstrap (false performs read-only inventory)
+        type: boolean
+        default: false
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: tallyman-cloudflare
+  cancel-in-progress: false
+jobs:
+  bootstrap:
+    if: github.ref == 'refs/heads/main'
+    environment: ${{ inputs.environment }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # Only validated resource ownership manifests are written.
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f
+        with:
+          node-version-file: .node-version
+      - name: Validate infrastructure tooling
+        run: node --test tests/infra/*.test.mjs
+      - name: Reconcile approved Free infrastructure
+        env:
+          TARGET_ENVIRONMENT: ${{ inputs.environment }}
+          APPLY: ${{ inputs.apply }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}
+          TALLYMAN_ACCESS_EMAILS: ${{ secrets.TALLYMAN_ACCESS_EMAILS }}
+        run: |
+          if [ "$APPLY" = true ]; then
+            node scripts/infra/bootstrap.mjs --apply --environment "$TARGET_ENVIRONMENT"
+          else
+            node scripts/infra/bootstrap.mjs --plan --environment "$TARGET_ENVIRONMENT"
+          fi
+      - name: Persist ownership checkpoints, including partial failures
+        if: always() && inputs.apply
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/infra/persist-state.mjs
+      - name: Preserve validated ownership recovery artifact
+        if: always() && inputs.apply
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: infrastructure-ownership-${{ inputs.environment }}
+          path: infra/environments/*.json
+          if-no-files-found: ignore
+          retention-days: 7

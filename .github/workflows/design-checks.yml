@@ -38,4 +38,5 @@ jobs:
       - run: git diff --exit-code -- src/shared/contracts.ts src/shared/schemas.json
       - run: npm run typecheck
       - run: npm test
+      - run: npm run test:infra
       - run: npm run build
