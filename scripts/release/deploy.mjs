@@ -64,7 +64,7 @@ export async function inspectReleaseQueue(api, accountId, state) {
       comparableConsumer(consumer, state)), 'release_queue_consumer_mismatch');
   return consumer.consumer_id;
 }
-export async function inspectDeployment(api, accountId, state, peer, { after = false, commit, clientId, ownerEmail, nowMs = Date.now(), queueAudit = false } = {}) {
+export async function inspectDeployment(api, accountId, state, peer, { after = false, commit, clientId, ownerEmail, nowMs = Date.now(), queueAudit = false, previousVersionAudit = false } = {}) {
   const account = `/accounts/${accountId}`, workerPath = `${account}/workers/scripts/${state.workerName}`;
   const plan = freePlanStatus(await api.get(`${account}/subscriptions`));
   check(plan === 'verified', plan);
@@ -107,8 +107,37 @@ export async function inspectDeployment(api, accountId, state, peer, { after = f
     check(Array.isArray(schedules) && schedules.length === 0, 'unexpected_cron_activation');
   }
   const queueConsumerId = queueAudit ? await inspectReleaseQueue(api, accountId, state) : undefined;
-  return { workerPath, queueConsumerId, secretNames: settings.bindings.filter(binding => binding.type === 'secret_text').map(binding => binding.name).sort(),
-    hardOff: textBinding(settings, 'SCANS_ENABLED') === 'false', version: await currentVersion(api, workerPath) };
+  const version = await currentVersion(api, workerPath);
+  let previousApplicationVersion = null, previousMaintenance = false;
+  if (previousVersionAudit) {
+    // Read only the exact active version, never a listed latest upload. The
+    // current settings must agree; ambiguous metadata cannot qualify a retry.
+    const detail = await api.get(`${workerPath}/versions/${version}`);
+    check(detail?.id === version && Array.isArray(detail.resources?.bindings), 'previous_application_version_unverified');
+    const binding = bindings => {
+      const matches = bindings.filter(item => item?.name === 'APPLICATION_VERSION');
+      const row = matches[0];
+      return matches.length === 1 && row.type === 'plain_text' && typeof row.text === 'string' &&
+        /^[a-f0-9]{40}$/.test(row.text) ? row.text : null;
+    };
+    const current = binding(settings.bindings), active = binding(detail.resources.bindings);
+    check(current === active, 'previous_application_version_unverified');
+    previousApplicationVersion = active;
+    // Bootstrap-shaped predecessor: the exact five bindings must match the
+    // active version and current settings. This identifies binding shape,
+    // not the predecessor's code; only the exact denying HTTP response can
+    // warrant a bounded read-only wait, never acceptance.
+    const expected = { DB: ['d1', 'id', state.database.id], JOBS: ['queue', 'queue_name', state.queue.name],
+      SCANS_ENABLED: ['plain_text', 'text', 'false'], ENVIRONMENT: ['plain_text', 'text', state.environment],
+      PROVIDER_MODE: ['plain_text', 'text', 'fixture'] };
+    const maintenanceBindings = bindings => bindings.length === 5 && Object.entries(expected).every(([name, [type, field, value]]) => {
+      const matches = bindings.filter(item => item?.name === name);
+      return matches.length === 1 && matches[0].type === type && matches[0][field] === value;
+    });
+    previousMaintenance = active === null && maintenanceBindings(settings.bindings) && maintenanceBindings(detail.resources.bindings);
+  }
+  return { workerPath, queueConsumerId, previousApplicationVersion, previousMaintenance, secretNames: settings.bindings.filter(binding => binding.type === 'secret_text').map(binding => binding.name).sort(),
+    hardOff: textBinding(settings, 'SCANS_ENABLED') === 'false', version };
 }
 
 /** Mirror only cf@1.4.0's unconditional API-origin confirmation predicate.
@@ -165,14 +194,16 @@ export async function deployRelease({ state, peer, release, artifactDir, outputD
     restore = { id: restoration.id, originalReleaseId: restoration.originalReleaseId, originalReleaseRecord: restoration.originalReleaseRecord };
   }
   const query = (sql, params) => d1Query(api, accountId, state.database.id, sql, params);
-  const snapshot = await inspect(api, accountId, state, peer, { clientId, ownerEmail, queueAudit: true });
+  const snapshot = await inspect(api, accountId, state, peer, { clientId, ownerEmail, queueAudit: true, previousVersionAudit: true });
   // This native confirmation cannot be answered by a noninteractive release.
   // Refuse before even querying D1, let alone pausing or writing a release record.
   const origin = await inspectUploadOrigin(api, accountId, state);
   const recheckUpload = async () => {
-    const observed = await inspect(api, accountId, state, peer, { clientId, ownerEmail, queueAudit: true });
+    const observed = await inspect(api, accountId, state, peer, { clientId, ownerEmail, queueAudit: true, previousVersionAudit: true });
     const current = await inspectUploadOrigin(api, accountId, state);
     check(observed.queueConsumerId === snapshot.queueConsumerId, 'release_queue_consumer_changed');
+    check(observed.previousApplicationVersion === snapshot.previousApplicationVersion &&
+      observed.previousMaintenance === snapshot.previousMaintenance, 'previous_application_version_unverified');
     check(observed.version === snapshot.version && current.tag === origin.tag && current.origin === origin.origin,
       'worker_upload_origin_changed');
   };
@@ -273,7 +304,7 @@ export async function deployRelease({ state, peer, release, artifactDir, outputD
     check(deployed.queueConsumerId === snapshot.queueConsumerId, 'release_queue_consumer_changed');
     check(JSON.stringify(deployed.secretNames) === JSON.stringify(snapshot.secretNames), 'secret_binding_set_changed');
     record.deployedVersion = deployed.version; record.state = 'deployed'; await persist();
-    const smokeResult = await smoke({ state, release, artifactDir, clientId, clientSecret });
+    const smokeResult = await smoke({ state, release, artifactDir, clientId, clientSecret, previousApplicationVersion: snapshot.previousApplicationVersion ?? null, previousMaintenance: snapshot.previousMaintenance === true, wait });
     await pause();
     if (restore) await verifyRestoration({ deployedVersion: record.deployedVersion });
     record.state = 'passed'; record.smokeCoverage = smokeResult.coverage; await persist();

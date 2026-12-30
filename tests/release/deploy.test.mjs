@@ -211,6 +211,8 @@ function inspection() {
       if (path.endsWith('/settings')) return result.settings;
       if (path.endsWith('/subdomain')) return result.subdomain;
       if (path.endsWith('/deployments')) return result.deployments;
+      if (path.endsWith('/versions/version-old')) return result.versionDetail ??
+        { id: 'version-old', resources: { bindings: structuredClone(result.settings.bindings) } };
       if (path.endsWith('/schedules')) return { schedules: [] };
       assert.fail('unexpected inspection request');
     },
@@ -577,4 +579,60 @@ test('release accepts precisely mirrored full-host Access destinations while ret
   await assert.rejects(inspectDeployment(s.api,'account',s.state,s.peer,options), {code:'access_application_mismatch'});
   app.self_hosted_domains = [host]; app.aud = 'other-audience';
   await assert.rejects(inspectDeployment(s.api,'account',s.state,s.peer,options), {code:'access_application_mismatch'});
+});
+
+test('previous application version is an exact private plain-text binding of the active version and current settings', async () => {
+  const options = { clientId: 'synthetic-client', ownerEmail: 'synthetic@example.com', previousVersionAudit: true };
+  const s = inspection();
+  const inspect = () => inspectDeployment(s.api, 'account', s.state, s.peer, options);
+  assert.equal((await inspect()).previousApplicationVersion, context.commit);
+  const previous = s.result.settings.bindings.find(b => b.name === 'APPLICATION_VERSION');
+  previous.text = 'bootstrap';
+  assert.equal((await inspect()).previousApplicationVersion, null);
+  previous.text = 'b'.repeat(40);
+  s.result.versionDetail = { id: 'version-old', resources: { bindings: structuredClone(s.result.settings.bindings) } };
+  s.result.versionDetail.resources.bindings.find(b => b.name === 'APPLICATION_VERSION').text = 'c'.repeat(40);
+  await assert.rejects(inspect(), { code: 'previous_application_version_unverified' });
+  s.result.versionDetail.id = 'another-version';
+  await assert.rejects(inspect(), { code: 'previous_application_version_unverified' });
+});
+test('release passes only the private verified pre-upload SHA to smoke, not the public receipt', async t => {
+  const s = await setup(t);
+  const inspect = s.inspect, previousApplicationVersion = 'b'.repeat(40);
+  s.inspect = async (...args) => ({ ...await inspect(...args), previousApplicationVersion: args[4].after ? null : previousApplicationVersion });
+  s.smoke = async args => {
+    assert.equal(args.previousApplicationVersion, previousApplicationVersion);
+    return { coverage: 'empty' };
+  };
+  const receipt = await deployRelease(s);
+  assert.equal(JSON.stringify(receipt).includes(previousApplicationVersion), false);
+});
+
+test('maintenance retry is privately scoped to exactly five hard-off bootstrap bindings in current and active snapshot', async () => {
+  const options = { clientId: 'synthetic-client', ownerEmail: 'synthetic@example.com', previousVersionAudit: true };
+  const s = inspection();
+  const inspect = () => inspectDeployment(s.api, 'account', s.state, s.peer, options);
+  assert.equal((await inspect()).previousMaintenance, false);
+  s.result.settings.bindings = s.result.settings.bindings.filter(b =>
+    ['DB', 'JOBS', 'SCANS_ENABLED', 'ENVIRONMENT', 'PROVIDER_MODE'].includes(b.name));
+  assert.equal((await inspect()).previousMaintenance, true);
+  s.result.versionDetail = { id: 'version-old', resources: { bindings: structuredClone(s.result.settings.bindings) } };
+  s.result.versionDetail.resources.bindings.find(b => b.name === 'SCANS_ENABLED').text = 'true';
+  assert.equal((await inspect()).previousMaintenance, false);
+  delete s.result.versionDetail;
+  s.result.settings.bindings.push({ name: 'UNEXPECTED', type: 'plain_text', text: 'fiction' });
+  assert.equal((await inspect()).previousMaintenance, false);
+});
+for (const boundary of [2, 3]) test(`previous app or bootstrap source drift at pre-upload boundary ${boundary} blocks upload`, async t => {
+  const s = await setup(t);
+  const inspect = s.inspect;
+  let n = 0;
+  s.inspect = async (...args) => {
+    const result = await inspect(...args);
+    return { ...result, previousApplicationVersion: ++n === boundary ? 'c'.repeat(40) : 'b'.repeat(40),
+      previousMaintenance: false };
+  };
+  await assert.rejects(deployRelease(s), { code: 'previous_application_version_unverified' });
+  assert.equal(s.events.includes('deploy'), false);
+  assert.equal(s.events.includes('smoke'), false);
 });
