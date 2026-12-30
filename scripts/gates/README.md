@@ -23,7 +23,7 @@ qualify the native hosted runner event/step identity without Cloudflare,
 Access, provider or private-evidence credentials. It reads only the exact
 GitHub staging environment and current manual first-attempt metadata, requires
 the existing `unclaimed-v1` hold, and does not create or authorize any gate
-controller, alter the hold, or claim custody. See [controller provenance](CONTROLLER-PROVENANCE.md).
+controller, alter the hold, or claim custody. See [controller provenance](CONTROLLER-PROVENANCE.md). The separate [held delivery status](EXTERNAL-HOLD-STATUS.md) verifies only the explicitly delivered value, never the secret scope or idle transition; it cannot create admission or change the hold.
 
 The [held epoch contract](HELD-EPOCH-CONTRACT.md), [retained original
 custody](RETAINED-ORIGINAL-CUSTODY.md), [phase evidence writer](PHASE-EVIDENCE-WRITER.md),
@@ -395,5 +395,19 @@ metadata is summed only from explicitly successful SELECT results; unknown, malf
 stays unknown, never zero. Asset binding completion and cache header category
 are separate observations, not proof of a physical cache or origin hit.
 The first handled event marker is module-instance state, not a platform cold
-start signal. Genuine cold-start evidence, authentication key retrieval
-qualification and the complete deployed workload acceptance remain separate.
+start signal. The staging-only cached JOSE resolver uses its supported
+custom fetch hook to forward the existing request without changing its
+timeout, options or response. The categorical `remoteJwks` field records an
+observed HTTP 200 response, attempted without 200, no observed retrieval,
+ambiguous concurrent authentication, or no instrumentation. An HTTP 200 is
+not proof of physical network access, cold Worker/platform state, or a cold
+origin cache. Overlap deliberately disqualifies per-request attribution,
+including the pinned JOSE Worker branch that may start independent overlapping
+fetches instead of using Node's shared pending fetch. A future retained
+workload reader must require the exact categorical field on schemaVersion 1
+events from this source: absence in older records is not `not_observed` or
+retrieval evidence and must never qualify cold-auth acceptance.
+Production/local and injected test keys do not use this instrumentation.
+Unauthenticated requests still do not emit workload observations or change
+responses. Genuine cold-start evidence and deployed workload acceptance
+remain separate.

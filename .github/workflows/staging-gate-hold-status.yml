@@ -1,0 +1,30 @@
+name: Protected staging gate hold status
+run-name: Tallyman staging gate hold status
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: tallyman-cloudflare
+  cancel-in-progress: false
+jobs:
+  epoch-hold-status:
+    if: github.repository == 'niobium-nz/tallyman' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.run_attempt == '1'
+    environment: staging
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f
+        with:
+          node-version-file: .node-version
+      - name: Verify delivered held staging gate status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_ENVIRONMENT: staging
+          TALLYMAN_STAGING_GATE_HOLD: ${{ secrets.TALLYMAN_STAGING_GATE_HOLD }}
+        run: node scripts/gates/external-hold-status.mjs

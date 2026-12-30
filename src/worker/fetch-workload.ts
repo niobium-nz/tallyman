@@ -21,7 +21,11 @@ export function categorize(path: string): Route {
   return path === '/api' || path.startsWith('/api/') ? 'api_other' : 'asset';
 }
 
-export class FetchObservation {
+export type RemoteJwksObservation = 'response_200_observed' | 'attempted_without_200' | 'not_observed' | 'ambiguous_concurrent' | 'not_instrumented';
+export interface AuthObservation { remoteJwks: RemoteJwksObservation }
+
+export class FetchObservation implements AuthObservation {
+  remoteJwks: RemoteJwksObservation = 'not_instrumented';
   route: Route = 'api_other';
   assetBindingCompleted = false;
   assetCache: 'hit' | 'miss' | 'other' | 'unknown' = 'unknown';
@@ -49,7 +53,7 @@ export class FetchObservation {
     try {
       console.log(JSON.stringify({
         event: 'tallyman_fetch_workload', schemaVersion: 1,
-        firstHandledEvent: this.firstHandledEvent, route: this.route, responseStatus: response.status,
+        firstHandledEvent: this.firstHandledEvent, remoteJwks: this.remoteJwks, route: this.route, responseStatus: response.status,
         assetBindingCompleted: this.assetBindingCompleted, assetCache: this.assetCache,
         gridSize: this.gridSize, gridPoints: this.gridPoints, gridMeasured: this.gridMeasured, historyRows: this.historyRows,
         d1Statements: this.d1Statements, d1RowsRead: this.d1RowsRead, d1RowsWritten: this.d1RowsWritten,

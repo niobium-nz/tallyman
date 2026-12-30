@@ -9,8 +9,8 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     try { validateEnvironment(env); } catch { return apiError(503, 'configuration_unavailable'); }
     const first = markHandledEvent(env);
-    if (!await authenticate(request, env)) return apiError(401, 'authentication_required');
     const observation = observesFetch(env) ? new FetchObservation(first) : undefined;
+    if (!await authenticate(request, env, undefined, observation)) return apiError(401, 'authentication_required');
     const url = new URL(request.url);
     if (observation) observation.route = categorize(url.pathname);
     const finish = (response: Response): Response => observation?.finish(response) ?? response;
