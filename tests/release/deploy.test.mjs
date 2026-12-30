@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { deployRelease, inspectDeployment, deploymentCredentials, inspectUploadOrigin } from '../../scripts/release/deploy.mjs';
+import { deployRelease, inspectDeployment, inspectReleaseQueue, deploymentCredentials, inspectUploadOrigin } from '../../scripts/release/deploy.mjs';
 import { runCf } from '../../scripts/release/cli.mjs';
 import { ReleaseError, readJSON } from '../../scripts/release/common.mjs';
 import { fixture, applyMigrations, manifest, context } from './helpers.mjs';
@@ -42,7 +42,8 @@ async function setup(t, { fresh = false, failAt, active = [0], recovery = false,
   };
   const inspect = async (_api, _account, _state, _peer, options) => {
     events.push(options?.after ? 'readback' : 'inspect');
-    return { hardOff: fresh, version: options?.after ? 'version-new' : 'version-old', secretNames: [] };
+    assert.equal(options.queueAudit, true);
+    return { queueConsumerId: 'owned-consumer', hardOff: fresh, version: options?.after ? 'version-new' : 'version-old', secretNames: [] };
   };
   const smoke = async () => { events.push('smoke'); if (failAt === 'smoke') throw new ReleaseError('simulated_smoke_failure'); return { coverage: 'empty' }; };
   return { ...f, api, cli, inspect, smoke, wait: async () => events.push('wait'), now: () => 1800000000,
@@ -190,14 +191,20 @@ function inspection() {
     machine: { id: state.access.servicePolicyId, name: `${state.workerName}-machine`, decision: 'non_identity', precedence: 2,
       include: [{ service_token: { token_id: 'service-token-resource' } }], exclude: [], require: [] },
     token: { id: 'service-token-resource', client_id: 'synthetic-client', enabled: true, expires_at: '2099-01-01' },
+    queue: { queue_id: state.queue.id, queue_name: state.queue.name, settings: { delivery_delay: 0, message_retention_period: 86400 },
+      producers: [{type: 'worker', script: state.workerName}], producers_total_count: 1, consumers_total_count: 1 },
+    consumers: [{consumer_id:'owned-consumer', type: 'worker', script:state.workerName,
+      settings:{batch_size:1,max_wait_time_ms:1000,max_concurrency:2,max_retries:3,retry_delay:60}}],
     subdomain: { enabled: false, previews_enabled: false }, deployments: { deployments: [{ created_on: '2026-12-19', versions: [{ version_id: 'version-old', percentage: 100 }] }] }, settings };
   const api = {
     async list(path) {
+      if (path.endsWith('/consumers')) return result.consumers;
       if (path.endsWith('/policies')) return [result.policy, result.machine];
       if (path.endsWith('/service_tokens')) return [result.token];
       assert.ok(path.endsWith('/workers/domains')); return [{ id: state.domain.id, hostname: state.hostname, service: state.workerName }];
     },
     async get(path) {
+      if (path.endsWith(`/queues/${state.queue.id}`)) return result.queue;
       if (path.endsWith('/subscriptions')) return result.subscriptions;
       if (path.includes('/policies/')) return result.policy;
       if (path.includes('/access/apps/')) return result.app;
@@ -212,6 +219,49 @@ function inspection() {
 }
 test('deployment inspection verifies manifest, Free, auth and paused metadata', async () => {
   const s = inspection(); assert.equal((await inspectDeployment(s.api, 'account', s.state, s.peer, { after: true, commit: context.commit, clientId: 'synthetic-client', ownerEmail: 'synthetic@example.com' })).hardOff, true);
+});
+test('release Queue ownership and all five settings are confirmed, independent of pause status', async () => {
+  const s=inspection();
+  for (const paused of [undefined,false,true]) {
+    if (paused === undefined) delete s.result.queue.settings.delivery_paused;
+    else s.result.queue.settings.delivery_paused=paused;
+    assert.equal(await inspectReleaseQueue(s.api,'account',s.state),'owned-consumer');
+  }
+  const row=s.result.consumers[0];
+  s.result.queue.consumers=[{...row,script_name:row.script}];
+  delete s.result.queue.consumers[0].script;
+  assert.equal(await inspectReleaseQueue(s.api,'account',s.state),'owned-consumer');
+  s.result.queue.consumers[0].script='foreign-worker';
+  await assert.rejects(inspectReleaseQueue(s.api,'account',s.state),{code:'release_queue_consumer_mismatch'});
+});
+test('release Queue inspection stops on missing or mismatched settings, aliases or ownership', async () => {
+  const fields={batch_size:1,max_wait_time_ms:1000,max_concurrency:2,max_retries:3,retry_delay:60};
+  for (const [key,value] of Object.entries(fields)) for(const change of [undefined,value+1]) {
+    const s=inspection(), settings=s.result.consumers[0].settings;
+    if (change===undefined) delete settings[key]; else settings[key]=change;
+    await assert.rejects(inspectDeployment(s.api,'account',s.state,s.peer,{clientId:'synthetic-client',ownerEmail:'synthetic@example.com',queueAudit:true}),{code:'release_queue_consumer_mismatch'});
+  }
+  for (const mutate of [
+    s=>s.result.queue.queue_id=s.peer.queue.id, s=>s.result.queue.queue_name=s.peer.queue.name,
+    s=>s.result.queue.producers.push(s.result.queue.producers[0]),
+    s=>s.result.queue.producers[0].script=s.peer.workerName,
+    s=>s.result.queue.producers[0].service=s.peer.workerName,
+    s=>s.result.queue.consumers_total_count=2, s=>s.result.consumers.push(s.result.consumers[0]),
+    s=>s.result.queue.settings.delivery_delay=5,s=>s.result.queue.settings.message_retention_period=1,
+  ]) { const s=inspection(); mutate(s);await assert.rejects(inspectReleaseQueue(s.api,'account',s.state),{code:'release_queue_ownership_mismatch'}); }
+  for (const mutate of [
+    s=>s.result.consumers[0].script_name=s.peer.workerName,
+    s=>s.result.consumers[0].dead_letter_queue='foreign-queue',
+    s=>s.result.queue.consumers=[{...s.result.consumers[0],consumer_id:'different-consumer'}],
+  ]) {const s=inspection(); mutate(s);await assert.rejects(inspectReleaseQueue(s.api,'account',s.state),{code:'release_queue_consumer_mismatch'});}
+});
+for (const boundary of [2,3,4]) test(`Queue consumer identity drift at release boundary ${boundary} blocks receipt`,async t=>{
+  const s=await setup(t); const inspect=s.inspect;let count=0;
+  s.inspect=async (...args)=>{const result=await inspect(...args);if (++count===boundary)result.queueConsumerId='different-consumer';return result;};
+  await assert.rejects(deployRelease(s),{code:'release_queue_consumer_changed'});
+  assert.equal(s.events.includes('deploy'),boundary===4);
+  assert.equal(s.events.includes('smoke'),false);
+  assert.equal(s.database.prepare('SELECT scans_paused FROM operational_control').get().scans_paused,1);
 });
 test('external recovery lock cannot be removed by release', async () => {
   const s = inspection(), options = { clientId: 'synthetic-client', ownerEmail: 'synthetic@example.com' };

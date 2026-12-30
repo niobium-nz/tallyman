@@ -3,6 +3,8 @@ import { join, resolve } from 'node:path';
 import { CloudflareAPI } from '../infra/cloudflare.mjs';
 import { coversExactHostname } from '../infra/access-host.mjs';
 import { freePlanStatus } from '../infra/free-plans.mjs';
+import { ownedConsumer, comparableConsumer } from '../infra/queue-consumer.mjs';
+import { isDeepStrictEqual } from 'node:util';
 import { check, isMain, readJSON, ReleaseError, reportError, trustedContext, writeJSON } from './common.mjs';
 import { CF_VERSION, loadManifests, prepareArtifact, verifyArtifact, verifyStageReceipt } from './artifact.mjs';
 import { runCf } from './cli.mjs';
@@ -35,7 +37,34 @@ async function currentVersion(api, workerPath) {
   check(newest.versions?.length === 1 && newest.versions[0].percentage === 100 && idPattern.test(newest.versions[0].version_id), 'worker_traffic_split');
   return newest.versions[0].version_id;
 }
-export async function inspectDeployment(api, accountId, state, peer, { after = false, commit, clientId, ownerEmail, nowMs = Date.now() } = {}) {
+// Read-only check for the ordinary sealed release; Queue pause itself belongs
+// to the fixture and calibration protocols and is not required to be true/false
+// here. A paused fixture Queue remains legitimate. Never create, repair or
+// select a different consumer through this path.
+const RELEASE_QUEUE_SETTINGS = Object.freeze({ batch_size: 1, max_wait_time_ms: 1000, max_concurrency: 2, max_retries: 3, retry_delay: 60 });
+export async function inspectReleaseQueue(api, accountId, state) {
+  const path = `/accounts/${accountId}/queues/${state.queue.id}`;
+  const queue = await api.get(path), consumers = await api.list(`${path}/consumers`);
+  const producer = queue?.producers?.[0];
+  check(queue?.queue_id === state.queue.id && queue.queue_name === state.queue.name &&
+    queue.settings?.delivery_delay === 0 && queue.settings.message_retention_period === 86400 &&
+    Array.isArray(queue.producers) && queue.producers.length === 1 &&
+    producer?.type === 'worker' && producer.script === state.workerName &&
+    (!Object.hasOwn(producer, 'script_name') || producer.script_name === state.workerName) &&
+    (!Object.hasOwn(producer, 'service') || producer.service === state.workerName) &&
+    (queue.producers_total_count === undefined || queue.producers_total_count === 1) &&
+    (queue.consumers_total_count === undefined || queue.consumers_total_count === 1) &&
+    Array.isArray(consumers) && consumers.length === 1, 'release_queue_ownership_mismatch');
+  const consumer = consumers[0];
+  const bounded = row => ownedConsumer(row, state) &&
+    Object.entries(RELEASE_QUEUE_SETTINGS).every(([key, value]) => row.settings?.[key] === value);
+  check(bounded(consumer), 'release_queue_consumer_mismatch');
+  if (queue.consumers !== undefined) check(Array.isArray(queue.consumers) && queue.consumers.length === 1 &&
+    bounded(queue.consumers[0]) && isDeepStrictEqual(comparableConsumer(queue.consumers[0], state),
+      comparableConsumer(consumer, state)), 'release_queue_consumer_mismatch');
+  return consumer.consumer_id;
+}
+export async function inspectDeployment(api, accountId, state, peer, { after = false, commit, clientId, ownerEmail, nowMs = Date.now(), queueAudit = false } = {}) {
   const account = `/accounts/${accountId}`, workerPath = `${account}/workers/scripts/${state.workerName}`;
   const plan = freePlanStatus(await api.get(`${account}/subscriptions`));
   check(plan === 'verified', plan);
@@ -77,7 +106,8 @@ export async function inspectDeployment(api, accountId, state, peer, { after = f
     const schedules = result.schedules ?? result;
     check(Array.isArray(schedules) && schedules.length === 0, 'unexpected_cron_activation');
   }
-  return { workerPath, secretNames: settings.bindings.filter(binding => binding.type === 'secret_text').map(binding => binding.name).sort(),
+  const queueConsumerId = queueAudit ? await inspectReleaseQueue(api, accountId, state) : undefined;
+  return { workerPath, queueConsumerId, secretNames: settings.bindings.filter(binding => binding.type === 'secret_text').map(binding => binding.name).sort(),
     hardOff: textBinding(settings, 'SCANS_ENABLED') === 'false', version: await currentVersion(api, workerPath) };
 }
 
@@ -135,13 +165,14 @@ export async function deployRelease({ state, peer, release, artifactDir, outputD
     restore = { id: restoration.id, originalReleaseId: restoration.originalReleaseId, originalReleaseRecord: restoration.originalReleaseRecord };
   }
   const query = (sql, params) => d1Query(api, accountId, state.database.id, sql, params);
-  const snapshot = await inspect(api, accountId, state, peer, { clientId, ownerEmail });
+  const snapshot = await inspect(api, accountId, state, peer, { clientId, ownerEmail, queueAudit: true });
   // This native confirmation cannot be answered by a noninteractive release.
   // Refuse before even querying D1, let alone pausing or writing a release record.
   const origin = await inspectUploadOrigin(api, accountId, state);
   const recheckUpload = async () => {
-    const observed = await inspect(api, accountId, state, peer, { clientId, ownerEmail });
+    const observed = await inspect(api, accountId, state, peer, { clientId, ownerEmail, queueAudit: true });
     const current = await inspectUploadOrigin(api, accountId, state);
+    check(observed.queueConsumerId === snapshot.queueConsumerId, 'release_queue_consumer_changed');
     check(observed.version === snapshot.version && current.tag === origin.tag && current.origin === origin.origin,
       'worker_upload_origin_changed');
   };
@@ -238,7 +269,8 @@ export async function deployRelease({ state, peer, release, artifactDir, outputD
     // Keep the tested fixture build context. Target bindings are metadata only.
     record.lastAttemptedPhase = 'upload';
     await runDeploymentCli(cli, 'upload', ['deploy', '--prebuilt', '--provision=false', '--mode', 'fixture']);
-    const deployed = await inspect(api, accountId, state, peer, { after: true, commit: release.commit, clientId, ownerEmail });
+    const deployed = await inspect(api, accountId, state, peer, { after: true, commit: release.commit, clientId, ownerEmail, queueAudit: true });
+    check(deployed.queueConsumerId === snapshot.queueConsumerId, 'release_queue_consumer_changed');
     check(JSON.stringify(deployed.secretNames) === JSON.stringify(snapshot.secretNames), 'secret_binding_set_changed');
     record.deployedVersion = deployed.version; record.state = 'deployed'; await persist();
     const smokeResult = await smoke({ state, release, artifactDir, clientId, clientSecret });

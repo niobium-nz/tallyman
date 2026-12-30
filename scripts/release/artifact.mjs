@@ -8,6 +8,15 @@ export const CF_VERSION = '1.4.0';
 export const WORKER_CONFIG = 'workers/default/worker.config.json';
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+// Both the sealed fixture and derived deployments carry the complete bounded
+// Queue consumer contract; maxBatchTimeout is seconds in pinned cf Build Output.
+const queueTrigger = name => ({ type: 'queue', name, maxBatchSize: 1, maxBatchTimeout: 1, maxConcurrency: 2, maxRetries: 3, retryDelay: 60 });
+function assertQueueTrigger(worker, name) {
+  const expected = queueTrigger(name), actual = worker.triggers?.[0];
+  check(Array.isArray(worker.triggers) && worker.triggers.length === 1 && actual &&
+    Object.keys(actual).length === Object.keys(expected).length &&
+    Object.entries(expected).every(([key, value]) => actual[key] === value), 'unexpected_queue_trigger');
+}
 const protectedBytes = path => path.startsWith('workers/default/bundle/') || path.startsWith('workers/default/assets/');
 
 async function inventory(root, prefix = '') {
@@ -44,6 +53,7 @@ function assertLocalBuild(root, worker) {
   check(Object.keys(worker.env).sort().join(',') === 'APPLICATION_VERSION,ASSETS,DB,ENVIRONMENT,JOBS,LOCAL_IDENTITY,PROVIDER_MODE,SCANS_ENABLED', 'unexpected_build_binding');
   check(worker.env.ENVIRONMENT.value === 'local' && worker.env.PROVIDER_MODE.value === 'fixture' &&
     worker.env.SCANS_ENABLED.value === 'false' && worker.env.LOCAL_IDENTITY.value === 'true', 'unsafe_local_build');
+  assertQueueTrigger(worker, 'tallyman-local-jobs');
 }
 export async function sealArtifact({ sourceDir, artifactDir, migrationsDir, lockfile, context }) {
   identity(context);
@@ -98,7 +108,7 @@ export function environmentMetadata(local, state, commit) {
       SCANS_ENABLED: text('false'), APPLICATION_VERSION: text(commit),
       ACCESS_ISSUER: text(state.access.issuer), ACCESS_AUDIENCE: text(state.access.audience) },
     // Cron activation and provider credentials belong to the later bounded launch gate.
-    triggers: [{ type: 'queue', name: state.queue.name, maxBatchSize: 1, maxConcurrency: 2, maxRetries: 3, retryDelay: 60 }],
+    triggers: [queueTrigger(state.queue.name)],
     workersDev: false, previewUrls: false };
 }
 export async function prepareArtifact({ artifactDir, outputDir, context, lockfile, state }) {
@@ -109,7 +119,9 @@ export async function prepareArtifact({ artifactDir, outputDir, context, lockfil
   try { await mkdir(target, { recursive: false }); } catch { check(false, 'deployment_output_exists'); }
   await cp(join(artifactDir, 'build'), target, { recursive: true });
   const worker = await readJSON(join(target, WORKER_CONFIG));
-  await writeJSON(join(target, WORKER_CONFIG), environmentMetadata(worker, state, context.commit));
+  const derived = environmentMetadata(worker, state, context.commit);
+  assertQueueTrigger(derived, state.queue.name);
+  await writeJSON(join(target, WORKER_CONFIG), derived);
   const prepared = await inventory(target);
   check(same(prepared.filter(f => f.path !== WORKER_CONFIG), release.build.filter(f => f.path !== WORKER_CONFIG)), 'prepared_bytes_mismatch');
   check(digest(prepared.filter(f => protectedBytes(f.path))) === release.bytesDigest, 'prepared_bytes_mismatch');

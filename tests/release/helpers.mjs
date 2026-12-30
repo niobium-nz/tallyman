@@ -28,7 +28,7 @@ export async function fixture(t, { realMigrations = false } = {}) {
   await writeJSON(join(worker, 'worker.config.json'), {
     name: 'tallyman-local', compatibilityDate: '2026-12-17',
     assets: { notFoundHandling: 'single-page-application', runWorkerFirst: true },
-    triggers: [{ type: 'queue', name: 'tallyman-local-jobs', maxBatchSize: 1, maxConcurrency: 2, maxRetries: 3, retryDelay: 60 }],
+    triggers: [{ type: 'queue', name: 'tallyman-local-jobs', maxBatchSize: 1, maxBatchTimeout: 1, maxConcurrency: 2, maxRetries: 3, retryDelay: 60 }],
     workersDev: false, previewUrls: false,
     env: { ASSETS: { type: 'assets' }, DB: { type: 'd1', name: 'tallyman-local', id: '00000000-0000-4000-8000-000000000001', dev: { remote: false } },
       JOBS: { type: 'queue', name: 'tallyman-local-jobs' },
