@@ -12,10 +12,14 @@ separate protected inputs.
 The helper requires a real branded retained-small-proof result for the same
 current main source and private repository/owner, verifies successful native
 manual first-attempt large proof workflow/job/exact step (within 14 days),
-checks exact #28 reviewed blobs at both historical and current source, then
+checks exact #28 reviewed historical blobs, and exact reviewed current
+blobs (only the explicitly pinned compatible bounded non-telemetry record
+adapter successor may differ), then
 uses only the existing pinned large store's exact draft release/asset GET and
-deterministic raw bytes. A future change to a pinned dependency needs separately
-reviewed explicit compatibility; do not auto-approve current blobs. Current
+deterministic raw bytes. The successor adds only a separate digest-addressed bounded record kind;
+its fictional proof behavior is unchanged. The historical #28 proof stays
+exact, and a future proof using different historical code requires explicit
+separate review. Do not auto-approve arbitrary current blobs. Current
 main is independently checked before and after; identifiers stay in private
 memory. No proof writes, workflow or live calls are made by this draft. A
 verified proof does not establish custody, acceptable budget or gate acceptance.

@@ -1,5 +1,6 @@
 // Pure SQL builder. The caller verifies staging bindings, finite Worker expiry and current Free quota headroom.
 import { isDeepStrictEqual } from 'node:util';
+import { createHash } from 'node:crypto';
 import { buildFixtureBatch } from './fixture.mjs';
 import { validateRequest } from './prepare-fixtures.mjs';
 import { gateError } from './private-files.mjs';
@@ -107,7 +108,7 @@ export function fixtureJobGuard(batch, claimReceipt) {
 }
 
 /** The same atomic control/cohort/budget guard backs both trusted staging transitions. */
-export function fixtureControlStatement(context, { kind = 'activation', claimReceipt } = {}) {
+function fixtureControlPredicate(context, { kind = 'activation', claimReceipt } = {}) {
   const { prepared, request, batch, now, until, cpuSnapshot } = context;
   check(kind === 'activation' || kind === 'claims', 'invalid_fixture_control_kind');
   if (claimReceipt !== undefined) validateFixtureClaimReceipt(claimReceipt, context, { expired: kind === 'activation' });
@@ -137,8 +138,7 @@ export function fixtureControlStatement(context, { kind = 'activation', claimRec
     jobs: batch.expected.jobs, reservedMicrousd: batch.expected.reservedMicrousd, phase: 'development', providerMode: 'fixture',
     ...(existingClaims ? { claimApprovalId: existingClaims.claimApprovalId } : {}) });
   const dayStart = Math.floor(now / DAY) * DAY;
-  return { approvalId, details, statement: { sql: `INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json)
-    VALUES(?,'${kind === 'claims' ? 'staging_fixture_claims_prepared' : 'staging_fixture_activated'}',?,?,CASE WHEN
+  const predicate = `
       EXISTS(SELECT 1 FROM operational_control WHERE id=1 AND scans_paused=1)
       AND EXISTS(SELECT 1 FROM recovery_control WHERE id=1 AND active=0 AND blocked_before<?)
       AND EXISTS(SELECT 1 FROM spending_phases WHERE id='development' AND enabled=1 AND cumulative_cap_microusd BETWEEN 0 AND 1000000)
@@ -175,12 +175,85 @@ export function fixtureControlStatement(context, { kind = 'activation', claimRec
         SELECT id FROM jobs WHERE paid_attempts=1 AND started_at>=? AND started_at<?
         UNION SELECT job_id FROM recovery_evidence WHERE started_at>=? AND started_at<?
       ))+?<=245
-      THEN ? ELSE 'fixture_activation_preconditions_failed' END)`,
-  params: [approvalId, batch.approvalId, now, request.scheduledAt,
+`;
+  const params = [request.scheduledAt,
     batch.approvalId, batch.approvalId, prepared.createdAt, preparedAudit, approvalId, batch.approvalId, ...claimAudit.params,
     CPU_RECORD_ID, cpuSnapshot, businessIds, batch.expected.businessCount, scanIds, batch.expected.scanCount,
     JSON.stringify(wanted), batch.expected.budgetMonth, prepared.createdAt, request.release.commit, prepared.createdAt,
-    ...jobs.params, scanIds, scanIds, scanIds, dayStart, dayStart + DAY, dayStart, dayStart + DAY, batch.expected.jobs, details] } };
+    ...jobs.params, scanIds, scanIds, scanIds, dayStart, dayStart + DAY, dayStart, dayStart + DAY, batch.expected.jobs];
+  return {approvalId,details,predicate,params};
+}
+
+/** Existing atomic INSERT retains unchanged predicate, order and bind values. */
+export function fixtureControlStatement(context, { kind = 'activation', claimReceipt } = {}) {
+  const {approvalId,details,predicate,params}=fixtureControlPredicate(context,{kind,claimReceipt});
+  return {approvalId,details,statement:{sql:`INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json)
+    VALUES(?,'${kind === 'claims' ? 'staging_fixture_claims_prepared' : 'staging_fixture_activated'}',?,?,CASE WHEN${predicate}      THEN ? ELSE 'fixture_activation_preconditions_failed' END)`,
+    params:[approvalId,context.batch.approvalId,context.now,...params,details]}};
+}
+function exactOriginalRecord(prepared,originalReleaseRaw,recordDigest){
+  const release=prepared.request.release;
+  check(/^[1-9][0-9]{0,29}$(?![\s\S])/.test(release.runId)&&/^[1-9][0-9]{0,9}$(?![\s\S])/.test(release.runAttempt)&&
+    typeof originalReleaseRaw==='string'&&Buffer.byteLength(originalReleaseRaw)<=65536&&
+    typeof recordDigest==='string'&&/^[a-f0-9]{64}$(?![\s\S])/.test(recordDigest)&&
+    createHash('sha256').update(originalReleaseRaw).digest('hex')===recordDigest,'pilot_resume_original_record');
+  let r;try{r=JSON.parse(originalReleaseRaw);}catch{gateError('pilot_resume_original_record');}
+  check(r&&typeof r==='object'&&!Array.isArray(r)&&JSON.stringify(r)===originalReleaseRaw&&
+    r.schemaVersion===1&&r.environment==='staging'&&r.state==='passed'&&r.scansPaused===true&&
+    r.commit===release.commit&&r.runId===release.runId&&r.runAttempt===release.runAttempt&&
+    r.artifactDigest===release.artifactDigest&&r.deployedVersion===release.versionId&&
+    !Object.hasOwn(r,'restoration')&&(!Object.hasOwn(r,'bytesDigest')||r.bytesDigest===prepared.bytesDigest)&&
+    ['empty','grid','selectors'].includes(r.smokeCoverage),'pilot_resume_original_record');
+  return `release-${release.runId}-${release.runAttempt}-staging`;
+}
+
+/** Fixed read-only D1 selector for future held pilot Queue-resume admission.
+ * Not a phase authorization, no query executed. Original raw release record
+ * and digest come from independently verified custody/epoch evidence.
+ */
+export async function buildPilotQueueResumeAdmission({prepared,now,until,cpuSnapshot,originalReleaseRaw,recordDigest,...extra}={}){
+  check(Object.keys(extra).length===0,'pilot_resume_input_invalid');
+  prepared=structuredClone(prepared);
+  const context=await prepareFixtureControl({prepared,now,until,cpuSnapshot});
+  const {batch,request}=context;
+  check(request.stage==='pilot'&&batch.expected.jobs===245&&batch.expected.scanCount===1&&
+    batch.expected.reservedMicrousd===612500,'pilot_resume_not_pilot');
+  const releaseId=exactOriginalRecord(prepared,originalReleaseRaw,recordDigest);
+  const {predicate,params}=fixtureControlPredicate(context);
+  // The existing cardinality and job-state checks remain; additionally
+  // require every canonical job ID and its exact dependent identity.
+  const wanted=batch.expected.scans.flatMap(scan=>{
+    const k=batch.statements.find(x=>x.sql.startsWith('INSERT INTO keywords')&&x.params[0]===scan.configId);
+    const p=batch.statements.find(x=>x.sql.startsWith('INSERT INTO grid_points')&&x.params[0]===scan.configId);
+    return JSON.parse(k.params[1]).flatMap(keyword=>JSON.parse(p.params[1]).map(point=>({
+      id:`${scan.scanId}:${keyword.id}:${point.pointIndex}`,scanId:scan.scanId,configId:scan.configId,
+      keywordId:keyword.id,pointIndex:point.pointIndex})));
+  });
+  check(wanted.length===245&&new Set(wanted.map(x=>x.id)).size===245,'pilot_resume_job_identity');
+  const sql=`SELECT CASE WHEN${predicate}
+      AND EXISTS(SELECT 1 FROM audit_events WHERE id=? AND event_type='release_record' AND subject_id='release' AND details_json=?)
+      AND (SELECT COUNT(*) FROM audit_events WHERE event_type='staging_fixture_prepared' AND subject_id=?)=1
+      AND ((? IS NULL AND NOT EXISTS(SELECT 1 FROM audit_events WHERE id=?))
+        OR (? IS NOT NULL AND EXISTS(SELECT 1 FROM audit_events WHERE id=? AND event_type='usage_cpu_signal' AND subject_id='usage' AND details_json=?)))
+      AND NOT EXISTS(SELECT 1 FROM json_each(?) w LEFT JOIN jobs j ON j.id=json_extract(w.value,'$.id')
+        WHERE j.id IS NULL OR j.scan_id IS NOT json_extract(w.value,'$.scanId')
+          OR j.config_id IS NOT json_extract(w.value,'$.configId')
+          OR j.keyword_id IS NOT json_extract(w.value,'$.keywordId')
+          OR j.point_index IS NOT json_extract(w.value,'$.pointIndex'))
+      AND NOT EXISTS(SELECT 1 FROM jobs WHERE state='unknown')
+      AND NOT EXISTS(SELECT 1 FROM scans WHERE state IN ('planned','running') AND id NOT IN(SELECT value FROM json_each(?)))
+      AND NOT EXISTS(SELECT 1 FROM recovery_evidence)
+      AND NOT EXISTS(SELECT 1 FROM recovery_reservations)
+      AND NOT EXISTS(SELECT 1 FROM recovery_slots)
+      THEN 1 ELSE 0 END AS admitted`;
+  // D1's binding limit is 100; preserve tightly bounded single SELECT.
+  const binds=[...params,releaseId,originalReleaseRaw,batch.approvalId,cpuSnapshot,CPU_RECORD_ID,cpuSnapshot,CPU_RECORD_ID,cpuSnapshot,JSON.stringify(wanted),JSON.stringify(batch.scanIds)];
+  check(binds.length<=100,'pilot_resume_bind_limit');
+  return Object.freeze({sql,params:Object.freeze(binds)});
+}
+export function verifyPilotQueueResumeAdmission(rows){
+  check(Array.isArray(rows)&&rows.length===1&&exact(rows[0],['admitted'])&&rows[0].admitted===1,'pilot_resume_not_admitted');
+  return true;
 }
 
 /** One atomic RemoteOperations.batch only. Never execute these statements separately or retry an ambiguous result. */

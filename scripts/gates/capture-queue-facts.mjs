@@ -8,6 +8,7 @@ import { inspectRepairWorker } from './resume.mjs';
 import { inspectFixtureQueue } from './queue-control.mjs';
 import { validateQueueLossFacts } from './queue-workload.mjs';
 import { gateError, privatePath, readPrivateJSON, writePrivateJSON } from './private-files.mjs';
+import { phaseCaptureOutput } from './phase-evidence-writer.mjs';
 const check = (condition, code) => { if (!condition) gateError(code); };
 const EVENTS = { beginIntent: 'staging_fixture_queue_close_intent', paused: 'staging_fixture_queue_close_paused',
   closed: 'staging_fixture_queue_capture_closed' };
@@ -34,7 +35,7 @@ async function closureRows(context) {
 }
 
 /** No application mutation, Queue action or provider request is made by this function. */
-export async function captureQueueLossFacts({ closedFile, outputDir, ...options }) {
+export async function captureQueueLossFacts({ closedFile, outputDir, writer, ...options }) {
   check(typeof outputDir === 'string' && outputDir.length > 0, 'queue_facts_output_required');
   const output = resolve(outputDir), outputFile = join(output, 'facts.json');
   await privatePath(outputFile, { createParent: true });
@@ -43,6 +44,7 @@ export async function captureQueueLossFacts({ closedFile, outputDir, ...options 
     'private_output_directory_required');
   try { await lstat(outputFile); gateError('queue_facts_output_exists'); }
   catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const durable=writer===undefined?null:phaseCaptureOutput({writer,phase:'capture-queue-facts',outputDir:output});
   const context = await loadQueueCaptureContext(options);
   const close = (await readPrivateJSON(closedFile, 1048576)).value;
   check(Number.isSafeInteger(close?.completedAt) && close.completedAt <= context.now(), 'queue_facts_closure_time_invalid');
@@ -58,7 +60,8 @@ export async function captureQueueLossFacts({ closedFile, outputDir, ...options 
   const after = await inspectQueueCaptureState(context, { paused: true });
   check(same(before.rows, after.rows) && same(closure, await closureRows(context)), 'queue_facts_changed_during_capture');
   check(Buffer.byteLength(JSON.stringify(facts, null, 2)) + 1 <= 4 * 1024 ** 2, 'queue_facts_output_limit');
-  await writePrivateJSON(outputFile, facts);
+  if(durable)await durable('facts',Buffer.from(JSON.stringify(facts,null,2)+'\n'));
+  else await writePrivateJSON(outputFile, facts);
   return facts;
 }
 

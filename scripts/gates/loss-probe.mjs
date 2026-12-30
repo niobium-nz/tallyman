@@ -9,7 +9,8 @@ import { inspectRepairReady } from './repair-state.mjs';
 import { loadRepairContext, inspectRepairWorker, inspectRepairControls, repairCpuSnapshot,
   requireRepairTime, MIN_REPAIR_RESUME_SECONDS } from './resume.mjs';
 import { validateHeadroom } from './start.mjs';
-import { gateError, privatePath, writePrivateJSON } from './private-files.mjs';
+import { gateError, privatePath } from './private-files.mjs';
+import { phaseJSONWriter } from './phase-evidence-writer.mjs';
 const check = (value, code) => { if (!value) gateError(code); };
 const integer = value => Number.isSafeInteger(value) && value > 0;
 
@@ -78,6 +79,7 @@ export async function buildLossProbeArm({ operator, prepared, claims, activation
 
 /** Offline injection points only. Return value and input associations are private. */
 export async function armLossProbe(options) {
+  const writeEvidence = phaseJSONWriter({writer:options.phaseEvidenceWriter,phase:'oversized-loss-probe',outputDir:options.outputDir});
   const context = await loadRepairContext(options);
   const { prepared, claims, activation, operator, source, now, createdAt, artifact, headroom } = context;
   requireRepairTime(context, MIN_REPAIR_RESUME_SECONDS);
@@ -96,7 +98,7 @@ export async function armLossProbe(options) {
     activatedVersion: activation.activatedVersion, publication: selected, proof: before.proof,
     headroomReviewed: true, headroom, queueSnapshot: claims.queueSnapshot,
     queueDeliveryPaused: true, measurementGate: 'not_evaluated' };
-  await writePrivateJSON(join(output, 'intent.json'), intent);
+  await writeEvidence(join(output, 'intent.json'), intent);
   await inspectEnvironment(context, cpu, claims.queueSnapshot);
   const ready = await buildLossProbeArm({ operator, prepared, claims, activation, source, now: now(), armedAt });
   check(ready.cpuSnapshot === cpu && same(ready.proof, before.proof) && same(ready.arm, arm) && same(ready.publication, selected),
@@ -115,7 +117,7 @@ export async function armLossProbe(options) {
   const completedAt = now();
   check(integer(completedAt) && completedAt >= armedAt, 'loss_probe_clock_changed');
   const receipt = { ...intent, state: 'armed', completedAt, proof: after.proof };
-  await writePrivateJSON(join(output, 'result.json'), receipt);
+  await writeEvidence(join(output, 'result.json'), receipt);
   return receipt;
 }
 

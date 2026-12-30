@@ -14,7 +14,8 @@ import { validateRequest } from './prepare-fixtures.mjs';
 import { resolveFixtureRelease } from './release-record.mjs';
 import { validateActivation } from './stop.mjs';
 import { validateHeadroom } from './start.mjs';
-import { gateError, privatePath, readPrivateJSON, writePrivateJSON } from './private-files.mjs';
+import { gateError, privatePath, readPrivateJSON } from './private-files.mjs';
+import { phaseJSONWriter } from './phase-evidence-writer.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const check = (value, code) => { if (!value) gateError(code); };
@@ -95,7 +96,7 @@ async function verifyStop(operator, stop, activation, cohort, at) {
 /** All injected adapters are test-only; the CLI uses the protected account and pinned cf. */
 export async function restoreArtifact({ activationFile, stopFile, artifactDir, headroomFile, restorationId, outputDir,
   quiescenceVerified, headroomReviewed, manifestDir = join(root, 'infra/environments'), lockfile = join(root, 'package-lock.json'),
-  deploymentDir = join(root, '.cloudflare/output/v1'), env = process.env, api, cli, smoke,
+  deploymentDir = join(root, '.cloudflare/output/v1'), env = process.env, api, cli, smoke, phaseEvidenceWriter,
   now = () => Math.floor(Date.now() / 1000) }) {
   requireStagingReleaseHold(env.TALLYMAN_STAGING_GATE_HOLD, { restoration: true });
   check(quiescenceVerified === true && headroomReviewed === true, 'restoration_reviews_required');
@@ -107,6 +108,7 @@ export async function restoreArtifact({ activationFile, stopFile, artifactDir, h
   const cohort = validateActivation(activation, state, now());
   check(activation.state === 'activated', 'restoration_successful_activation_required');
   const request = validateRequest(activation.request);
+  const writeEvidence=phaseJSONWriter({writer:phaseEvidenceWriter,phase:request.stage+'-restore',outputDir});
   check(request.runId === activation.runId && request.stage === activation.stage &&
     request.release.versionId === activation.sourceVersion && request.release.artifactDigest === activation.artifactDigest,
   'restoration_activation_identity_mismatch');
@@ -142,7 +144,7 @@ export async function restoreArtifact({ activationFile, stopFile, artifactDir, h
     artifactDigest: release.artifactDigest, bytesDigest: release.bytesDigest, release: request.release,
     stoppedCohort: cohort.approvalId, previousVersion: before.version, databaseBefore,
     headroom, quiescenceVerified: true, headroomReviewed: true };
-  await writePrivateJSON(join(output, 'intent.json'), intent);
+  await writeEvidence(join(output, 'intent.json'), intent);
   try {
     check(same(before, await inspectPaused(target)) && same(databaseBefore, await databaseSnapshot(operator, schema, release, recordId)),
       'restoration_target_changed');
@@ -156,7 +158,9 @@ export async function restoreArtifact({ activationFile, stopFile, artifactDir, h
       context: { commit: release.commit, runId: release.runId, runAttempt: release.runAttempt },
       lockfile, accountId: credentials.accountId, api, clientId, clientSecret, ownerEmail: credentials.ownerEmail, now,
       stagingGateHold: env.TALLYMAN_STAGING_GATE_HOLD,
-      privateFile: join(output, 'deployment.json'), restoration: { id: restorationId, originalReleaseId: source.originalId,
+      privateFile: join(output, 'deployment.json'),
+      ...(phaseEvidenceWriter===undefined?{}:{durableRestorationRecord:record=>writeEvidence(join(output,'deployment-'+record.state+'.json'),record)}),
+      restoration: { id: restorationId, originalReleaseId: source.originalId,
         originalReleaseRecord: source.originalRaw }, cli: cli ?? (args => runCf(args, { cwd: root, env })), ...(smoke ? { smoke } : {}),
       verifyRestoration: async ({ deployedVersion }) => {
         after = await inspectPaused(target);
@@ -167,7 +171,7 @@ export async function restoreArtifact({ activationFile, stopFile, artifactDir, h
     const restoredRelease = { ...request.release, versionId: after.version };
     const restored = await resolveFixtureRelease({ operator, release: restoredRelease, bytesDigest: release.bytesDigest });
     check(restored.recordId === recordId && receipt.result === 'passed', 'restoration_pass_not_confirmed');
-    await writePrivateJSON(join(output, 'result.json'), { ...intent, state: 'restored', completedAt: now(),
+    await writeEvidence(join(output, 'result.json'), { ...intent, state: 'restored', completedAt: now(),
       deployedVersion: after.version, release: restoredRelease, scansPaused: true, workerHardOff: true, measurementGate: 'not_evaluated' });
     return { ok: true, operation: 'restore_staging_artifact', scansPaused: true, workerHardOff: true, measurementGate: 'not_evaluated' };
   } catch (error) {

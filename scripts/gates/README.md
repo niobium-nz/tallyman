@@ -14,6 +14,31 @@ The result checks the actual staging Worker/Queue/D1 and exact Access policies a
 
 This is release/readiness **readback**, not activation permission: `activationReady=false` and `deployedAcceptance=not_evaluated` even on a successful command. Older, restored, unverified or expired-source releases do not qualify this first readback. Artifact metadata availability does not verify sealed artifact or receipt bytes, the inventory does not prove query plans or database integrity, and no current production runtime state is claimed. Unknown headroom and synthetic evidence can never qualify activation. Owner authentication, notification delivery, actual observed quiescence, trusted durable/private multiday evidence storage, original sealed artifact verification, complete current quota forecasts, fixture and retention execution, observed CPU samples and controlled Time Travel/rollback/no-replay proof still require the protected procedures below. They must not be inferred from this run.
 
+## Protected controller qualification and retained phase evidence
+
+After the reviewed current-main Release has completed normally in both
+separate environments, the manual [Protected staging controller
+qualification](../../.github/workflows/controller-qualification.yml) can
+qualify the native hosted runner event/step identity without Cloudflare,
+Access, provider or private-evidence credentials. It reads only the exact
+GitHub staging environment and current manual first-attempt metadata, requires
+the existing `unclaimed-v1` hold, and does not create or authorize any gate
+controller, alter the hold, or claim custody. See [controller provenance](CONTROLLER-PROVENANCE.md).
+
+The [held epoch contract](HELD-EPOCH-CONTRACT.md), [retained original
+custody](RETAINED-ORIGINAL-CUSTODY.md), [phase evidence writer](PHASE-EVIDENCE-WRITER.md),
+[retained phase evidence](RETAINED-PHASE-EVIDENCE.md), [capture seam](DURABLE-CAPTURE-SEAM.md), [pilot full-observation windows](PILOT-QUEUE-WINDOWS.md),
+[retention cleaned state](RETENTION-CLEANED-STATE.md) and [bookmark recovery
+contract](BOOKMARK-RECOVERY-CONTRACT.md) are independent, fail-closed source
+building blocks. They do not yet execute a held fixture epoch, complete the
+protected phase controller or replace actual owner-reviewed headroom,
+quiescence, native device or provider validation. In particular do not claim
+one-time original custody against an intermediate Release while the final
+phase controllers are still changing; only the final reviewed same-source
+Release can supply custody for the one-time resource-global epoch. No live
+fixture, recovery, paid provider calibration or launch follows merely from a
+successful read-only qualification or offline test.
+
 ## Required observations
 
 Record exact tested commit, sealed artifact digest, bundle/assets digest and actual deployed version readback. The CLI verifies all sealed build/migration bytes. Every sampled version must map to that same artifact; fixture binding changes may produce several versions.

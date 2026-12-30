@@ -8,7 +8,8 @@ import { RemoteOperations } from '../ops/control.mjs';
 import { loadManifests } from '../release/artifact.mjs';
 import { deploymentCredentials } from '../release/deploy.mjs';
 import { inspectStopOwnership } from './stop-ownership.mjs';
-import { gateError, privatePath, readPrivateJSON, writePrivateJSON } from './private-files.mjs';
+import { gateError, privatePath, readPrivateJSON } from './private-files.mjs';
+import { phaseJSONWriter } from './phase-evidence-writer.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const DISPATCH_CRON = '*/15 * * * *';
@@ -86,12 +87,13 @@ async function inspectSource(operator, activation, cohort) {
 }
 
 /** API injection is only for offline tests. The command installs the real adapter. */
-export async function stopFixtureRun({ activationFile, outputDir, manifestDir = join(root, 'infra/environments'),
+export async function stopFixtureRun({ activationFile, outputDir, phaseEvidenceWriter, manifestDir = join(root, 'infra/environments'),
   env = process.env, api, now = () => Math.floor(Date.now() / 1000) }) {
   const at = now(); check(integer(at), 'fixture_stop_invalid_clock');
   const activation = (await readPrivateJSON(activationFile, 65536)).value;
   const { state, peer } = await loadManifests(manifestDir, 'staging');
   const cohort = validateActivation(activation, state, at), credentials = deploymentCredentials(env);
+  const writeEvidence = phaseJSONWriter({writer:phaseEvidenceWriter,phase:activation.stage+'-stop',outputDir});
   api ??= new CloudflareAPI(credentials.token);
   const operator = new RemoteOperations({ api, accountId: credentials.accountId, manifest: state, now });
   const source = await inspectSource(operator, activation, cohort);
@@ -112,7 +114,7 @@ export async function stopFixtureRun({ activationFile, outputDir, manifestDir = 
     sourceVersion: activation.sourceVersion, artifactDigest: activation.artifactDigest, bytesDigest: activation.bytesDigest,
     until: activation.until, scanIds: cohort.scanIds, businessIds: cohort.businessIds, activationState: activation.state,
     auditId, quiescenceVerified: false, ownerReviewRequired: true };
-  await writePrivateJSON(join(output, 'intent.json'), intent);
+  await writeEvidence(join(output, 'intent.json'), intent);
   // Read-only identity checks are repeated immediately before the first mutation.
   check(same(source, await inspectSource(operator, activation, cohort)), 'fixture_stop_source_changed');
   check(same(ownership, await inspectStopOwnership({ ...ownershipArgs, at: now() })), 'fixture_stop_ownership_changed');
@@ -161,7 +163,7 @@ export async function stopFixtureRun({ activationFile, outputDir, manifestDir = 
     rows[0].disabled === cohort.businessIds.length && rows[0].details === details, 'fixture_stop_readback_failed');
   await inspectStopOwnership({ ...ownershipArgs, at: now(), baseline: ownership });
   check((await schedules(api, operator.worker)).length === 0, 'fixture_stop_cron_not_empty');
-  await writePrivateJSON(join(output, 'result.json'), { ...JSON.parse(details), completedAt: now() });
+  await writeEvidence(join(output, 'result.json'), { ...JSON.parse(details), completedAt: now() });
   return { ok: true, operation: 'stop_staging_fixtures', businessesDisabled: cohort.businessIds.length,
     scansPaused: true, workerHardOff: true, quiescenceVerified: false, ownerReviewRequired: true };
 }

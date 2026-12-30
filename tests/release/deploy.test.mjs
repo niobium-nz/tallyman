@@ -748,3 +748,11 @@ for(const boundary of [2,3,4])test('Queue pause drift across release boundary '+
   s.inspect=async(...args)=>({...await inspect(...args),queueDeliveryPaused:++reads===boundary?false:true});
   await assert.rejects(deployRelease(s),{code:'release_queue_pause_changed'});assert.equal(s.events.includes('deploy'),boundary===4);assert.equal(s.events.includes('smoke'),false);
 });
+
+test('durable restoration record callback cannot be attached to ordinary staging or production release',async t=>{
+ for(const environment of ['staging','production']){
+  const s=await setup(t,{environment});
+  await assert.rejects(deployRelease({...s,durableRestorationRecord:async()=>assert.fail('callback forbidden')}),{code:'invalid_durable_restoration_record_callback'});
+  assert.deepEqual(s.events,[]);
+ }
+});

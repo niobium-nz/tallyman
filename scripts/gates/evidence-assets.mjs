@@ -9,7 +9,7 @@ const CDN = 'https://release-assets.githubusercontent.com';
 const TYPE = 'application/octet-stream';
 const META_LIMIT = 1024 * 1024;
 const MiB = 1024 * 1024;
-export const LARGE_LIMITS = Object.freeze({ archive: 100 * MiB, telemetry: 32 * MiB, proof: 2 * MiB });
+export const LARGE_LIMITS = Object.freeze({ archive: 100 * MiB, telemetry: 32 * MiB, record: 8 * MiB, proof: 2 * MiB });
 const SHA = /^[a-f0-9]{40}$(?![\s\S])/;
 const DIGEST = /^[a-f0-9]{64}$(?![\s\S])/;
 const positiveId = value => Number.isSafeInteger(value) && value > 0;
@@ -31,6 +31,7 @@ function assetName(scope, kind, key) {
   }
   if (kind === 'archive' && key === null) return 'sealed-release.bin';
   if (kind === 'telemetry' && validDigest(key)) return `telemetry-${key}.bin`;
+  if (kind === 'record' && validDigest(key)) return `evidence-record-${key}.bin`;
   gateError('asset_name_invalid');
 }
 function matchesIdentity(observed, expected) {
@@ -71,7 +72,7 @@ function checkAsset(value, expected, receipt) {
 function checkAssetReceipt(scope, kind, key, receipt) {
   checkReleaseReceipt(scope, receipt);
   fail(receipt.name === assetName(scope, kind, key) && positiveId(receipt.assetId) &&
-    validDigest(receipt.sha256) && (kind !== 'telemetry' || receipt.sha256 === key) &&
+    validDigest(receipt.sha256) && (!['telemetry', 'record'].includes(kind) || receipt.sha256 === key) &&
     Number.isSafeInteger(receipt.size) && receipt.size > 0 && receipt.size <= LARGE_LIMITS[kind],
     'asset_receipt_invalid');
 }
@@ -264,7 +265,7 @@ export function createLargeEvidenceStore({ token, fetcher = fetch, expectedIdent
       fail(Buffer.isBuffer(input) && input.length > 0 && input.length <= LARGE_LIMITS[kind], 'asset_size_invalid');
       const bytes = Buffer.from(input);
       const expected = { ...receipt, name, size: bytes.length, sha256: hash(bytes) };
-      fail(kind !== 'telemetry' || expected.sha256 === key, 'asset_input_digest_mismatch');
+      fail(!['telemetry', 'record'].includes(kind) || expected.sha256 === key, 'asset_input_digest_mismatch');
       await release(scope, receipt);
       await verifyMainNoWorkflows(receipt);
       fail(!(await assets(receipt)).some(item => item.name === name), 'asset_already_exists');

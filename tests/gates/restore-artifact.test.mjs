@@ -1,4 +1,6 @@
 import { test } from 'node:test';
+import { createHash } from 'node:crypto';
+import { createPhaseEvidenceWriter } from '../../scripts/gates/phase-evidence-writer.mjs';
 import assert from 'node:assert/strict';
 import { readFile, writeFile, mkdir, chmod, stat } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -230,4 +232,67 @@ test('held or closed legacy local restoration refuses before any deployment or p
     assert.equal(s.restore.cliCalls,0);
     await assert.rejects(stat(join(s.restoreOptions.outputDir,'intent.json')));
   }
+});
+
+async function restorationWriter(s,{phase='pilot-restore',failAt}={}){
+ const directory=s.restoreOptions.outputDir;await mkdir(directory,{mode:0o700});
+ const hash=b=>createHash('sha256').update(b).digest('hex'),blob=b=>createHash('sha1').update('blob '+b.length+'\0').update(b).digest('hex');
+ const targetDigest='a'.repeat(64),scope='cohort-'+targetDigest.slice(0,32),repositoryId=60,ownerId=61,files=new Map(),events=[];
+ const original=JSON.parse(s.originalRaw);
+ const context={targetDigest,epochClaimDigest:'b'.repeat(64),custodyResultDigest:'c'.repeat(64),
+   original:{commit:original.commit,runId:original.runId,runAttempt:original.runAttempt,artifactDigest:original.artifactDigest,bytesDigest:s.release.bytesDigest,versionId:original.deployedVersion,recordDigest:hash(s.originalRaw)},
+   controller:{commit:original.commit,runId:'999999',runAttempt:'1',repositoryId:55},predecessorReceiptDigest:'d'.repeat(64),phase,repositoryId,ownerId};
+ const release={repositoryId,ownerId,tag:'tallyman-evidence-v1-'+scope,releaseId:91,targetCommit:'1'.repeat(40)};
+ const writer=await createPhaseEvidenceWriter({context,localRoot:directory,release,verifyContext:async()=>structuredClone(context),small:{
+  requireAbsent:async(sc,n)=>{assert.equal(sc,scope);assert.ok(!files.has(n));},
+  put:async(sc,n,b)=>{assert.equal(sc,scope);assert.ok(!files.has(n));events.push(n);files.set(n,Buffer.from(b));
+    if(/\/deployment-(preparing|prepared|deployed|passed|failed)\.json$/.test(n)){
+      const record=JSON.parse(b),prior=await json(join(directory,'deployment.json')).catch(e=>{assert.equal(e.code,'ENOENT');return null;});
+      if(record.state==='preparing'){assert.equal(prior,null);assert.equal(s.db.prepare('SELECT COUNT(*) AS n FROM audit_events WHERE id=?').get(s.originalId+'-restore-between-cohorts').n,0);}
+      else assert.notEqual(prior?.state,record.state);
+      if(failAt===record.state)throw Error('fictional lost private append response');
+    }
+    return {repositoryId,ownerId,path:'gate-evidence/v1/'+scope+'/'+n,branch:'main',commit:'2'.repeat(40),blobSha:blob(b),sha256:hash(b),size:b.length};},
+  get:async(sc,n)=>{assert.equal(sc,scope);return Buffer.from(files.get(n));}},
+  large:{put:async()=>assert.fail('unexpected large'),get:async()=>assert.fail('unexpected large')}});
+ await writer.begin();return {writer,files,events};
+}
+test('actual fictional restore durably appends every deployment state before mutable local and exact effects',async t=>{
+ const s=await setup(t),f=await restorationWriter(s),orig=s.restoreOptions.cli;
+ s.restoreOptions.cli=async args=>{
+   assert.ok(f.files.has('phases/pilot-restore/deployment-preparing.json'));
+   assert.ok(f.files.has('phases/pilot-restore/deployment-prepared.json'));
+   assert.ok(f.files.has('phases/pilot-restore/slot-deployment-prepared.json'));
+   assert.ok(!f.files.has('phases/pilot-restore/deployment-deployed.json'));
+   return orig(args);
+ };
+ const smoke=s.restoreOptions.smoke;s.restoreOptions.smoke=async args=>{
+  assert.ok(f.files.has('phases/pilot-restore/slot-deployment-deployed.json'));assert.ok(!f.files.has('phases/pilot-restore/deployment-passed.json'));return smoke(args);
+ };
+ await restoreArtifact({...s.restoreOptions,phaseEvidenceWriter:f.writer});await f.writer.finish();
+ const states=['preparing','prepared','deployed','passed'];
+ assert.deepEqual(f.events.filter(n=>/\/deployment-.*\.json$/.test(n)).map(n=>JSON.parse(f.files.get(n)).state),states);
+ assert.deepEqual(f.files.get('phases/pilot-restore/deployment-passed.json'),await readFile(join(s.restoreOptions.outputDir,'deployment.json')));
+ assert.ok(f.files.has('phases/pilot-restore/phase-result.json'));assert.equal(s.restore.cliCalls,1);assert.equal(s.restore.smokeCalls,1);paused(s);
+});
+for(const [state,cliCount,smokeCount] of [['preparing',0,0],['prepared',0,0],['deployed',1,0],['passed',1,1]])test('ambiguous durable restoration '+state+' append stops subsequent effect without replay',async t=>{
+ const s=await setup(t),f=await restorationWriter(s,{failAt:state});
+ await assert.rejects(restoreArtifact({...s.restoreOptions,phaseEvidenceWriter:f.writer}),/fictional lost private append response/);
+ assert.equal(s.restore.cliCalls,cliCount);assert.equal(s.restore.smokeCalls,smokeCount);assert.ok(!f.files.has('phases/pilot-restore/deployment-failed.json'));
+ assert.ok(!f.files.has('phases/pilot-restore/result.json'));await assert.rejects(f.writer.finish());paused(s);
+ if(state==='preparing')assert.equal(s.db.prepare('SELECT COUNT(*) AS n FROM audit_events WHERE id=?').get(s.originalId+'-restore-between-cohorts').n,0);
+ else assert.notEqual((await json(join(s.restoreOptions.outputDir,'deployment.json'))).state,state);
+});
+test('actual fictional smoke failure appends terminal failed deployment diagnostic, not phase result',async t=>{
+ const s=await setup(t),f=await restorationWriter(s);s.restore.mode='smoke-failed';
+ await assert.rejects(restoreArtifact({...s.restoreOptions,phaseEvidenceWriter:f.writer}));assert.ok(f.files.has('phases/pilot-restore/deployment-failed.json'));
+ assert.ok(!f.files.has('phases/pilot-restore/result.json'));await assert.rejects(f.writer.finish());assert.equal(s.restore.cliCalls,1);paused(s);
+});
+test('wrong branded restoration phase and held external metadata both refuse before deployment',async t=>{
+ const s=await setup(t),f=await restorationWriter(s,{phase:'oversized-restore'});
+ await assert.rejects(restoreArtifact({...s.restoreOptions,phaseEvidenceWriter:f.writer}),{code:'phase_evidence_writer_binding_invalid'});
+ assert.equal(s.restore.cliCalls,0);
+ const g=await setup(t),v=await restorationWriter(g);
+ await assert.rejects(restoreArtifact({...g.restoreOptions,phaseEvidenceWriter:v.writer,env:{...g.restoreOptions.env,TALLYMAN_STAGING_GATE_HOLD:'held-v1'}}),{code:'epoch_held'});
+ assert.equal(g.restore.cliCalls,0);assert.equal(v.files.size,1);
 });

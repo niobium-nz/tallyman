@@ -15,7 +15,8 @@ import { configureFixtureProfile } from './profile.mjs';
 import { inspectFixtureQueue } from './queue-control.mjs';
 import { resolveFixtureRelease } from './release-record.mjs';
 import { validateHeadroom } from './start.mjs';
-import { gateError, privatePath, readPrivateJSON, writePrivateJSON } from './private-files.mjs';
+import { gateError, privatePath, readPrivateJSON } from './private-files.mjs';
+import { phaseJSONWriter } from './phase-evidence-writer.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const check = (value, code) => { if (!value) gateError(code); };
@@ -90,7 +91,7 @@ async function verifyClaims(operator, prepared, batch, claims) {
 }
 
 /** Injection points are for offline tests. The returned receipt and persisted result are private. */
-export async function prepareClaims({ preparedFile, artifactDir, headroomFile, until, outputDir, quiescenceVerified, headroomReviewed,
+export async function prepareClaims({ preparedFile, artifactDir, headroomFile, until, outputDir, quiescenceVerified, headroomReviewed, phaseEvidenceWriter,
   manifestDir = join(root, 'infra/environments'), lockfile = join(root, 'package-lock.json'), env = process.env, api,
   now = () => Math.floor(Date.now() / 1000) }) {
   check(quiescenceVerified === true && headroomReviewed === true, 'claims_owner_review_required');
@@ -99,6 +100,7 @@ export async function prepareClaims({ preparedFile, artifactDir, headroomFile, u
   const createdAt = now(), prepared = (await readPrivateJSON(preparedFile, 65536)).value;
   const canonical = await prepareFixtureControl({ prepared, now: createdAt, until, cpuSnapshot: null });
   check(canonical.request.stage === 'oversized' && canonical.batch.expected.jobs === 100, 'claims_require_oversized');
+  const writeEvidence = phaseJSONWriter({writer:phaseEvidenceWriter,phase:'oversized-claims',outputDir});
   const headroom = validateHeadroom((await readPrivateJSON(headroomFile, 32768)).value, createdAt * 1000, 100);
   const artifact = await verifyArtifact({ artifactDir, context: prepared.request.release, lockfile });
   check(artifact.artifactDigest === prepared.artifactDigest && artifact.bytesDigest === prepared.bytesDigest, 'claims_artifact_mismatch');
@@ -116,20 +118,20 @@ export async function prepareClaims({ preparedFile, artifactDir, headroomFile, u
   const intent = { schemaVersion: 1, operation: 'prepare_staging_claims', state: 'intent', createdAt,
     prepared, artifactDigest: artifact.artifactDigest, bytesDigest: artifact.bytesDigest,
     queueSnapshot: before.queueSnapshot, until, quiescenceVerified: true, headroomReviewed: true, headroom };
-  await writePrivateJSON(join(output, 'intent.json'), intent);
+  await writeEvidence(join(output, 'intent.json'), intent);
   try {
     const confirmed = await pausedSnapshot(context, prepared.request.release.versionId);
     unchangedControls(before, confirmed);
     validateHeadroom(headroom, now() * 1000, 100);
     const profile = await configureFixtureProfile({ api, accountId, state, peer, prepared, ownerEmail, clientId, until,
       quiescenceVerified: true, now,
-      recordIntent: value => writePrivateJSON(join(output, 'profile-intent.json'), value),
-      recordResult: value => writePrivateJSON(join(output, 'profile-result.json'), value) });
+      recordIntent: value => writeEvidence(join(output, 'profile-intent.json'), value),
+      recordResult: value => writeEvidence(join(output, 'profile-result.json'), value) });
     unchangedControls(before, await pausedSnapshot(context, profile.afterVersion, profile));
     validateHeadroom(headroom, now() * 1000, 100);
     // Generate tokens and the real claim time exactly once, after the untouched-job profile guard.
     const claims = await buildFixtureClaims({ prepared, now: now(), until, cpuSnapshot: before.cpuSnapshot });
-    await writePrivateJSON(join(output, 'claim-intent.json'), { schemaVersion: 1, operation: 'prepare_staging_claims', state: 'claim_intent',
+    await writeEvidence(join(output, 'claim-intent.json'), { schemaVersion: 1, operation: 'prepare_staging_claims', state: 'claim_intent',
       createdAt: claims.claimReceipt.claimedAt, target: prepared.target, artifactDigest: artifact.artifactDigest,
       bytesDigest: artifact.bytesDigest, profileVersion: profile.afterVersion, claimReceipt: claims.claimReceipt });
     const dispatchAt = now();
@@ -146,7 +148,7 @@ export async function prepareClaims({ preparedFile, artifactDir, headroomFile, u
     const result = { schemaVersion: 1, operation: 'prepare_staging_claims', state: 'claims_prepared', createdAt, completedAt,
       prepared, profile, claimReceipt: claims.claimReceipt, queueSnapshot: before.queueSnapshot,
       artifactDigest: artifact.artifactDigest, bytesDigest: artifact.bytesDigest, scansPaused: true, workerHardOff: true };
-    await writePrivateJSON(join(output, 'result.json'), result);
+    await writeEvidence(join(output, 'result.json'), result);
     return result;
   } catch (error) {
     try { await operator.pause('staging_fixture_claim_preparation_failed'); }

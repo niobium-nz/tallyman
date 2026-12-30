@@ -14,7 +14,8 @@ import { validateRetentionRequest, inspectRetentionJobs, retentionSourceCpuGuard
 import { resolveFixtureRelease } from './release-record.mjs';
 import { inspectFixtureQueue } from './queue-control.mjs';
 import { validateHeadroom } from './start.mjs';
-import { gateError, privatePath, readPrivateJSON, writePrivateJSON } from './private-files.mjs';
+import { gateError, privatePath, readPrivateJSON } from './private-files.mjs';
+import { phaseJSONWriter } from './phase-evidence-writer.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const check = (value, code) => { if (!value) gateError(code); };
@@ -92,7 +93,7 @@ async function privateOutput(outputDir) {
 }
 
 /** Returns a private receipt. API/clock injection is only for offline tests. */
-export async function prepareRetention({ requestFile, artifactDir, headroomFile, budgetMonth, outputDir, quiescenceVerified,
+export async function prepareRetention({ requestFile, artifactDir, headroomFile, budgetMonth, outputDir, phaseEvidenceWriter, quiescenceVerified,
   headroomReviewed, manifestDir = join(root, 'infra/environments'), lockfile = join(root, 'package-lock.json'),
   env = process.env, api, now = () => Math.floor(Date.now() / 1000) }) {
   check(quiescenceVerified === true && headroomReviewed === true, 'retention_owner_review_required');
@@ -119,7 +120,8 @@ export async function prepareRetention({ requestFile, artifactDir, headroomFile,
   const before = await inspectTarget(context), budget = await inspectBudget(operator, budgetMonth, batch.expected.reservedMicrousd);
   retentionSourceCpuGuard({ source: before.source, cpuSnapshot: before.cpuSnapshot, prepared, now: now() });
   const output = await privateOutput(outputDir);
-  await writePrivateJSON(join(output, 'intent.json'), { ...prepared, state: 'intent', quiescenceVerified: true, headroomReviewed: true,
+  const writeEvidence = phaseJSONWriter({writer:phaseEvidenceWriter,phase:'retention-prepare',outputDir});
+  await writeEvidence(join(output, 'intent.json'), { ...prepared, state: 'intent', quiescenceVerified: true, headroomReviewed: true,
     headroom, budget: budget.value, queueSnapshot: before.queue });
   try {
     check(same(before, await inspectTarget(context)), 'retention_target_changed');
@@ -135,7 +137,7 @@ export async function prepareRetention({ requestFile, artifactDir, headroomFile,
     check(integer(completedAt) && completedAt >= createdAt && retentionFixtureTiming(completedAt).budgetMonth === budgetMonth,
       'retention_import_clock_changed');
     const result = { ...prepared, completedAt };
-    await writePrivateJSON(join(output, 'result.json'), result);
+    await writeEvidence(join(output, 'result.json'), result);
     return result;
   } catch (error) {
     try { await operator.pause('staging_retention_preparation_failed'); }

@@ -150,16 +150,19 @@ documented channel is independently qualified.
 ## Planned large evidence size and future cross-run receipt
 
 Per-object limits: exact original sealed archive bytes <=100 MiB,
-exact telemetry or diagnostic proof bytes <=32 MiB, isolated fictional
-proof <=2 MiB. No compression/reseal/reconstruction of original release
+exact telemetry or diagnostic proof bytes <=32 MiB, bounded non-telemetry
+private record bytes <=8 MiB, isolated fictional proof <=2 MiB. No compression/reseal/reconstruction of original release
 bytes, no truncation or fabricated CPU/usage evidence, no unbounded Git
 history sharding. The application runner must still validate the original
 sealed archive manifest, file count, per-file size, and archive/path
 safety before restore; a raw transport checksum is not artifact acceptance.
 The original gate's telemetry capture/diagnostic bounds, timing and hash
-checks remain unchanged. Cohort release receives only the fixed
-`sealed-release.bin` and exact digest-addressed
-`telemetry-<sha256>.bin` names. Actual byte totals, available private
+checks remain unchanged. A cohort release admits only the fixed `sealed-release.bin`, exact
+digest-addressed `telemetry-<sha256>.bin`, and explicit non-telemetry
+`evidence-record-<sha256>.bin` names. The record kind retains exact original
+bytes with its own 8 MiB cap, never labels an operational receipt as
+telemetry, and cannot be used in the isolated fictional proof namespace.
+No phase runner invokes it in this source-only extension. Actual byte totals, available private
 storage, minimum token lifetime, API limits, exact archive format and
 all private evidence inventory remain to qualify before executing the
 multi-day gate.

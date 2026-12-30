@@ -237,3 +237,120 @@ export async function inspectRetentionJobs({ operator, prepared, batch, phase, n
     guard: { sql: `SELECT CASE WHEN (${query.sql}) IS ? THEN 1 ELSE json_extract('retention_state_changed','$') END AS guarded`,
       params: [...query.params, raw] } };
 }
+
+// Final post-operations retention state is deliberately not the terminal
+// pre-operations state. No mutation, provenance brand or gate approval here.
+const CLEAN_MAX_ROWS=1000, CLEAN_MAX_BYTES=1024*1024;
+const cleanFields={
+  priorJobs:{table:'jobs',where:'scan_id NOT IN(SELECT value FROM wanted_scans)',order:'id'},
+  priorSummaries:{table:'scan_summaries',where:'scan_id NOT IN(SELECT value FROM wanted_scans)',order:'scan_id,keyword_id'},
+  recoveryEvidence:{table:'recovery_evidence',order:'recovery_id,job_id'},
+  recoverySlots:{table:'recovery_slots',order:'business_id,schedule_slot'},
+  recoveryReservations:{table:'recovery_reservations',order:'recovery_id,kind,group_key'}
+};
+// Explicit full row column inventory from the committed migrations. No caller
+// selects table names, SQL or columns. Count and limited array are one SELECT.
+const cleanColumns={
+  priorJobs:columns.jobs,priorSummaries:columns.summaries,
+  recoveryEvidence:['recovery_id','job_id','scan_id','prior_state','started_at','provider_task_id','review_state'],
+  recoverySlots:['business_id','schedule_slot','recovery_id'],
+  recoveryReservations:['recovery_id','kind','group_key','amount_microusd','captured_at']
+};
+function cleanPreservationQuery(batch){
+  const queries={};
+  for(const [key,{table,where,order}] of Object.entries(cleanFields)){
+    queries[key]=rows(table,cleanColumns[key],where,order);
+    queries[key+'Count']=`(SELECT COUNT(*) FROM ${table}${where?' WHERE '+where:''})`;
+  }
+  return {sql:`WITH wanted_scans AS(SELECT value FROM json_each(?)) SELECT json_object(${Object.entries(queries).map(([key,query])=>`'${key}',${query}`).join(',')}) AS snapshot`,
+    params:[JSON.stringify(batch.scanIds)]};
+}
+async function strictSelect(read,query){
+  check(typeof read==='function','retention_cleaned_read_unavailable');
+  let result;try{result=await read(query.sql,[...query.params]);}catch{gateError('retention_cleaned_read_unavailable');}
+  check(result?.success===true&&result.truncated!==true&&result.result_info?.truncated!==true&&(!Object.hasOwn(result,'errors')||(Array.isArray(result.errors)&&result.errors.length===0))&&
+    Array.isArray(result.result)&&result.result.length===1&&result.result[0]?.success===true&&result.result[0].truncated!==true&&result.result[0].meta?.truncated!==true&&Array.isArray(result.result[0].results)&&
+    result.result[0].results.length===1,'retention_cleaned_read_unavailable');
+  return result.result[0].results[0];
+}
+async function strictSnapshot(read,query){
+  const result=await strictSelect(read,query);
+  check(exact(result,['snapshot'])&&typeof result.snapshot==='string'&&Buffer.byteLength(result.snapshot)<=CLEAN_MAX_BYTES,'retention_cleaned_read_unavailable');
+  let value;try{value=JSON.parse(result.snapshot);}catch{gateError('retention_cleaned_read_unavailable');}
+  check(value&&typeof value==='object'&&!Array.isArray(value)&&Object.values(value).every(v=>!Array.isArray(v)||v.length<=CLEAN_MAX_ROWS),
+    'retention_cleaned_snapshot_limit');
+  return value;
+}
+function validatePreservation(value){
+  const keys=Object.keys(cleanFields);
+  check(exact(value,keys.flatMap(k=>[k,k+'Count'])),'retention_cleaned_preservation_invalid');
+  for(const k of keys){
+    check(Array.isArray(value[k])&&integer(value[k+'Count'])&&value[k+'Count']===value[k].length&&value[k].length<=CLEAN_MAX_ROWS&&
+      value[k].every(row=>exact(row,cleanColumns[k])),'retention_cleaned_preservation_invalid');
+  }
+  return value;
+}
+async function verifiedTerminal(prepared,batch,terminalSnapshot,now){
+  // Re-run the existing canonical terminal validator against the independently
+  // retained exact snapshot only; this is pure data validation, not a live read
+  // or evidence of provenance. No missing fields can be substituted.
+  check(terminalSnapshot&&typeof terminalSnapshot==='object'&&Buffer.byteLength(JSON.stringify(terminalSnapshot))<=512000,
+    'retention_cleaned_terminal_invalid');
+  const terminal=await inspectRetentionJobs({operator:{query:async()=>[{snapshot:JSON.stringify(terminalSnapshot)}]},prepared,batch,phase:'terminal',now});
+  check(terminal.snapshot.jobs.length===50&&terminal.snapshot.summaries.length===50&&
+    terminal.snapshot.scans.length===5&&terminal.snapshot.scans.every(s=>s.reserved_microusd===25000)&&
+    terminal.snapshot.jobs.every(j=>j.paid_attempts===0),'retention_cleaned_terminal_invalid');
+  return terminal.snapshot;
+}
+async function sourceRead(read,source,snapshot,prepared,now){
+  const guard=retentionSourceCpuGuard({source,cpuSnapshot:snapshot.cpuRaw,prepared,now});
+  const result=await strictSelect(read,guard);
+  check(exact(result,['guarded'])&&result.guarded===1,'retention_cleaned_source_changed');
+}
+/** Future retention operations-start must retain this bounded snapshot before
+ * any operations effect, alongside the exact terminal state/private receipt.
+ * The caller must independently verify provenance and native phase success. */
+export async function captureRetentionPreservation({read,prepared,batch,terminalSnapshot,source,now}){
+  const terminal=await verifiedTerminal(prepared,batch,terminalSnapshot,now);
+  const current=await strictSnapshot(read,snapshotQuery(batch));
+  same(current,terminal,'retention_cleaned_terminal_changed');
+  await sourceRead(read,source,current,prepared,now);
+  const preservation=validatePreservation(await strictSnapshot(read,cleanPreservationQuery(batch)));
+  same(await strictSnapshot(read,snapshotQuery(batch)),terminal,'retention_cleaned_terminal_changed');
+  same(validatePreservation(await strictSnapshot(read,cleanPreservationQuery(batch))),preservation,'retention_cleaned_preservation_changed');
+  await sourceRead(read,source,terminal,prepared,now);
+  return {schemaVersion:1,preparedApprovalId:prepared.approvalId,source:{recordId:source.recordId,recordRaw:source.recordRaw,originalId:source.originalId,originalRaw:source.originalRaw},preservation};
+}
+/** Final read-only assertion. A successful result is only cleaned-state
+ * evidence, not a proof of quiescence, telemetry counts, native provenance,
+ * actual restore approval, or owner authorization. */
+export async function verifyRetentionCleaned({read,prepared,batch,terminalSnapshot,preservationReceipt,source,now}){
+  const terminal=await verifiedTerminal(prepared,batch,terminalSnapshot,now);
+  check(exact(preservationReceipt,['schemaVersion','preparedApprovalId','source','preservation'])&&preservationReceipt.schemaVersion===1&&
+    preservationReceipt.preparedApprovalId===prepared.approvalId,'retention_cleaned_preservation_invalid');
+  same(preservationReceipt.source,{recordId:source.recordId,recordRaw:source.recordRaw,originalId:source.originalId,originalRaw:source.originalRaw},'retention_cleaned_source_changed');
+  const expectedPreservation=validatePreservation(preservationReceipt.preservation);
+  async function observe(){
+    const current=await strictSnapshot(read,snapshotQuery(batch));
+    check(exact(current,Object.keys(terminal)),'retention_cleaned_snapshot_invalid');
+    // The complete target arrays must be empty: not merely absence of a
+    // sampled list of 50 known IDs. All non-cohort rows are checked separately.
+    check(Array.isArray(current.jobs)&&current.jobs.length===0&&Array.isArray(current.summaries)&&current.summaries.length===0,'retention_cleaned_rows_remain');
+    check(current.control.length===1&&current.control[0].id===1&&current.control[0].scans_paused===1&&
+      integer(current.control[0].updated_at)&&current.control[0].updated_at>=terminal.control[0].updated_at,'retention_cleaned_controls_changed');
+    for(const key of Object.keys(terminal)){
+      // Stop may update pause reason/time, and operations may update reviewed
+      // CPU observation. Other target/ledger/recovery/audit data is exact.
+      if(!['jobs','summaries','control','cpuRaw'].includes(key))same(current[key],terminal[key],'retention_cleaned_preservation_changed');
+    }
+    validateBudgets(current);reviewedCpu(current.cpuRaw,prepared.target,now);
+    await sourceRead(read,source,current,prepared,now);
+    const preservation=validatePreservation(await strictSnapshot(read,cleanPreservationQuery(batch)));
+    same(preservation,expectedPreservation,'retention_cleaned_preservation_changed');
+    return {current,preservation};
+  }
+  const first=await observe(),second=await observe();
+  same(second,first,'retention_cleaned_snapshot_changed');
+  return Object.freeze({state:'cleaned_verified',deletedCohortJobs:50,deletedCohortSummaries:50,retainedCohortScans:5,
+    retainedReservationMicrousd:125000,quiescence:'not_evaluated',measurementGate:'not_evaluated'});
+}

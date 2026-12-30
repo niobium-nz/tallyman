@@ -9,7 +9,8 @@ import { deploymentCredentials, inspectDeployment } from '../release/deploy.mjs'
 import { RemoteOperations } from '../ops/control.mjs';
 import { buildFixtureBatch } from './fixture.mjs';
 import { resolveFixtureRelease } from './release-record.mjs';
-import { gateError, privatePath, readPrivateJSON, writePrivateJSON } from './private-files.mjs';
+import { gateError, privatePath, readPrivateJSON } from './private-files.mjs';
+import { phaseJSONWriter } from './phase-evidence-writer.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const check = (condition, code) => { if (!condition) gateError(code); };
@@ -104,9 +105,10 @@ async function verifyPrepared(operator, batch, request) {
 }
 
 /** The API injection is for offline tests; the command always installs CloudflareAPI. */
-export async function prepareFixtures({ requestFile, artifactDir, outputDir, manifestDir = join(root, 'infra/environments'),
+export async function prepareFixtures({ requestFile, artifactDir, outputDir, phaseEvidenceWriter, manifestDir = join(root, 'infra/environments'),
   lockfile = join(root, 'package-lock.json'), env = process.env, api, now = () => Math.floor(Date.now() / 1000) }) {
   const request = validateRequest((await readPrivateJSON(requestFile, 8192)).value);
+  const writeEvidence = phaseJSONWriter({writer:phaseEvidenceWriter,phase:request.stage+'-prepare',outputDir});
   const credentials = deploymentCredentials(env), clientId = env.ACCESS_SERVICE_TOKEN_ID?.trim();
   check(clientId, 'missing_fixture_access_identity');
   const release = await verifyArtifact({ artifactDir, lockfile, context: request.release });
@@ -133,14 +135,14 @@ export async function prepareFixtures({ requestFile, artifactDir, outputDir, man
     target: { environment: 'staging', workerName: state.workerName, databaseId: state.database.id, queueId: state.queue.id },
     artifactDigest: release.artifactDigest, bytesDigest: release.bytesDigest, expected: batch.expected,
     scanIds: batch.scanIds, configIds: batch.configIds, businessIds: batch.businessIds, approvalId: batch.approvalId };
-  await writePrivateJSON(join(output, 'intent.json'), intent);
+  await writeEvidence(join(output, 'intent.json'), intent);
   check(same(before, await inspectTarget(target)), 'fixture_target_changed');
   // One call only. A timeout or ambiguous response must be reviewed using the retained intent; never replay.
   await operator.batch(batch.statements);
   await verifyPrepared(operator, batch, request);
   check(same(before, await inspectTarget(target, batch.expected.jobs)), 'fixture_target_changed');
   const result = { ...intent, state: 'prepared', completedAt: now(), scansPaused: true, workerHardOff: true };
-  await writePrivateJSON(join(output, 'result.json'), result);
+  await writeEvidence(join(output, 'result.json'), result);
   return { ok: true, operation: 'prepare_staging_fixtures', scans: batch.expected.scanCount, jobs: batch.expected.jobs,
     scansPaused: true, workerHardOff: true };
 }
