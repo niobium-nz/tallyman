@@ -410,4 +410,4 @@ retrieval evidence and must never qualify cold-auth acceptance.
 Production/local and injected test keys do not use this instrumentation.
 Unauthenticated requests still do not emit workload observations or change
 responses. Genuine cold-start evidence and deployed workload acceptance
-remain separate.
+remain separate. The separate [private Fetch workload proof](FETCH-WORKLOAD-PROOF.md) re-derives categorical observations from all captured native invocations, without establishing actual provenance or accepting a scenario. Grid and history candidates are distinct.
