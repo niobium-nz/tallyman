@@ -10,7 +10,7 @@ const copy = value => structuredClone(value);
 
 class SyntheticAPI {
   constructor() {
-    this.calls = []; this.subscriptions = []; this.databases = []; this.queues = []; this.scripts = [];
+    this.calls = []; this.subscriptions = [{ state: 'Provisioned', price: 0, rate_plan: { id: 'teams_free' } }]; this.databases = []; this.queues = []; this.scripts = [];
     this.domains = []; this.apps = []; this.idps = []; this.users = []; this.records = []; this.routes = []; this.org = null; this.serviceTokens = [];
     this.settings = {}; this.subdomains = {}; this.policies = {}; this.consumers = {}; this.schedules = {};
   }
@@ -38,7 +38,6 @@ class SyntheticAPI {
   async write(method, path, body) {
     const p = path.slice(prefix.length); this.calls.push({ method, path: p, body });
     const next = (kind, count) => `${kind}-id-${String(count + 1).padStart(8, '0')}`;
-    if (p === '/subscriptions') { assert.deepEqual(body, { rate_plan: { id: 'teams_free' } }); this.subscriptions.push({ ...copy(body), price: 0, state: 'active' }); return {}; }
     if (p === '/access/organizations') { this.org = { auth_domain: 'synthetic.cloudflareaccess.com', ...body }; return copy(this.org); }
     if (p === '/access/identity_providers') { const value = { ...body, id: next('idp', this.idps.length) }; this.idps.push(value); return copy(value); }
     if (p === '/access/apps' && method === 'POST') { const value = { ...body, id: next('app', this.apps.length), aud: next('audience', this.apps.length) }; this.apps.push(value); return copy(value); }
@@ -91,7 +90,7 @@ test('requires explicit environment/mode and exactly one private identity', () =
 test('plan inventories and reports without any write or manifest checkpoint', async () => {
   const { api, state, checkpoints, run } = await fixture(); const before = copy(state);
   const report = await run('plan');
-  assert.ok(report.actions.includes('enroll Free Access'));
+  assert.ok(!report.actions.includes('enroll Free Access'));
   assert.ok(report.actions.includes('create paused denying Worker'));
   assert.equal(api.calls.length, 0); assert.equal(checkpoints.length, 0); assert.deepEqual(state, before);
   assert.ok(!JSON.stringify(report).includes(config.email)); assert.ok(!JSON.stringify(report).includes(config.accountId));
@@ -135,8 +134,8 @@ test('unowned database, DNS, domain or overlapping Access app stops before all w
 
 test('paid plans and exhausted free capacity stop before mutation', async () => {
   for (const alter of [
-    api => api.subscriptions.push({ rate_plan: { id: 'workers_paid', public_name: 'Workers Paid' }, price: 5 }),
-    api => api.subscriptions.push({ rate_plan: { id: 'teams_standard' }, price: 7 }),
+    api => api.subscriptions.push({ state: 'Paid', rate_plan: { id: 'workers_paid', public_name: 'Workers Paid' }, price: 5 }),
+    api => api.subscriptions.push({ state: 'Paid', rate_plan: { id: 'teams_standard' }, price: 7 }),
     api => { api.databases = Array.from({ length: 10 }, (_, i) => ({ name: `other-${i}`, uuid: `database-other-${i}`, file_size: 0 })); },
     api => { api.org = { auth_domain: 'synthetic.cloudflareaccess.com' }; api.users = Array.from({ length: 50 }, (_, i) => ({ email: `person${i}@example.test`, access_seat: true })); },
   ]) { const f = await fixture(); alter(f.api); await assert.rejects(f.run(), e => ['paid_plan', 'capacity'].includes(e.code)); assert.equal(f.api.calls.length, 0); }
@@ -321,4 +320,30 @@ test('unpaginated Workers inventories are fetched once even when they exceed 50 
     return new Response(JSON.stringify({ success: true, result: items }));
   });
   assert.deepEqual(await api.list(`${prefix}/workers/scripts`), items); assert.equal(calls, 1);
+});
+
+test('plan and apply require verified Free Access before later inventory, writes or checkpoints', async () => {
+  for (const mode of ['plan', 'apply']) {
+    for (const [rows, code] of [
+      [[], 'access_enrollment_required'],
+      [[{ state: 'Cancelled', price: 0, rate_plan: { id: 'teams_free' } }], 'access_enrollment_required'],
+      [[{ state: 'Failed', price: 0, rate_plan: { id: 'teams_free' } }], 'free_plan_unverified'],
+      [[{ state: 'Paid', rate_plan: { id: 'teams_free' } }], 'free_plan_unverified'],
+    ]) {
+      const f = await fixture(); f.api.subscriptions = rows;
+      f.api.org = { auth_domain: 'synthetic.cloudflareaccess.com' };
+      f.api.list = () => assert.fail('must stop before resource inventory');
+      await assert.rejects(f.run(mode), { code });
+      assert.equal(f.api.calls.length, 0); assert.equal(f.checkpoints.length, 0);
+    }
+  }
+});
+
+test('a subscription result must not be a single page of a larger inventory', async () => {
+  const get = info => new CloudflareAPI(config.token, async () => new Response(JSON.stringify({
+    success: true, result: [{ state: 'Provisioned', price: 0, rate_plan: { id: 'teams_free' } }], result_info: info,
+  }))).get(`${prefix}/subscriptions`);
+  for (const info of [{ total_count: 2 }, { total_count: 1, page: 2 }, { total_count: 1, count: 0 }, { total_pages: 2, total_count: 1 }, {}, null])
+    await assert.rejects(get(info), { code: 'free_plan_unverified' });
+  assert.equal((await get({ total_count: 1, count: 1, page: 1 })).length, 1);
 });

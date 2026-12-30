@@ -84,7 +84,7 @@ function inspection() {
     ...Object.entries({ SCANS_ENABLED: 'false', LOCAL_IDENTITY: 'false', ENVIRONMENT: 'staging', APPLICATION_VERSION: context.commit,
       PROVIDER_MODE: 'fixture', ACCESS_ISSUER: state.access.issuer, ACCESS_AUDIENCE: state.access.audience })
       .map(([name, text]) => ({ name, text, type: 'plain_text' }))] };
-  const result = { subscriptions: [{ state: 'active', price: 0, rate_plan: { id: 'teams_free' } }],
+  const result = { subscriptions: [{ state: 'Provisioned', price: 0, rate_plan: { id: 'teams_free' } }],
     app: { domain: state.hostname, type: 'self_hosted', aud: state.access.audience },
     policy: { id: state.access.policyId, decision: 'allow', precedence: 1, include: [{ email: { email: 'synthetic@example.com' } }] },
     machine: { id: state.access.servicePolicyId, name: `${state.workerName}-machine`, decision: 'non_identity', precedence: 2,
@@ -395,4 +395,15 @@ test('ambiguous final restoration persistence is not downgraded or replayed', as
   await assert.rejects(deployRelease(s), /UNIQUE/);
   assert.equal(restorationRow(s), prior); assert.deepEqual(sourceRow(s), original); assert.equal(ledger(s), before);
   assert.equal(s.events.filter(event => event === 'deploy').length, 1); assert.equal(s.events.filter(event => event === 'verify-restoration').length, 1);
+});
+
+test('release, fixture and calibration inspection share the current-subscription check', async () => {
+  const s = inspection();
+  for (const [state, code] of [['Cancelled', 'access_enrollment_required'], ['Expired', 'access_enrollment_required'],
+    ['Failed', 'free_plan_unverified'], ['AwaitingPayment', 'free_plan_unverified'], ['Trial', 'free_plan_unverified']]) {
+    s.result.subscriptions[0].state = state;
+    await assert.rejects(inspectDeployment(s.api, 'account', s.state, s.peer), { code });
+  }
+  s.result.subscriptions = [];
+  await assert.rejects(inspectDeployment(s.api, 'account', s.state, s.peer), { code: 'access_enrollment_required' });
 });

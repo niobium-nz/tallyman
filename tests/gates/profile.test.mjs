@@ -32,7 +32,7 @@ async function setup(t, stage = 'pilot') {
   ] }, cron: [], patches: 0, journals: 0, events: [], intent: null, result: null, mode: 'success' };
   const api = {
     async get(path) {
-      if (path.endsWith('/subscriptions')) return [];
+      if (path.endsWith('/subscriptions')) return [{ state: 'Provisioned', price: 0, rate_plan: { id: 'teams_free' } }];
       if (path.endsWith('/settings')) return structuredClone(remote.settings);
       if (path.endsWith('/versions?per_page=1')) return { items: [{ id: remote.latestVersion ?? remote.version }] };
       if (path.includes('/versions/')) return { id: remote.version, resources: { bindings: structuredClone(remote.versionBindings ?? remote.settings.bindings) } };
