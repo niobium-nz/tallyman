@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { CloudflareAPI } from '../infra/cloudflare.mjs';
@@ -11,6 +12,7 @@ import { CF_VERSION, loadManifests, prepareArtifact, verifyArtifact, verifyStage
 import { runCf } from './cli.mjs';
 import { smokeReadOnly } from './smoke.mjs';
 import { verifyProtection } from './protection.mjs';
+import { deriveEpochTargetDigest, verifyOrdinaryEpochGuard } from '../gates/epoch-guard.mjs';
 
 const pauseSQL = "UPDATE operational_control SET scans_paused=1,reason='Release deployment',updated_at=? WHERE id=1";
 const idPattern = /^[a-zA-Z0-9-]{8,128}$/;
@@ -63,7 +65,8 @@ export async function inspectReleaseQueue(api, accountId, state) {
   if (queue.consumers !== undefined) check(Array.isArray(queue.consumers) && queue.consumers.length === 1 &&
     bounded(queue.consumers[0]) && isDeepStrictEqual(comparableConsumer(queue.consumers[0], state),
       comparableConsumer(consumer, state)), 'release_queue_consumer_mismatch');
-  return consumer.consumer_id;
+  check(!Object.hasOwn(queue.settings,'delivery_paused')||typeof queue.settings.delivery_paused==='boolean','release_queue_pause_unverified');
+  return {queueConsumerId:consumer.consumer_id,queueDeliveryPaused:Object.hasOwn(queue.settings,'delivery_paused')?queue.settings.delivery_paused:null};
 }
 export async function inspectDeployment(api, accountId, state, peer, { after = false, commit, clientId, monitoringClientId, ownerEmail, nowMs = Date.now(), queueAudit = false, previousVersionAudit = false } = {}) {
   const account = `/accounts/${accountId}`, workerPath = `${account}/workers/scripts/${state.workerName}`;
@@ -106,7 +109,7 @@ export async function inspectDeployment(api, accountId, state, peer, { after = f
     const schedules = result.schedules ?? result;
     check(Array.isArray(schedules) && schedules.length === 0, 'unexpected_cron_activation');
   }
-  const queueConsumerId = queueAudit ? await inspectReleaseQueue(api, accountId, state) : undefined;
+  const queueState = queueAudit ? await inspectReleaseQueue(api, accountId, state) : {};
   const version = await currentVersion(api, workerPath);
   let previousApplicationVersion = null, previousMaintenance = false;
   if (previousVersionAudit) {
@@ -136,13 +139,13 @@ export async function inspectDeployment(api, accountId, state, peer, { after = f
     });
     previousMaintenance = active === null && maintenanceBindings(settings.bindings) && maintenanceBindings(detail.resources.bindings);
   }
-  return { workerPath, queueConsumerId, previousApplicationVersion, previousMaintenance, secretNames: settings.bindings.filter(binding => binding.type === 'secret_text').map(binding => binding.name).sort(),
+  return { workerPath, ...queueState, previousApplicationVersion, previousMaintenance, secretNames: settings.bindings.filter(binding => binding.type === 'secret_text').map(binding => binding.name).sort(),
     hardOff: textBinding(settings, 'SCANS_ENABLED') === 'false', version };
 }
 
 /** Mirror only cf@1.4.0's unconditional API-origin confirmation predicate.
  * Other native upload guards still run; this does not authorize an upload. */
-export async function inspectUploadOrigin(api, accountId, state) {
+export async function inspectUploadOrigin(api, accountId, state, { requireOwnedMarker = false } = {}) {
   let service;
   try { service = await api.get(`/accounts/${accountId}/workers/services/${state.workerName}`); }
   catch { throw new ReleaseError('worker_upload_origin_unverified'); }
@@ -152,7 +155,51 @@ export async function inspectUploadOrigin(api, accountId, state) {
     typeof script.last_deployed_from === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(script.last_deployed_from),
   'worker_upload_origin_unverified');
   check(script.last_deployed_from !== 'api', 'worker_upload_native_confirmation_required');
+  if (requireOwnedMarker) check(Array.isArray(script.tags) && script.tags.length === 1 &&
+    script.tags[0] === state.ownership.marker && state.ownership.workerCreated === true, 'epoch_worker_ownership_unverified');
   return { tag: script.tag, origin: script.last_deployed_from };
+}
+
+export function requireStagingReleaseHold(hold, { restoration = false } = {}) {
+  check(hold !== 'held-v1', 'epoch_held');
+  check(hold === 'unclaimed-v1' || hold === 'closed-v1', 'epoch_hold_unverified');
+  if (restoration) check(hold === 'unclaimed-v1', 'epoch_restoration_not_admitted');
+}
+const RELEASE_TABLES = ['operational_control','audit_events','jobs','recovery_control'];
+const tableSQL = "SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('operational_control','audit_events','jobs','recovery_control')";
+// Exact same fresh-bootstrap user-object absence predicate as infrastructure.
+const userTableSQL = "SELECT name FROM sqlite_schema WHERE lower(substr(name,1,7))<>'sqlite_' AND name<>'_cf_KV' AND tbl_name<>'_cf_KV' LIMIT 1";
+function exactTables(tables) {
+  check(Array.isArray(tables) && tables.every(row => row && Object.keys(row).length === 1 &&
+    RELEASE_TABLES.includes(row.name)) && new Set(tables.map(row => row.name)).size === tables.length,
+  'epoch_schema_unverified');
+}
+export async function verifyStagingReleaseEpoch({ hold, state, accountId, origin, tables, snapshot, query, restoration = false, allowFresh = false }) {
+  requireStagingReleaseHold(hold, { restoration });
+  exactTables(tables);
+  const target = { environment: state.environment, accountId: accountId.toLowerCase(), workerName: state.workerName,
+    workerTag: origin.tag, ownershipMarker: state.ownership.marker,
+    databaseId: state.database.id.toLowerCase(), queueId: state.queue.id.toLowerCase() };
+  try { deriveEpochTargetDigest(target); }
+  catch (error) { throw new ReleaseError(error.code ?? 'epoch_target_invalid'); }
+  if (!tables.some(row => row.name === 'audit_events')) {
+    check(allowFresh && !restoration && hold === 'unclaimed-v1' && tables.length === 0 &&
+      snapshot.hardOff === true && snapshot.previousMaintenance === true && snapshot.previousApplicationVersion == null,
+    'epoch_audit_table_unverified');
+    const userObjects=await query(userTableSQL,[]);
+    check(Array.isArray(userObjects)&&userObjects.length===0,'epoch_audit_table_unverified');
+    return { fresh: true, fingerprint: null };
+  }
+  check(tables.length===RELEASE_TABLES.length,'epoch_schema_unverified');
+  let fingerprint;
+  try {
+    await verifyOrdinaryEpochGuard({ hold, target, query: async (sql, params) => {
+      const rows = await query(sql, params);
+      fingerprint = createHash('sha256').update(JSON.stringify(rows)).digest('hex');
+      return rows;
+    } });
+  } catch (error) { throw new ReleaseError(error.code ?? 'epoch_rows_unavailable'); }
+  return { fresh: false, fingerprint };
 }
 
 async function runDeploymentCli(cli, phase, args) {
@@ -167,7 +214,8 @@ async function runDeploymentCli(cli, phase, args) {
 /** Injection points are for offline tests. CLI mode always installs the real adapters. */
 export async function deployRelease({ state, peer, release, artifactDir, outputDir, context, lockfile, accountId, api,
   cli = runCf, smoke = smokeReadOnly, wait = sleep, now = () => Math.floor(Date.now() / 1000), privateFile,
-  clientId, clientSecret, monitoringClientId, ownerEmail, inspect = inspectDeployment, restoration, verifyRestoration }) {
+  clientId, clientSecret, monitoringClientId, ownerEmail, inspect = inspectDeployment, restoration, verifyRestoration, stagingGateHold }) {
+  if (state.environment === 'staging') requireStagingReleaseHold(stagingGateHold, { restoration: restoration !== undefined });
   check(clientId?.trim() && clientSecret?.trim(), 'missing_access_smoke_credentials');
   let restore;
   if (restoration !== undefined) {
@@ -195,25 +243,44 @@ export async function deployRelease({ state, peer, release, artifactDir, outputD
   }
   const query = (sql, params) => d1Query(api, accountId, state.database.id, sql, params);
   const snapshot = await inspect(api, accountId, state, peer, { clientId, monitoringClientId, ownerEmail, queueAudit: true, previousVersionAudit: true });
+  check(snapshot.queueDeliveryPaused===null||typeof snapshot.queueDeliveryPaused==='boolean','release_queue_pause_unverified');
   // This native confirmation cannot be answered by a noninteractive release.
   // Refuse before even querying D1, let alone pausing or writing a release record.
-  const origin = await inspectUploadOrigin(api, accountId, state);
-  const recheckUpload = async () => {
+  const staging = state.environment === 'staging';
+  const origin = await inspectUploadOrigin(api, accountId, state, { requireOwnedMarker: staging });
+  let initialEpoch;
+  const recheckUpload = async (beforeMigration = false) => {
     const observed = await inspect(api, accountId, state, peer, { clientId, monitoringClientId, ownerEmail, queueAudit: true, previousVersionAudit: true });
-    const current = await inspectUploadOrigin(api, accountId, state);
+    const current = await inspectUploadOrigin(api, accountId, state, { requireOwnedMarker: staging });
     check(observed.queueConsumerId === snapshot.queueConsumerId, 'release_queue_consumer_changed');
+    check(observed.queueDeliveryPaused===snapshot.queueDeliveryPaused,'release_queue_pause_changed');
     check(observed.previousApplicationVersion === snapshot.previousApplicationVersion &&
       observed.previousMaintenance === snapshot.previousMaintenance, 'previous_application_version_unverified');
     check(observed.version === snapshot.version && current.tag === origin.tag && current.origin === origin.origin,
       'worker_upload_origin_changed');
+    if (staging) {
+      const currentTables = await query(tableSQL);
+      if (currentTables.some(row => row.name === 'recovery_control')) {
+        const recovery = await query('SELECT active FROM recovery_control WHERE id=1');
+        check(recovery.length === 1 && recovery[0].active === 0, 'recovery_in_progress');
+      }
+      const epoch = await verifyStagingReleaseEpoch({ hold: stagingGateHold, state, accountId, origin: current,
+        tables: currentTables, snapshot: observed, query, restoration: !!restore,
+        allowFresh: beforeMigration && initialEpoch.fresh });
+      const empty = createHash('sha256').update('[]').digest('hex');
+      check(initialEpoch.fresh ? (beforeMigration ? epoch.fresh : !epoch.fresh && epoch.fingerprint === empty) :
+        !epoch.fresh && epoch.fingerprint === initialEpoch.fingerprint, 'epoch_release_state_changed');
+    }
   };
-  const tables = await query("SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('operational_control','audit_events','jobs','recovery_control')");
+  const tables = await query(tableSQL);
   const has = name => tables.some(table => table.name === name);
+  if(staging&&has('audit_events')){exactTables(tables);check(tables.length===RELEASE_TABLES.length,'epoch_schema_unverified');}
   check(has('operational_control') || snapshot.hardOff, 'bootstrap_not_hard_off');
   if (has('recovery_control')) {
     const recovery = await query('SELECT active FROM recovery_control WHERE id=1');
     check(recovery.length === 1 && recovery[0].active === 0, 'recovery_in_progress');
   }
+  if (staging) initialEpoch = await verifyStagingReleaseEpoch({ hold: stagingGateHold, state, accountId, origin, tables, snapshot, query, restoration: !!restore, allowFresh: true });
   let canPause = has('operational_control'), auditAvailable = has('audit_events');
   const pause = async () => {
     if (!canPause) return;
@@ -288,7 +355,7 @@ export async function deployRelease({ state, peer, release, artifactDir, outputD
     const prepared = await prepareArtifact({ artifactDir, outputDir, context, lockfile, state });
     if (restore) check(prepared.artifactDigest === record.artifactDigest && prepared.bytesDigest === record.bytesDigest,
       'staging_restoration_artifact_changed');
-    await recheckUpload();
+    await recheckUpload(true);
     if (!restore) {
       record.lastAttemptedPhase = 'migration';
       await runDeploymentCli(cli, 'migration', ['d1', 'migrations', 'apply', state.database.id, '--dir', resolve(artifactDir, 'migrations'), '--mode', 'fixture']);
@@ -302,6 +369,7 @@ export async function deployRelease({ state, peer, release, artifactDir, outputD
     await runDeploymentCli(cli, 'upload', ['deploy', '--prebuilt', '--provision=false', '--mode', 'fixture']);
     const deployed = await inspect(api, accountId, state, peer, { after: true, commit: release.commit, clientId, monitoringClientId, ownerEmail, queueAudit: true });
     check(deployed.queueConsumerId === snapshot.queueConsumerId, 'release_queue_consumer_changed');
+    check(deployed.queueDeliveryPaused===snapshot.queueDeliveryPaused,'release_queue_pause_changed');
     check(JSON.stringify(deployed.secretNames) === JSON.stringify(snapshot.secretNames), 'secret_binding_set_changed');
     record.deployedVersion = deployed.version; record.state = 'deployed'; await persist();
     const smokeResult = await smoke({ state, release, artifactDir, clientId, clientSecret, previousApplicationVersion: snapshot.previousApplicationVersion ?? null, previousMaintenance: snapshot.previousMaintenance === true, wait });
@@ -324,6 +392,7 @@ if (isMain(import.meta)) {
   try {
     const context = trustedContext(), environment = process.env.TARGET_ENVIRONMENT;
     check(['staging', 'production'].includes(environment), 'invalid_environment');
+    if (environment === 'staging') requireStagingReleaseHold(process.env.TALLYMAN_STAGING_GATE_HOLD);
     await verifyProtection({ environment, token: process.env.GH_TOKEN });
     const credentials = deploymentCredentials(process.env);
     check((await readJSON('node_modules/cf/package.json')).version === CF_VERSION, 'unexpected_cf_version');
@@ -334,7 +403,7 @@ if (isMain(import.meta)) {
     await mkdir('.cloudflare/output', { recursive: true });
     const receipt = await deployRelease({ state, peer, release, artifactDir, outputDir: '.cloudflare/output/v1', context, lockfile,
       accountId: credentials.accountId, api: new CloudflareAPI(credentials.token), privateFile: `.cloudflare/release/private/${environment}.json`,
-      ownerEmail: credentials.ownerEmail,
+      ownerEmail: credentials.ownerEmail, stagingGateHold: process.env.TALLYMAN_STAGING_GATE_HOLD,
       clientId: process.env.ACCESS_SERVICE_TOKEN_ID, monitoringClientId: process.env.MONITORING_ACCESS_SERVICE_TOKEN_ID, clientSecret: process.env.ACCESS_SERVICE_TOKEN_SECRET });
     await writeJSON(join('.cloudflare/release', environment, 'receipt.json'), receipt);
     console.log(JSON.stringify(receipt));

@@ -41,11 +41,24 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TARGET_ENVIRONMENT: ${{ inputs.environment }}
         run: node scripts/release/protection.mjs
+      - name: Verify ordinary staging epoch hold before cloud access
+        id: epoch-hold
+        if: inputs.apply && inputs.environment == 'staging'
+        env:
+          TALLYMAN_STAGING_GATE_HOLD: ${{ secrets.TALLYMAN_STAGING_GATE_HOLD }}
+        run: node --input-type=module -e 'import { requireOrdinaryEpochHold } from "./scripts/gates/epoch-guard.mjs"; try { requireOrdinaryEpochHold(process.env.TALLYMAN_STAGING_GATE_HOLD); } catch { console.error("Staging epoch hold refuses ordinary infrastructure apply."); process.exit(1); }'
+      - name: Verify clean ownership manifest baseline
+        id: manifest-baseline
+        if: inputs.apply
+        run: |
+          if ! changed=$(git status --porcelain --untracked-files=all -- infra/environments/staging.json infra/environments/production.json); then exit 1; fi
+          if [ -n "$changed" ]; then echo "Ownership manifest baseline is not clean."; exit 1; fi
       - name: Reconcile approved Free infrastructure
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET_ENVIRONMENT: ${{ inputs.environment }}
           APPLY: ${{ inputs.apply }}
+          TALLYMAN_STAGING_GATE_HOLD: ${{ inputs.environment == 'staging' && secrets.TALLYMAN_STAGING_GATE_HOLD || '' }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}
@@ -58,13 +71,19 @@ jobs:
           else
             node scripts/infra/bootstrap.mjs --plan --environment "$TARGET_ENVIRONMENT"
           fi
+      - name: Detect actual local ownership checkpoints
+        id: manifest-checkpoint
+        if: always() && inputs.apply && steps.manifest-baseline.outcome == 'success' && (inputs.environment != 'staging' || steps.epoch-hold.outcome == 'success')
+        run: |
+          if ! changed=$(git status --porcelain --untracked-files=all -- infra/environments/staging.json infra/environments/production.json); then exit 1; fi
+          if [ -n "$changed" ]; then echo "changed=true" >> "$GITHUB_OUTPUT"; else echo "changed=false" >> "$GITHUB_OUTPUT"; fi
       - name: Persist ownership checkpoints, including partial failures
-        if: always() && inputs.apply
+        if: always() && inputs.apply && steps.manifest-checkpoint.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/infra/persist-state.mjs
       - name: Preserve validated ownership recovery artifact
-        if: always() && inputs.apply
+        if: always() && inputs.apply && steps.manifest-checkpoint.outputs.changed == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: infrastructure-ownership-${{ inputs.environment }}

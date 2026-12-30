@@ -7,6 +7,7 @@ import { resolve4, resolve6 } from 'node:dns/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CloudflareAPI, InfraError, credentials, fail } from './cloudflare.mjs';
 import { ENVIRONMENTS, emptyManifest, reconcile, validateManifest } from './reconcile.mjs';
+import { requireInfrastructureEpochHold } from './epoch-admission.mjs';
 
 export function argumentsFor(argv) {
   const modeFlags = argv.filter(a => ['--plan', '--apply'].includes(a));
@@ -77,6 +78,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   const peerName = args.environment === 'staging' ? 'production' : 'staging';
   const state = await loadManifest(path, args.environment);
   const peer = await loadManifest(resolve(directory, `${peerName}.json`), peerName);
+  requireInfrastructureEpochHold(state, config, args.mode);
   let lock;
   const lockPath = resolve(directory, '.bootstrap.lock');
   try {

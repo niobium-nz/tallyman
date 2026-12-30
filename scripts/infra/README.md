@@ -120,3 +120,41 @@ array shape/order, owner's entry and all other application/resource fields.
 Never repeat an already successful or ambiguous PUT to repair a local readback
 classification; use a read-only plan and exact actual state to qualify the
 already-enrolled pair.
+
+### Ordinary staging infrastructure during the deployed gate
+
+Before deploying this guard, the owner-controlled protected staging environment
+metadata `TALLYMAN_STAGING_GATE_HOLD` must be configured as exactly
+`unclaimed-v1` after verifying there is no epoch. This is one categorical
+state and not an access credential; do not configure a repository-level or
+organization-level fallback. Never automatically reset `held-v1` or
+`closed-v1` to unclaimed. See [gate epoch admission](../gates/EPOCH-GUARD.md).
+
+Staging apply requires an admitted state before any Cloudflare access or
+manifest checkpoint. Established owned staging Worker/DB/Queue identities and
+their exact epoch journal are checked read-only before mutation. A held or
+unknown staging plan explicitly reports that ordinary planning is not
+evaluated, with no effects; a valid-state plan also checks actual journal
+consistency. A genuine first denying bootstrap with an empty database is the
+only pre-schema exception, requiring explicit unclaimed state, verified
+initial resource/Worker metadata and no application schema objects. If a
+Worker already exists, require exact verified ownership, its sole current
+100% deployment and exact active version ID's same five denying maintenance
+bindings as its current settings; latest/current settings alone cannot
+authorize a pre-schema retry. Missing audit
+schema on an established application is not evidence of absence. Production
+infrastructure reconciliation and the dedicated monitor enrollment path stay
+unchanged. Active gate containment and exact original restoration are
+separate reviewed operations; this check neither starts fixtures nor relaxes
+incident recovery or ordinary release guards. No actual epoch is configured
+or claimed by this source.
+
+The infrastructure workflow requires a clean checkout of the two fixed
+ownership manifest paths before applying. After reconcile, including a
+partial failure, it detects only actual tracked or untracked changes to
+those paths and emits a categorical change flag. Persistence and recovery
+artifact upload run only when a real local ownership checkpoint changed
+one of those files. An early hold or a D1 epoch admission refusal leaves
+the clean manifest untouched and cannot trigger persistence of a stale
+checkout. Production retains the same resource/monitor admission rules;
+unchanged manifest enrollment does not write a checkpoint.

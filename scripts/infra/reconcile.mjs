@@ -4,6 +4,7 @@ import { ownedConsumer, comparableConsumer } from './queue-consumer.mjs';
 import { fail } from './cloudflare.mjs';
 import { freePlanStatus } from './free-plans.mjs';
 import { monitorInputValid, resolveMachineTokens, desiredMachinePolicy, machinePolicyMatches } from './machine-access.mjs';
+import { requireInfrastructureEpochHold, verifyInfrastructureEpoch } from './epoch-admission.mjs';
 
 export const ENVIRONMENTS = Object.freeze({
   staging: { hostname: 'staging.tallyman.niobium.co.nz', workerName: 'tallyman-staging' },
@@ -70,6 +71,12 @@ function routeMatchesHost(pattern, hostname) {
   return new RegExp(`^${escaped}$`, 'i').test(hostname);
 }
 
+function queuePauseState(queue) {
+  check(queue?.settings&&typeof queue.settings==='object'&&!Array.isArray(queue.settings)&&
+    (!Object.hasOwn(queue.settings,'delivery_paused')||typeof queue.settings.delivery_paused==='boolean'),
+    'queue_conflict','Queue delivery state is malformed.');
+  return Object.hasOwn(queue.settings,'delivery_paused')?queue.settings.delivery_paused:null;
+}
 export async function inspect(api, config, state, peer) {
   validateManifest(state, state.environment, peer);
   const a = `/accounts/${config.accountId}`;
@@ -121,6 +128,7 @@ export async function inspect(api, config, state, peer) {
   const queue = queueSummary ? await api.get(`${a}/queues/${queueSummary.queue_id}`) : null;
   check(!queueSummary || (queue?.queue_id === state.queue.id && queue.queue_name === state.queue.name),
     'queue_conflict', 'The Queue readback does not match this environment manifest.');
+  if(queue)queuePauseState(queue);
   const consumers = queue ? await api.list(`${a}/queues/${queue.queue_id}/consumers`) : [];
   check(Array.isArray(consumers) && consumers.length <= 1 && consumers.every(c => ownedConsumer(c, state)) &&
     (queue?.consumers_total_count === undefined || queue.consumers_total_count === consumers.length),
@@ -222,7 +230,16 @@ function denyingWorker(state) {
 export async function reconcile({ api, config, state, peer, mode, save = async () => {}, ready, verifyMonitoring }) {
   check(['plan', 'apply'].includes(mode), 'invalid_mode', 'Specify plan or apply explicitly.');
   check(mode !== 'apply' || typeof ready === 'function', 'missing_readiness_check', 'Apply requires a DNS, TLS and Access readiness verifier.');
+  requireInfrastructureEpochHold(state, config, mode);
+  if (mode === 'plan' && state.environment === 'staging' &&
+      !['unclaimed-v1','closed-v1'].includes(config.stagingGateHold)) {
+    // Read-only diagnostic: not an empty successful plan or an apply authorization.
+    return { environment:'staging',mode:'plan',actions:[],plan:'not evaluated',readiness:'not checked',
+      epochHold:config.stagingGateHold==='held-v1'?'held':'unverified' };
+  }
   let snapshot = await inspect(api, config, state, peer);
+  if (state.environment === 'staging')
+    await verifyInfrastructureEpoch({ api, config, state, snapshot });
   const actions = changes(snapshot, state, config);
   if (config.monitoringClientId && actions.includes('reconcile exact-token Service Auth policy'))
     check(actions.length === 1, 'access_conflict', 'Monitoring enrollment must change only the recorded machine policy.');
@@ -341,7 +358,15 @@ export async function reconcile({ api, config, state, peer, mode, save = async (
     state.queue.id = snapshot.queue.queue_id;
     await checkpoint();
   } else if (!contains(snapshot.queue.settings, { message_retention_period: 86400, delivery_delay: 0 })) {
-    await api.write('PATCH', `${a}/queues/${state.queue.id}`, { settings: { message_retention_period: 86400, delivery_delay: 0 } });
+    const path=`${a}/queues/${state.queue.id}`, pause=queuePauseState(snapshot.queue);
+    const before=await api.get(path);
+    check(before?.queue_id===state.queue.id&&before.queue_name===state.queue.name&&queuePauseState(before)===pause&&
+      isDeepStrictEqual(before.settings,snapshot.queue.settings),'queue_conflict','Queue settings changed before retention repair.');
+    await api.write('PATCH', path, { settings: { message_retention_period: 86400, delivery_delay: 0 } });
+    const after=await api.get(path);
+    check(after?.queue_id===state.queue.id&&after.queue_name===state.queue.name&&queuePauseState(after)===pause&&
+      isDeepStrictEqual(after.settings,{...before.settings,message_retention_period:86400,delivery_delay:0}),
+      'readback_failed','Queue retention repair changed delivery state or unrelated settings.');
   }
   if (!snapshot.worker) {
     await api.write('PUT', `${a}/workers/scripts/${state.workerName}`, denyingWorker(state));
