@@ -1,5 +1,6 @@
 import { TallymanRepository } from '../db/repository';
 import { dispatchPending } from './dispatcher';
+import { localParts } from './auckland-time';
 import type { QueueApiObservation } from './queue-api-observation';
 import { observesFetch } from './fetch-workload';
 import { recoveryLocked, stagingBenchmarkExpired, validateEnvironment, type Env } from './env';
@@ -38,14 +39,6 @@ export async function runCron(cron: string, env: Env, options: ScheduledOptions 
   }
 }
 
-const auckland = new Intl.DateTimeFormat('en-NZ', {
-  timeZone: 'Pacific/Auckland', year: 'numeric', month: '2-digit', day: '2-digit',
-  hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
-});
-function localParts(epoch: number): Record<string, number> {
-  return Object.fromEntries(auckland.formatToParts(new Date(epoch * 1000))
-    .filter(({ type }) => type !== 'literal').map(({ type, value }) => [type, Number(value)]));
-}
 function localNoonToEpoch(date: Date): number {
   const wall = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate(), 12) / 1000;
   let candidate = wall;

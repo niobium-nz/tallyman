@@ -84,3 +84,18 @@ This correction is scoped to Fetch. Scheduled/Queue custom classifier
 handling requires independent observed or documented native shape for those
 specific handlers and their own exact workload schema. Do not extrapolate
 Fetch's null omission rules to other workload types.
+
+## CPU diagnosis, separate from deployed acceptance
+
+Cloudflare's [performance API](https://developers.cloudflare.com/workers/runtime-apis/performance/)
+and [CPU profiling guidance](https://developers.cloudflare.com/workers/observability/dev-tools/cpu-usage/)
+explain that deployed timer values advance with I/O, rather than directly
+measuring individual CPU-intensive functions. Do not subtract wall times
+or instrument them as function CPU. The separately supported
+[deployed profiler](https://developers.cloudflare.com/workers/observability/profiling-in-production/)
+targets a recently active loaded isolate with traffic during its capture;
+it cannot retroactively profile an earlier cold invocation. Local Workerd
+profiles and invented JWT/JWKS fixtures can diagnose relative application
+work, but local sampling, inspector and transport overhead are not deployed
+CPU evidence. Keep authentication, workload telemetry and the representative
+native CPU gate unchanged until the exact source is remeasured.

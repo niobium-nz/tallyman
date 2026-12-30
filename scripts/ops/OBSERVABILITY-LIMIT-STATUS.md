@@ -24,4 +24,9 @@ No response includes actual consumption or remaining capacity. The helper
 returns only a category and fixed diagnostic markers, no account IDs, values,
 raw messages or credentials. It cannot grant admission, substitute for
 complete unsampled invocation evidence, nor change any existing threshold.
-No live endpoint or protected credentials tested.
+The exact paused staging account's existing authorized Cloudflare connector
+returned Free, normal, sample fraction 1, no reset timestamp, and a daily
+500,000,000-byte limit from the fixed native GET. No consumed or remaining
+capacity was returned. This is connector-only current diagnostic observation;
+the separate protected GitHub token and its access to this endpoint remain
+untested. It establishes neither complete ingestion nor headroom/admission.

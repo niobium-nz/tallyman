@@ -2,6 +2,7 @@ import type { TallymanRepository } from '../db/repository';
 import { assessUsage, CPU_RECORD_ID, nextCpuSignal, parseCpuSignal, parseUsageObservation, sameUsageTarget, USAGE_MAX_BYTES, USAGE_RECORD_ID } from './usage';
 import type { CpuSignal, UsageObservation } from './usage';
 import { completedCount } from './scheduled-workload';
+import { budgetMonthAt } from './auckland-time';
 export type { UsageObservation } from './usage';
 export interface OperationAlert { code: string; severity: 'warning' | 'stop' }
 export interface OperationSummary {
@@ -23,9 +24,7 @@ export async function runOperations(repository: TallymanRepository, now: number,
   beforeOperation: () => void = () => {}): Promise<OperationSummary> {
   if (!Number.isSafeInteger(now) || now <= 0) throw new TypeError('Invalid operations clock');
   const day = Math.floor(now / 86400) * 86400;
-  const month = new Intl.DateTimeFormat('en-NZ', { timeZone: 'Pacific/Auckland', year: 'numeric', month: '2-digit' }).formatToParts(new Date(now * 1000));
-  const monthParts = Object.fromEntries(month.map((part) => [part.type, part.value]));
-  const budgetMonth = `${monthParts.year}-${monthParts.month}`;
+  const budgetMonth = budgetMonthAt(now * 1000);
   beforeOperation();
   const row = await repository.db.prepare(`SELECT c.scans_paused,r.active,
     (SELECT created_at FROM audit_events WHERE subject_id='dispatcher' AND event_type='dispatcher_heartbeat' ORDER BY created_at DESC LIMIT 1) AS heartbeat,
