@@ -83,7 +83,7 @@ Operator reconciliation may attach a verified already-completed result, record a
 
 ## Provider adapter and result quality
 
-Use `POST https://api.dataforseo.com/v3/serp/google/maps/live/advanced` with server-side HTTP Basic authentication and exactly one task:
+Production collection uses `POST https://api.dataforseo.com/v3/serp/google/maps/live/advanced` with server-side HTTP Basic authentication and exactly one task. Off-production external schema integration uses only the corresponding pinned free sandbox host with one synthetic task; it never accepts a production credential in the integration runner, stores sample results or contributes to the ranking ledger. See the [non-production integration runbook](operations.md#non-production-provider-integration). Production task contract:
 
 ```json
 [
