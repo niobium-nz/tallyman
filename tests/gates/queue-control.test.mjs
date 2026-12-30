@@ -12,6 +12,7 @@ function setup() {
   const path = `/accounts/${accountId}/queues/${state.queue.id}`;
   const remote = { patches: [], reads: [], intent: null, result: null, controls: [{ scans_paused: 1, active: 0 }], cron: [],
     version: '00000000-0000-4000-8000-000000000001',
+    idle: [{ enabled_businesses: 0, schedules: 0, unfinished_jobs: 0, unfinished_scans: 0, unreviewed_recovery: 0, production_enabled: 0 }],
     queue: { queue_id: state.queue.id, queue_name: state.queue.name, created_on: 'synthetic-created', modified_on: 'synthetic-before',
       settings: { delivery_paused: false, delivery_delay: 0, message_retention_period: 86400 },
       producers: [{ type: 'worker', script: state.workerName }], producers_total_count: 1, consumers_total_count: 1 },
@@ -35,8 +36,12 @@ function setup() {
     async write(method, url, body) {
       if (method === 'POST') {
         assert.equal(url, `/accounts/${accountId}/d1/database/${state.database.id}/query`);
-        assert.equal(body.sql, 'SELECT o.scans_paused,r.active FROM operational_control o JOIN recovery_control r ON r.id=o.id WHERE o.id=1');
-        return [{ success: true, results: structuredClone(remote.controls) }];
+        if (body.sql === 'SELECT o.scans_paused,r.active FROM operational_control o JOIN recovery_control r ON r.id=o.id WHERE o.id=1')
+          return [{ success: true, results: structuredClone(remote.controls) }];
+        assert.match(body.sql, /^SELECT\s*\(SELECT COUNT\(\*\) FROM businesses WHERE enabled<>0\)/);
+        assert.match(body.sql, /FROM spending_phases WHERE id='production'/);
+        assert.deepEqual(body.params, []);
+        return [{ success: true, results: structuredClone(remote.idle) }];
       }
       assert.equal(method, 'PATCH'); assert.equal(url, path);
       assert.deepEqual(Object.keys(body), ['settings']); assert.deepEqual(Object.keys(body.settings), ['delivery_paused']);
@@ -234,4 +239,91 @@ test('unknown delivery pause is allowed only in an explicit observational Queue 
   await assert.rejects(inspectFixtureQueue({...s.options,allowUnknownPause:true,deliveryPaused:false}));
   s.remote.queue.settings.delivery_paused=null;
   await assert.rejects(inspectFixtureQueue({...s.options,allowUnknownPause:true}));
+});
+
+test('explicit staging pause initializes only omitted metadata, records null and requires independently verified true', async t => {
+  const s = await cliSetup(t); delete s.remote.queue.settings.delivery_paused;
+  const initial = await inspectFixtureQueue({ ...s.options, allowUnknownPause: true });
+  assert.equal(initial.currentPaused, null);
+  s.remote.beforePatch = async () => {
+    const intent = JSON.parse(await readFile(join(s.cli.outputDir, 'intent.json'), 'utf8'));
+    assert.equal(intent.beforePaused, null); assert.equal(intent.requestedPaused, true);
+    assert.equal(intent.quiescenceVerified, false); assert.equal(intent.changed, true);
+    assert.deepEqual(intent.stableConfig, initial.stableConfig);
+  };
+  assert.deepEqual(await pauseFixtureQueue(s.cli), { paused: true, quiescenceVerified: false });
+  assert.deepEqual(s.remote.patches, [{ settings: { delivery_paused: true } }]);
+  const result = JSON.parse(await readFile(join(s.cli.outputDir, 'result.json'), 'utf8'));
+  assert.equal(result.beforePaused, null); assert.equal(result.currentPaused, true);
+  assert.equal(result.quiescenceVerified, false);
+  assert.deepEqual(result.stableConfig, initial.stableConfig);
+  await assert.rejects(pauseFixtureQueue(s.cli), { code: 'fixture_queue_output_exists' });
+  assert.equal(s.remote.patches.length, 1);
+});
+test('generic pause and resume cannot select omitted-state initialization by option', async () => {
+  const s = setup(); delete s.remote.queue.settings.delivery_paused;
+  const { stableConfig } = await inspectFixtureQueue({ ...s.options, allowUnknownPause: true });
+  for (const paused of [true, false])
+    await assert.rejects(setFixtureQueueDelivery({ ...s.options, paused, expected: stableConfig,
+      allowUnknownPause: true, initializeUnknown: true }), { code: 'fixture_queue_ownership_mismatch' });
+  assert.equal(s.remote.patches.length, 0); assert.equal(s.remote.intent, null);
+});
+for (const value of [null, 'false', 0, undefined]) test(`initial pause refuses explicitly malformed boolean ${String(value)}`, async t => {
+  const s = await cliSetup(t); s.remote.queue.settings.delivery_paused = value;
+  await assert.rejects(pauseFixtureQueue(s.cli), { code: 'fixture_queue_ownership_mismatch' });
+  assert.equal(s.remote.patches.length, 0);
+  await assert.rejects(lstat(join(s.cli.outputDir, 'intent.json')), { code: 'ENOENT' });
+});
+for (const field of ['enabled_businesses','schedules','unfinished_jobs','unfinished_scans','unreviewed_recovery','production_enabled'])
+  test(`initial pause refuses non-idle ${field}`, async t => {
+    const s = await cliSetup(t); delete s.remote.queue.settings.delivery_paused; s.remote.idle[0][field] = 1;
+    await assert.rejects(pauseFixtureQueue(s.cli), { code: 'fixture_queue_initial_pause_not_idle' });
+    assert.equal(s.remote.patches.length, 0);
+  });
+for (const changed of [true,false]) test(`initial pause refuses explicit ${changed} after private intent`, async t => {
+  const s = await cliSetup(t); delete s.remote.queue.settings.delivery_paused;
+  let count=0;
+  s.remote.onRead = path => { if(path===s.path && ++count===3) s.remote.queue.settings.delivery_paused=changed; };
+  await assert.rejects(pauseFixtureQueue(s.cli), { code: 'fixture_queue_pause_mismatch' });
+  assert.equal(s.remote.patches.length,0);
+  assert.equal(JSON.parse(await readFile(join(s.cli.outputDir,'intent.json'),'utf8')).beforePaused,null);
+});
+for (const failure of ['omitted','false','configuration','ambiguous','idle','worker']) test(`initial pause ${failure} readback never reports or retries success`, async t => {
+  const s = await cliSetup(t); delete s.remote.queue.settings.delivery_paused;
+  if (failure==='ambiguous') s.remote.ambiguous=true;
+  s.remote.afterPatch=()=>{
+    if(failure==='omitted') delete s.remote.queue.settings.delivery_paused;
+    if(failure==='false') s.remote.queue.settings.delivery_paused=false;
+    if(failure==='configuration') s.remote.queue.jurisdiction='eu';
+    if(failure==='idle') s.remote.idle[0].unfinished_jobs=1;
+    if(failure==='worker') s.remote.bindings.find(b=>b.name==='SCANS_ENABLED').text='true';
+  };
+  await assert.rejects(pauseFixtureQueue(s.cli));
+  assert.equal(s.remote.patches.length,1);
+  const intent=JSON.parse(await readFile(join(s.cli.outputDir,'intent.json'),'utf8'));
+  assert.equal(intent.beforePaused,null);assert.equal(intent.quiescenceVerified,false);
+  await assert.rejects(lstat(join(s.cli.outputDir,'result.json')),{code:'ENOENT'});
+  await assert.rejects(pauseFixtureQueue(s.cli),{code:'fixture_queue_output_exists'});
+  assert.equal(s.remote.patches.length,1);
+});
+test('omitted pause cannot start without private output or with unsafe Worker prelude', async t => {
+  for (const failure of ['public','enabled','recovery','cron']) {
+    const s=await cliSetup(t); delete s.remote.queue.settings.delivery_paused;
+    if(failure==='public') await mkdir(s.cli.outputDir,{mode:0o755});
+    if(failure==='enabled') s.remote.bindings.find(b=>b.name==='SCANS_ENABLED').text='true';
+    if(failure==='recovery') s.remote.controls[0].active=1;
+    if(failure==='cron') s.remote.cron=[{cron:'*/15 * * * *'}];
+    await assert.rejects(pauseFixtureQueue(s.cli));
+    assert.equal(s.remote.patches.length,0);
+    await assert.rejects(lstat(join(s.cli.outputDir,'intent.json')),{code:'ENOENT'});
+  }
+});
+test('omitted pause fails if exclusive result cannot be persisted, never overwrites or replays', async t => {
+  const s=await cliSetup(t);delete s.remote.queue.settings.delivery_paused;
+  s.remote.afterPatch=async()=>writeFile(join(s.cli.outputDir,'result.json'),'fiction-existing',{flag:'wx',mode:0o600});
+  await assert.rejects(pauseFixtureQueue(s.cli),{code:'EEXIST'});
+  assert.equal(await readFile(join(s.cli.outputDir,'result.json'),'utf8'),'fiction-existing');
+  assert.equal(JSON.parse(await readFile(join(s.cli.outputDir,'intent.json'),'utf8')).beforePaused,null);
+  await assert.rejects(pauseFixtureQueue(s.cli),{code:'fixture_queue_output_exists'});
+  assert.equal(s.remote.patches.length,1);
 });

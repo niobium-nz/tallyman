@@ -1,0 +1,36 @@
+name: Private evidence storage proof
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tallyman-cloudflare
+  cancel-in-progress: false
+
+jobs:
+  evidence-proof:
+    if: github.repository == 'niobium-nz/tallyman' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.run_attempt == '1'
+    environment: staging
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f
+        with:
+          node-version-file: .node-version
+      # The proof writes one fixed fictional file only to the exact private
+      # evidence repository. No Cloudflare, Access, provider or artifact access.
+      - name: Prove private evidence write and readback
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TALLYMAN_GATE_EVIDENCE_TOKEN: ${{ secrets.TALLYMAN_GATE_EVIDENCE_TOKEN }}
+        run: node scripts/gates/evidence-proof.mjs

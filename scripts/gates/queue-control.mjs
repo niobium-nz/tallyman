@@ -77,20 +77,30 @@ export async function inspectFixtureQueue({ api, accountId, state, deliveryPause
 }
 
 /** One PATCH at most. Callbacks must exclusively persist private records before returning. */
-export async function setFixtureQueueDelivery({ api, accountId, state, paused, expected, recordIntent, recordResult }) {
+export async function setFixtureQueueDelivery(options) {
+  return setFixtureQueueDeliveryInternal(options, false);
+}
+
+// Only the explicit staging pause operator can initialize an omitted state.
+// This capability is module-private; the exported generic mutation is strict.
+async function setFixtureQueueDeliveryInternal({ api, accountId, state, paused, expected, recordIntent, recordResult }, initializeUnknown) {
   const owned = ownedState(state, accountId);
   check(typeof paused === 'boolean' && typeof recordIntent === 'function' && typeof recordResult === 'function',
     'fixture_queue_explicit_change_required');
   check(object(expected), 'fixture_queue_expected_configuration_required');
   const snapshot = canonical(expected);
-  const before = await inspectFixtureQueue({ api, accountId, state: owned });
+  check(!initializeUnknown || paused === true, 'fixture_queue_explicit_change_required');
+  const before = await inspectFixtureQueue({ api, accountId, state: owned, allowUnknownPause: initializeUnknown });
+  check(!initializeUnknown || before.currentPaused === null, 'fixture_queue_pause_mismatch');
   check(same(before.stableConfig, snapshot), 'fixture_queue_configuration_changed');
   const intent = { schemaVersion: 1, operation: 'set_staging_fixture_queue_delivery', state: 'intent',
     createdAt: Math.floor(Date.now() / 1000), target: before.stableConfig.target,
     beforePaused: before.currentPaused, requestedPaused: paused, changed: before.currentPaused !== paused,
     stableConfig: before.stableConfig };
   await recordIntent(structuredClone(intent));
-  const confirmed = await inspectFixtureQueue({ api, accountId, state: owned, deliveryPaused: before.currentPaused });
+  const confirmed = await inspectFixtureQueue({ api, accountId, state: owned,
+    ...(initializeUnknown ? { allowUnknownPause: true } : { deliveryPaused: before.currentPaused }) });
+  check(confirmed.currentPaused === before.currentPaused, 'fixture_queue_pause_mismatch');
   check(same(confirmed.stableConfig, snapshot), 'fixture_queue_configuration_changed');
   if (intent.changed) {
     await api.write('PATCH', `/accounts/${accountId}/queues/${owned.queue.id}`, { settings: { delivery_paused: paused } });
@@ -119,6 +129,21 @@ async function pausePreflight(operator, api) {
   return verified;
 }
 
+// Separate initial-pause guard: an omitted boolean is never interpreted as
+// unpaused. Verify only closed aggregate D1 reads, not delivery or quiescence.
+async function initialPauseIdle(operator) {
+  const rows = await operator.query(`SELECT
+    (SELECT COUNT(*) FROM businesses WHERE enabled<>0) AS enabled_businesses,
+    (SELECT COUNT(*) FROM schedules) AS schedules,
+    (SELECT COUNT(*) FROM jobs WHERE state IN ('pending','claimed','request_started','unknown')) AS unfinished_jobs,
+    (SELECT COUNT(*) FROM scans WHERE state IN ('planned','running')) AS unfinished_scans,
+    (SELECT COUNT(*) FROM recovery_evidence WHERE review_state='unreviewed') AS unreviewed_recovery,
+    (SELECT enabled FROM spending_phases WHERE id='production') AS production_enabled`);
+  check(rows.length === 1 && object(rows[0]) &&
+    ['enabled_businesses','schedules','unfinished_jobs','unfinished_scans','unreviewed_recovery','production_enabled']
+      .every(key => rows[0][key] === 0), 'fixture_queue_initial_pause_not_idle');
+}
+
 async function privateOutput(outputDir) {
   check(typeof outputDir === 'string' && outputDir.length > 0, 'fixture_queue_private_output_required');
   const output = resolve(outputDir);
@@ -140,12 +165,15 @@ export async function pauseFixtureQueue({ outputDir, manifestDir = join(root, 'i
   api ??= new CloudflareAPI(token);
   const operator = new RemoteOperations({ api, accountId, manifest: state });
   const before = await pausePreflight(operator, api);
-  const queue = await inspectFixtureQueue({ api, accountId, state });
+  const queue = await inspectFixtureQueue({ api, accountId, state, allowUnknownPause: true });
+  const initializeUnknown = queue.currentPaused === null;
+  if (initializeUnknown) await initialPauseIdle(operator);
   const unchangedWorker = async () => {
     const current = await pausePreflight(operator, api);
     check(current.version === before.version && same(current.bindings, before.bindings), 'fixture_queue_worker_changed');
+    if (initializeUnknown) await initialPauseIdle(operator);
   };
-  await setFixtureQueueDelivery({ api, accountId, state, paused: true, expected: queue.stableConfig,
+  await setFixtureQueueDeliveryInternal({ api, accountId, state, paused: true, expected: queue.stableConfig,
     recordIntent: async value => {
       await writePrivateJSON(join(output, 'intent.json'), { ...value, workerVersion: before.version, quiescenceVerified: false });
       await unchangedWorker();
@@ -153,7 +181,7 @@ export async function pauseFixtureQueue({ outputDir, manifestDir = join(root, 'i
     recordResult: async value => {
       await unchangedWorker();
       await writePrivateJSON(join(output, 'result.json'), { ...value, workerVersion: before.version, quiescenceVerified: false });
-    } });
+    } }, initializeUnknown);
   return { paused: true, quiescenceVerified: false };
 }
 
