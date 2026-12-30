@@ -55,3 +55,32 @@ Official native schema references:
 The official logs reference documents requestId correlation, invocation
 metrics/outcomes and optional response.status. Pinned Workers types provide the
 known outcome names; unknown outcome strings stay categorical `other`.
+
+## Observed native structured custom-event wire shape
+
+The exact deployed staging Fetch observation source emits the complete
+schemaVersion 1 record, but a real private REST telemetry readback used
+`$metadata.type = cf-worker` with an object `source` for custom logs. Native
+invocation logs remain `cf-worker-event`; custom `cf-worker` and the previously
+supported `cf-worker-log` classifier are never counted as invocations.
+The same exact metadata request ID, Worker, version, handler, time, truncation,
+duplicate and generic error rules apply before joining either custom type.
+
+On the four observed routes `businesses`, `api_other`, `status` and `asset`,
+the native structured custom object omitted all four route-inapplicable
+fields `gridSize`, `gridPoints`, `gridMeasured`, `historyRows`. The fixed
+producer initializes these to null and only changes them on grid/history
+routes. The verifier may restore exactly that all-four omission on a
+`cf-worker` structured object with the exact other known schema fields.
+It never infers positive workload, D1 counts or unknown metrics, and refuses
+partial omissions, absent required fields, extra keys, omitted fields on
+unobserved routes including grid/history, or omission in the existing
+`cf-worker-log` classifier. Full explicit records remain validated by the
+original closed schema. No raw capture bytes/hashes are changed. The existing
+100 minimum distinct-invocation contract, diagnostics and acceptance hold
+remain; the smaller actual sample was only wire-schema evidence.
+
+This correction is scoped to Fetch. Scheduled/Queue custom classifier
+handling requires independent observed or documented native shape for those
+specific handlers and their own exact workload schema. Do not extrapolate
+Fetch's null omission rules to other workload types.

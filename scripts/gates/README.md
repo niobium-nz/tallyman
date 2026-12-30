@@ -30,7 +30,9 @@ custody](RETAINED-ORIGINAL-CUSTODY.md), [phase evidence writer](PHASE-EVIDENCE-W
 [retained phase evidence](RETAINED-PHASE-EVIDENCE.md), [capture seam](DURABLE-CAPTURE-SEAM.md), [pilot full-observation windows](PILOT-QUEUE-WINDOWS.md),
 [retention cleaned state](RETENTION-CLEANED-STATE.md), [bookmark recovery
 contract](BOOKMARK-RECOVERY-CONTRACT.md), [retained native reported timing](RETAINED-NATIVE-TIMING.md),
-[partial Free headroom](PARTIAL-FREE-HEADROOM.md), [held preclaim readiness](HELD-PRECLAIM-READINESS.md) and
+[partial Free headroom](PARTIAL-FREE-HEADROOM.md), [held preclaim readiness](HELD-PRECLAIM-READINESS.md),
+[held background observation](HELD-BACKGROUND-OBSERVATION.md), [canonical claim envelopes](EPOCH-CLAIM-ENVELOPE.md),
+[retained pilot control receipts](RETAINED-PILOT-CONTROLS.md), [native startup SQL diagnostic](STARTUP-SQL-DIAGNOSTIC.md), and
 [staging observability](../release/STAGING-OBSERVABILITY.md) are independent, fail-closed source building blocks. They do not yet execute a held fixture epoch, complete the
 protected phase controller or replace actual owner-reviewed headroom,
 quiescence, native device or provider validation. In particular do not claim
@@ -411,3 +413,33 @@ Production/local and injected test keys do not use this instrumentation.
 Unauthenticated requests still do not emit workload observations or change
 responses. Genuine cold-start evidence and deployed workload acceptance
 remain separate. The separate [private Fetch workload proof](FETCH-WORKLOAD-PROOF.md) re-derives categorical observations from all captured native invocations, without establishing actual provenance or accepting a scenario. Grid and history candidates are distinct.
+
+### Staging Queue API observations
+
+Each staging fixture queue/scheduled handler has a separate request-local
+`tallyman_queue_api_observation` schemaVersion 1 record. The existing
+scheduled and consumer workload record schemas and operation ordering are
+unchanged. Received count is observed from the consumer batch only (null for
+scheduled or unobserved). Every actual consumer ack/retry call increments
+attempted immediately before the call, returned immediately after normal
+synchronous return, and without-return is the difference. This includes
+extra deliveries, recovery-locked/expired batches, suppressed/lost-hint
+acknowledgements and existing retry fallback. None of these returns is
+a remote acknowledgement receipt.
+
+The sole existing dispatcher sendBatch records one attempted API call and
+actual argument message count after its existing guard. A resolved promise
+increments resolved call and submitted-message counts only; a throw/rejection
+is ambiguous and does not qualify completed publication or cause a new
+retry. Existing counted publication intents and all paid and recovery guards
+remain authoritative. A resolved call does not prove individual delivery or
+remote billable operations, even when later D1 bookkeeping fails or expiry
+interrupts it. No new provider, Queue operation or D1 metadata is inferred.
+
+The diagnostic emits at handler return or throw without changing the
+exception or prior workload event, never in production/local. Handler
+return means only JavaScript returned, not a native platform success.
+The record contains fixed categorical fields and counts, no message body,
+identifier, token, error text, or account-wide proof. Native request
+correlation, complete Queue/account usage, actual billable operations,
+remote acknowledgement and acceptance remain unevaluated.

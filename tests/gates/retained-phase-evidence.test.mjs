@@ -9,7 +9,7 @@ import {createPhaseEvidenceWriter,PHASE_EVIDENCE_LAYOUTS} from '../../scripts/ga
 import {verifyFixedCapturePlan,captureProtectedScenario} from '../../scripts/gates/protected-capture.mjs';
 import {FIXTURE_PHASE_SEQUENCE,isVerifiedPhasePrefix,verifyPhasePrefix,rehydratePhasePrefix,proposeNextFixturePhase} from '../../scripts/gates/phase-sequence.mjs';
 const at=1800000000;
-async function setup(t,{large=false,phase='capture-queue-facts'}={}){
+async function setup(t,{large=false,phase='capture-queue-facts',pilotPreparation,epochAt=at}={}){
  const initial=await retainedFixture(t),custody=await initial.verify();
  const original={...custody.source,bytesDigest:custody.release.bytesDigest,recordDigest:custody.recordDigest};
  const identity={repositoryId,ownerId},files=new Map(),assets=new Map(),calls=[];
@@ -25,11 +25,11 @@ async function setup(t,{large=false,phase='capture-queue-facts'}={}){
  function read(name){return files.get(filePath(name));}
  function rewrite(name,value){const f=read(name),bytes=encode(value);f.bytes=bytes;f.receipt={...f.receipt,size:bytes.length,sha256:sha(bytes),blobSha:blob(bytes)};return f.receipt;}
  const i={schemaVersion:1,state:'claim_intent',target,targetDigest:custody.targetDigest,original,custodyResultReceipt:custody.resultReceipt,controller:epochController,
-  ownerProofDigests:{headroom:'a'.repeat(64),quiescence:'b'.repeat(64),review:'c'.repeat(64)},createdAt:at};
+  ownerProofDigests:{headroom:'a'.repeat(64),quiescence:'b'.repeat(64),review:'c'.repeat(64)},createdAt:epochAt};
  const ir=put('epoch/claim-intent.json',encode(i));
  const source={commit:original.commit,runId:original.runId,runAttempt:original.runAttempt,artifactDigest:original.artifactDigest,bytesDigest:original.bytesDigest,versionId:original.versionId};
  const releaseRaw=JSON.stringify({schemaVersion:1,environment:'staging',state:'passed',scansPaused:true,commit:source.commit,runId:source.runId,runAttempt:source.runAttempt,artifactDigest:source.artifactDigest,deployedVersion:source.versionId,smokeCoverage:'empty'});
- const claim=proposeHeldEpochClaim({hold:'held-v1',target,rows:[],source,originalReleaseRaw:releaseRaw,privateIntentDigest:ir.sha256,createdAt:at}).claim;
+ const claim=proposeHeldEpochClaim({hold:'held-v1',target,rows:[],source,originalReleaseRaw:releaseRaw,privateIntentDigest:ir.sha256,createdAt:epochAt}).claim;
  const claimDigest=sha(claim.details_json);
  const er={schemaVersion:1,state:'claimed',controller:epochController,targetDigest:custody.targetDigest,original,custodyResultDigest:custody.resultReceipt.sha256,intentDigest:ir.sha256,intentReceipt:ir,claimDigest};
  const epochReceipt=put('epoch/claim-result.json',encode(er));
@@ -39,7 +39,7 @@ async function setup(t,{large=false,phase='capture-queue-facts'}={}){
  const writer=await createPhaseEvidenceWriter({context:binding,localRoot:dir,release,verifyContext:async()=>structuredClone(binding),small:{
   requireAbsent:async(s,n)=>{assert.equal(s,scope);assert.ok(!read(n));},put:async(s,n,b)=>{assert.equal(s,scope);return put(n,b);},get:async(s,n,r)=>{assert.equal(s,scope);assert.deepEqual(read(n).receipt,r);return Buffer.from(read(n).bytes);}},large:{
   put:async(s,k,d,r,b)=>{assert.equal(s,scope);const asset={...r,assetId:997,name:(k==='record'?'evidence-record-':'telemetry-')+d+'.bin',size:b.length,sha256:d};assets.set(asset.assetId,{receipt:asset,bytes:Buffer.from(b)});return asset;},get:async(s,k,d,r)=>{assert.equal(s,scope);assert.deepEqual(assets.get(r.assetId).receipt,r);return Buffer.from(assets.get(r.assetId).bytes);}}});
- const facts=large?Buffer.alloc(600000,42):Buffer.from('{"fictional":true}\n');await writer.begin();if(phase==='capture-queue-facts')await writer.writeRaw('facts',facts);else{assert.equal(phase,'pilot-prepare');await writer.writeJSON('intent',{fictional:true});await writer.writeJSON('result',{fictional:true});}await writer.finish();
+ const facts=large?Buffer.alloc(600000,42):Buffer.from('{"fictional":true}\n');await writer.begin();if(phase==='capture-queue-facts')await writer.writeRaw('facts',facts);else{assert.equal(phase,'pilot-prepare');const values=pilotPreparation?await pilotPreparation(custody,original):{intent:{fictional:true},result:{fictional:true}};await writer.writeJSON('intent',values.intent);await writer.writeJSON('result',values.result);}await writer.finish();
  const f={initial,custody,original,identity,files,assets,read,rewrite,calls,claim,epochController,phaseController,phase,binding,facts,main:parent,publicMain:original.commit};
  const workflows={
   'staging-gate-epoch-claim.yml':{id:90,path:'.github/workflows/staging-gate-epoch-claim.yml',name:'Protected staging gate epoch claim',state:'active',job:'epoch-claim',step:'Claim exact held staging gate epoch'},
@@ -190,4 +190,96 @@ test('genuine retained terminal optional native times are strict and repeated',a
  assert.throws(()=>requireRetainedReportedStepInterval({phase:{...p},from,to}));assert.throws(()=>requireRetainedReportedStepInterval({phase:p,from,to:to+1}));
  let n=0;await assert.rejects(f.verifyPhase({epoch:e,ghFetch:async(u,o)=>{const r=await f.auth.ghFetch(u,o);if(u.endsWith('/actions/runs/104/attempts/1/jobs?per_page=100')&&++n===2){const v=await r.json();v.jobs[0].steps[0].completed_at='2026-12-30T13:01:17.532+13:00';return Response.json(v);}return r;}}));assert.equal(n,2);
  delete f.phaseNative.job.steps[0].completed_at;await assert.rejects(f.verifyPhase({epoch:e}),{code:'retained_native_timing_unverified'});
+});
+
+
+async function pilotControlFixture(t,editInitial=()=>{},editIntents=()=>{}){
+ const {buildFixtureBatch}=await import('../../scripts/gates/fixture.mjs');
+ const {QUOTAS}=await import('../../scripts/gates/contract.mjs');
+ let prepared,batch,request,pt,until=at+26*3600;
+ const f=await setup(t,{phase:'pilot-prepare',epochAt:at-30,pilotPreparation:async(c,o)=>{
+  pt={environment:'staging',workerName:target.workerName,databaseId:target.databaseId,queueId:target.queueId};
+  request={schemaVersion:1,environment:'staging',runId:'pilot',stage:'pilot',scheduledAt:at,release:{commit:o.commit,runId:o.runId,runAttempt:o.runAttempt,artifactDigest:o.artifactDigest,versionId:o.versionId}};
+  batch=await buildFixtureBatch({runId:'pilot',stage:'pilot',scheduledAt:at,sourceCommit:o.commit,now:at-20});
+  const intent={schemaVersion:1,operation:'prepare_staging_fixtures',state:'intent',createdAt:at-20,request,target:pt,artifactDigest:o.artifactDigest,bytesDigest:o.bytesDigest,expected:batch.expected,scanIds:batch.scanIds,configIds:batch.configIds,businessIds:batch.businessIds,approvalId:batch.approvalId};
+  editIntents('prepare',intent);prepared={...intent,state:'prepared',completedAt:at-18,scansPaused:true,workerHardOff:true};return {intent,result:prepared};
+ }});
+ const o=f.original,qt={accountId:target.accountId,environment:'staging',workerName:target.workerName,queueId:target.queueId};
+ await f.appendPhase('pilot-resume'); // only opaque receipt association; no invented producer schema
+ const profileIntent={schemaVersion:1,operation:'configure_staging_fixture_profile',state:'intent',createdAt:at+1,environment:'staging',runId:'pilot',stage:'pilot',until,fixtureScenario:'near_limit',artifactDigest:o.artifactDigest,bytesDigest:o.bytesDigest,commit:o.commit,releaseRunId:o.runId,releaseRunAttempt:o.runAttempt,beforeVersion:o.versionId,journalId:'staging-fixture-profile-pilot-pilot',target:pt,scanIds:batch.scanIds,approvalId:batch.approvalId,quiescenceVerified:true};
+ editIntents('profile',profileIntent);
+ const profile={...profileIntent,state:'configured',completedAt:at+2,afterVersion:'pilot-profile-version',bindingsAfter:[...Object.entries({SCANS_ENABLED:'false',LOCAL_IDENTITY:'false',ENVIRONMENT:'staging',APPLICATION_VERSION:o.commit,PROVIDER_MODE:'fixture',FIXTURE_SCENARIO:'near_limit',STAGING_BENCHMARK_UNTIL:String(until),ACCESS_ISSUER:'https://fictional.cloudflareaccess.com',ACCESS_AUDIENCE:'fictional-audience'}).map(([name,text])=>({name,type:'plain_text',text})),{name:'DB',type:'d1',id:target.databaseId},{name:'JOBS',type:'queue',queue_name:'tallyman-staging-jobs'}],scansPaused:true,workerHardOff:true};
+ const expected={...batch.expected,businessesEnabled:true,scansPaused:false,activatedAt:at+4,until};
+ const ai={schemaVersion:1,operation:'activate_staging_fixtures',state:'intent',createdAt:at,runId:'pilot',stage:'pilot',sourceVersion:o.versionId,scanIds:batch.scanIds,businessIds:batch.businessIds,request,target:pt,preparedApprovalId:batch.approvalId,approvalId:batch.approvalId+'-activated',artifactDigest:o.artifactDigest,bytesDigest:o.bytesDigest,until,quiescenceVerified:true,headroomReviewed:true,headroom:{schemaVersion:1,environment:'staging',capturedAt:at*1000,quotas:Object.entries(QUOTAS).map(([id,policy])=>({id,scope:policy.scope,source:'cloudflare',observedAt:at*1000,windowStart:Math.floor(at/86400)*86400000,windowEnd:at*1000,used:0,plannedAdditional:id.endsWith('queue_operations')?7350:1}))},expected:{...expected,activatedAt:at},measurementGate:'not_evaluated'};
+ editInitial(ai.expected);editIntents('start',ai);
+ const active={...ai,state:'activated',completedAt:at+5,expected,profile,activatedVersion:'pilot-active-version',scansPaused:false,workerHardOff:false};
+ await f.appendPhase('pilot-start',{intent:ai,'profile-intent':profileIntent,'profile-result':profile,result:active});
+ const si={schemaVersion:1,operation:'stop_staging_fixtures',state:'intent',createdAt:at+10,target:pt,runId:'pilot',stage:'pilot',preparedApprovalId:batch.approvalId,sourceVersion:o.versionId,artifactDigest:o.artifactDigest,bytesDigest:o.bytesDigest,until,scanIds:batch.scanIds,businessIds:batch.businessIds,activationState:'activated',auditId:batch.approvalId+'-stopped',quiescenceVerified:false,ownerReviewRequired:true};
+ editIntents('stop',si);
+ await f.appendPhase('pilot-stop',{intent:si,result:{...si,state:'stopped',stoppedAt:at+11,scansPaused:true,workerHardOff:true,schedules:0,completedAt:at+12}});
+ const qi={schemaVersion:1,operation:'set_staging_fixture_queue_delivery',state:'intent',createdAt:at+20,target:qt,beforePaused:false,requestedPaused:true,changed:true,stableConfig:{schemaVersion:1,target:qt,queue:{queue_id:target.queueId,queue_name:'tallyman-staging-jobs',settings:{delivery_delay:0,message_retention_period:86400},producers:[{type:'worker',script:target.workerName}]},consumers:[{type:'worker',consumer_id:'3'.repeat(32),script:target.workerName,settings:{batch_size:1,max_concurrency:2,max_retries:3,max_wait_time_ms:1000,retry_delay:60}}]},workerVersion:'pilot-paused-version',quiescenceVerified:false};
+ await f.appendPhase('pilot-queue-pause',{intent:qi,result:{...qi,state:'configured',completedAt:at+21,currentPaused:true}});
+ const iso=n=>new Date(n*1000).toISOString();
+ const clocks=(n,start)=>{Object.assign(n.run,{created_at:iso(start),run_started_at:iso(start),updated_at:iso(start+9)});Object.assign(n.job,{started_at:iso(start),completed_at:iso(start+9)});Object.assign(n.job.steps[0],{number:4,started_at:iso(start),completed_at:iso(start+9)});};
+ [f.epochNative,f.phaseNative,...f.additionalNative].forEach((n,i)=>clocks(n,at-30+i*10));
+ const get=async()=>rehydratePhasePrefix({custody:f.custody,epoch:await f.verifyEpoch(),next:'capture-queue_results_100',...f.auth});
+ return {f,get,active,clocks};
+}
+test('exact retained first-five pilot controls associate native receipt and own-step clocks only, never fabricate resume or capture witness',async t=>{
+ const {proposeRetainedPilotControlReceiptAssociation,isRetainedPilotControlReceiptAssociation}=await import('../../scripts/gates/retained-pilot-controls.mjs');
+ const {f,get,active,clocks}=await pilotControlFixture(t);
+ const prefix=await get(),candidate=await proposeRetainedPilotControlReceiptAssociation({prefix});
+ assert.ok(isRetainedPilotControlReceiptAssociation(candidate));assert.equal(isRetainedPilotControlReceiptAssociation({...candidate}),false);assert.equal(candidate.activationInitialExpectedAt,at);assert.equal(candidate.activationIntentAt,at);assert.equal(candidate.activationReportedAt,at+4);assert.equal(candidate.captureWindow,'unavailable');assert.equal(candidate.pilotResumeSemantics,'unavailable');assert.equal(candidate.actualQuiescence,'not_evaluated');assert.equal(candidate.effectAuthority,false);assert.equal(candidate.phases.length,5);
+ assert.equal(candidate.privateMain,prefix.previous.resultReceipt.commit);
+ await assert.rejects(proposeRetainedPilotControlReceiptAssociation({prefix:{...prefix}}));
+ await assert.rejects(proposeRetainedPilotControlReceiptAssociation({prefix,quiescenceVerified:true}));
+ const plan={id:'queue_results_100',workerName:target.workerName,versionId:active.activatedVersion,from:(at)*1000,to:(at+21)*1000,expectedInvocations:100};
+ await assert.rejects(verifyFixedCapturePlan({prefix,scenario:plan,now:(at+30)*1000}),{code:'protected_capture_witness_required'});
+ const phaseIntent=f.read('phases/pilot-start/phase-intent.json'),oldParent=phaseIntent.parent;phaseIntent.parent='f'.repeat(40);
+ await assert.rejects(proposeRetainedPilotControlReceiptAssociation({prefix:await get()}));phaseIntent.parent=oldParent;
+ const n=f.additionalNative[1];clocks(n,at+6);
+ await assert.rejects(proposeRetainedPilotControlReceiptAssociation({prefix:await get()}));clocks(n,at);
+ f.main='e'.repeat(40);await assert.rejects(proposeRetainedPilotControlReceiptAssociation({prefix:await get()}));
+});
+
+test('digest-consistent native retained pilot receipts with impossible initial expected facts refuse before any capture witness',async t=>{
+ const {proposeRetainedPilotControlReceiptAssociation}=await import('../../scripts/gates/retained-pilot-controls.mjs');
+ for(const change of [
+  v=>v.activatedAt=at-1, // before scheduled quarter-hour, although prepared
+  v=>v.activatedAt=at-19, // before completed preparation
+  v=>v.activatedAt=at+1, // after immutable activation intent
+  v=>v.activatedAt=0,
+  v=>v.jobs=244,
+  v=>v.until++,
+  v=>v.unexpected='fictional'
+ ]){
+  const {get}=await pilotControlFixture(t,change);
+  const prefix=await get();assert.ok(isVerifiedPhasePrefix(prefix)); // actual fictional receipt lineage verified first
+  await assert.rejects(proposeRetainedPilotControlReceiptAssociation({prefix}));
+ }
+});
+
+test('digest-consistent pilot receipts reject nonproducer intent shapes and contradictory historical literals',async t=>{
+ const {proposeRetainedPilotControlReceiptAssociation}=await import('../../scripts/gates/retained-pilot-controls.mjs');
+ for(const [phase,change] of [
+  ['prepare',v=>v.completedAt=at-18],
+  ['profile',v=>v.environment='production'],
+  ['profile',v=>delete v.environment],
+  ['profile',v=>v.quiescenceVerified=false],
+  ['profile',v=>v.afterVersion='pilot-profile-version'],
+  ['start',v=>v.quiescenceVerified=false],
+  ['start',v=>delete v.quiescenceVerified],
+  ['start',v=>v.headroomReviewed=false],
+  ['start',v=>v.measurementGate='passed'],
+  ['start',v=>delete v.measurementGate],
+  ['start',v=>v.claimReceipt={fictional:true}],
+  ['start',v=>v.profileReused=true],
+  ['start',v=>v.headroom.environment='production'],
+  ['stop',v=>v.stoppedAt=at+11],
+  ['stop',v=>v.extra='fictional'],
+  ['stop',v=>v.ownerReviewRequired=false]
+ ]){
+  const {get}=await pilotControlFixture(t,undefined,(which,value)=>{if(which===phase)change(value);});
+  const prefix=await get();assert.ok(isVerifiedPhasePrefix(prefix));await assert.rejects(proposeRetainedPilotControlReceiptAssociation({prefix}));
+ }
 });

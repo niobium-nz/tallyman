@@ -9,6 +9,9 @@ const scenarios=new Set(['fetch_cold_auth','fetch_protected_assets','fetch_max_g
 const routes=['status','businesses','keywords','history','grid','api_other','asset'];
 const jwks=['response_200_observed','attempted_without_200','not_observed','ambiguous_concurrent','not_instrumented'];
 const outcomes=['ok','canceled','exception','unknown','killSwitch','daemonDown','exceededCpu','exceededMemory','loadShed','responseStreamDisconnected','scriptNotFound','internalError','exceededWallTime','aborted'];
+const nativeNullOmissions=['gridSize','gridPoints','gridMeasured','historyRows'];
+const nativeOmissionRoutes=new Set(['businesses','api_other','status','asset']);
+const customTypes=new Set(['cf-worker-log','cf-worker']);
 const fields=['event','schemaVersion','firstHandledEvent','remoteJwks','route','responseStatus','assetBindingCompleted','assetCache','gridSize','gridPoints','gridMeasured','historyRows','d1Statements','d1RowsRead','d1RowsWritten'];
 const obj=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 const exact=(v,k)=>obj(v)&&Object.keys(v).length===k.length&&k.every(x=>Object.hasOwn(v,x));
@@ -24,7 +27,10 @@ function rawCapture(bytes,hash){
  check(exact(raw,['source','capturedAt','scenario','pages'])&&pretty(raw).equals(bytes),'fetch_workload_raw_mismatch');
  return raw;
 }
-function sourceRecord(source){
+function sourceRecord(source,type){
+ // The actual staged REST capture exposes structured custom events as
+ // cf-worker. Never treat that classifier as a native invocation.
+ if(type==='cf-worker')check(obj(source),'fetch_workload_invalid_record');
  let v=source;
  if(typeof source==='string'){
   try{v=JSON.parse(source);}catch{check(!source.includes(EVENT),'fetch_workload_invalid_record');return null;}
@@ -32,6 +38,13 @@ function sourceRecord(source){
  }else check(obj(source),'fetch_workload_invalid_record');
  if(!obj(v)||v.event!==EVENT){
   check(!JSON.stringify(v)?.includes(EVENT),'fetch_workload_unsupported_record');return null;
+ }
+ // The observed structured wire shape removes all four null route-inapplicable
+ // fields together. Restore ONLY those producer-proven nulls on the four
+ // observed routes. Grid/history values, D1 counters, partial omission,
+ // unknown routes and legacy text wrappers are never inferred.
+ if(type==='cf-worker'&&nativeOmissionRoutes.has(v.route)&&exact(v,fields.filter(k=>!nativeNullOmissions.includes(k)))){
+  v={...v,...Object.fromEntries(nativeNullOmissions.map(k=>[k,null]))};
  }
  check(exact(v,fields)&&v.schemaVersion===1&&typeof v.firstHandledEvent==='boolean'&&jwks.includes(v.remoteJwks)&&routes.includes(v.route)&&status(v.responseStatus)&&
   typeof v.assetBindingCompleted==='boolean'&&['hit','miss','other','unknown'].includes(v.assetCache)&&nat(v.d1Statements)&&v.d1Statements<=3&&
@@ -47,7 +60,7 @@ function sourceRecord(source){
 }
 function inspectEvent(event,scenario){
  const m=event?.$metadata,w=event?.$workers;
- check(obj(m)&&obj(w)&&['cf-worker-event','cf-worker-log'].includes(m.type)&&identity(m.id)&&identity(m.requestId)&&w.scriptName===scenario.workerName&&
+ check(obj(m)&&obj(w)&&(m.type==='cf-worker-event'||customTypes.has(m.type))&&identity(m.id)&&identity(m.requestId)&&w.scriptName===scenario.workerName&&
   w.scriptVersion?.id===scenario.versionId&&w.eventType==='fetch'&&Number.isSafeInteger(event.timestamp)&&event.timestamp>=scenario.from&&event.timestamp<=scenario.to&&
   (!Object.hasOwn(w,'requestId')||w.requestId===m.requestId),'fetch_workload_identity_mismatch');
  // Error strings are never projected; presence alone records a failure.
@@ -88,10 +101,10 @@ export function deriveFetchWorkload(rawBytes,{rawProofSha256,now=Date.now()}={})
   invocations.set(id,{invocation:e,nativeError:error,logErrorCount:0,log:null,value:null});
  }
  for(const e of events){
-  if(e.$metadata.type!=='cf-worker-log')continue;
+  if(!customTypes.has(e.$metadata.type))continue;
   const entry=invocations.get(e.$metadata.requestId);check(entry,'fetch_workload_unmatched_log');
   if(inspectEvent(e,scenario))entry.logErrorCount++;
-  const value=sourceRecord(e.source);
+  const value=sourceRecord(e.source,e.$metadata.type);
   if(!value){
    check(!JSON.stringify(e.$metadata.message)?.includes(EVENT),'fetch_workload_unsupported_record');continue;
   }

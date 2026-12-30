@@ -3,10 +3,13 @@ import { buildLiveTask, collectLive, createFixtureTransport, credentialsValid, t
 import { reserveDeliveryOperations } from './dispatcher';
 import { recoveryLocked, stagingBenchmarkExpired, validateEnvironment, type Env, type JobMessage } from './env';
 import { lostHintAckId, lostHintDropId, publicationIdValid, type LostHintRecord } from '../db/lost-hint';
+import type { QueueApiObservation } from './queue-api-observation';
+import { observesFetch } from './fetch-workload';
 import { emitQueueWorkload, queueWorkload, type QueueWorkloadKind } from './queue-workload';
 
 export interface ConsumerOptions {
   now?: () => number;
+  queueObservation?: QueueApiObservation;
   repository?: TallymanRepository;
   /** Test-only injection; production selects its transport solely from validated Env. */
   collect?: (job: ProviderJob) => Promise<ProviderResult>;
@@ -42,16 +45,24 @@ function storedOutcome(result: ProviderResult): StoredOutcome {
 export async function consumeBatch(batch: MessageBatch<JobMessage>, env: Env, options: ConsumerOptions = {}): Promise<void> {
   validateEnvironment(env);
   const workload = queueWorkload(env, batch.messages.length);
+  const observation = observesFetch(env) ? options.queueObservation : undefined;
+  observation?.received(workload.batchSize);
   const clock = options.now ?? (() => Math.floor(Date.now() / 1000));
   const repository = options.repository ?? new TallymanRepository(env.DB);
   const [message, ...extra] = batch.messages;
   let acknowledged = false;
+  const invokeAck = (item: Message<JobMessage>): void => {
+    observation?.ackAttempted(); item.ack(); observation?.ackReturned();
+  };
+  const invokeRetry = (item: Message<JobMessage>, delaySeconds: number): void => {
+    observation?.retryAttempted(); item.retry({ delaySeconds }); observation?.retryReturned();
+  };
   const ack = (kind: QueueWorkloadKind, completed: boolean, reason: string | null = null): void => {
-    message!.ack(); acknowledged = true;
+    invokeAck(message!); acknowledged = true;
     workload.kind = kind; workload.completed = completed; workload.reason = reason;
   };
   const retry = (delaySeconds: number, reason: string): void => {
-    if (!acknowledged) message!.retry({ delaySeconds });
+    if (!acknowledged) invokeRetry(message!, delaySeconds);
     workload.kind = acknowledged ? 'other_ack' : 'retry'; workload.completed = false; workload.reason = reason;
   };
   const expired = (): boolean => {
@@ -62,10 +73,10 @@ export async function consumeBatch(batch: MessageBatch<JobMessage>, env: Env, op
   };
   try {
     if (recoveryLocked(env) || stagingBenchmarkExpired(env)) {
-      for (const item of batch.messages) item.ack();
+      for (const item of batch.messages) invokeAck(item);
       workload.reason = recoveryLocked(env) ? 'recovery_locked' : 'benchmark_expired'; return;
     }
-    for (const item of extra) item.retry({ delaySeconds: 60 });
+    for (const item of extra) invokeRetry(item, 60);
     if (!message) { workload.reason = 'empty_batch'; return; }
     if (!isMessage(message.body)) { ack('other_ack', false, 'invalid_message'); return; }
     const body = message.body, publicationId = body.version === 2 ? body.publicationId : null;

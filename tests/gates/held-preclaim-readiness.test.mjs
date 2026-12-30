@@ -71,3 +71,80 @@ test('held candidate strictly reads current staging logging on both observations
  settings.observability.logs.persist=false;await assert.rejects(()=>heldPreclaimReadiness(f.args));
  settings.observability.logs.persist=true;settings.logpush=true;await assert.rejects(()=>heldPreclaimReadiness(f.args));
 });
+
+test('two genuine held readbacks and fixed background raw pages yield only a supplied-clock candidate; late or ambiguous observations refuse',async t=>{
+ const {proposeHeldBackgroundObservation}=await import('../../scripts/gates/held-background-observation.mjs'),f=await fixture(t);
+ const before=await heldPreclaimReadiness(f.args),after=await heldPreclaimReadiness(f.args),M=60000,beforeAt=1800000000000,afterAt=beforeAt+33*M,now=afterAt+4*M;
+ const window={workerName:target.workerName,handlers:['scheduled','cron','queue'],allVersions:true,from:beforeAt,to:afterAt};
+ const raw=(at,events=[])=>Buffer.from(JSON.stringify({schemaVersion:1,source:'cloudflare_worker_background_logs_candidate',window,queryStartedAt:at,capturedAt:at,pages:[{success:true,result:{run:{status:'COMPLETED'},events:{count:events.length,events}}}]},null,2)+'\n');
+ const firstRaw=raw(afterAt+2*M),secondRaw=raw(now),args={custody:f.args.custody,before,after,beforeAt,afterAt,firstRaw,secondRaw,now};
+ const p=proposeHeldBackgroundObservation(args);assert.equal(p.observedBackgroundInvocations,0);assert.equal(p.quiescenceVerified,false);assert.equal(p.effectAuthority,false);assert.equal(p.actualIngestionFinality,'not_evaluated');assert.equal(p.clockProvenance,'supplied_reference_only');assert.equal(p.invocationInterval,'not_evaluated');assert.equal(p.logCorrelation,'native_request_id_only');
+ for(const change of [{before:{...before}},{after:before},{afterAt:beforeAt+30*M},{now:now+2*M+1},{secondRaw:firstRaw}])assert.throws(()=>proposeHeldBackgroundObservation({...args,...change}));
+ const event={timestamp:beforeAt+1,$metadata:{id:'fictional-event',requestId:'fictional-request',type:'cf-worker-event'},$workers:{scriptName:target.workerName,scriptVersion:{id:before.source.versionId},eventType:'queue',outcome:'ok',cpuTimeMs:1,wallTimeMs:100}};
+ const both=ev=>({...args,firstRaw:raw(afterAt+2*M,ev),secondRaw:raw(now,ev)});
+ assert.equal(proposeHeldBackgroundObservation(both([event])).observedBackgroundInvocations,1);
+ for(const mutate of [v=>v.timestamp=beforeAt+30*M,v=>v.$workers.scriptVersion.id='other-version',v=>v.$metadata.truncated=true,v=>v.$workers.sampleInterval=2,v=>v.$workers.requestId='contradiction',v=>v.$workers.outcome='exceededCpu',v=>v.$workers.wallTimeMs=15*M+1,v=>v.error='fictional',v=>v.$workers.error=null,v=>v.$cloudflare={error:'fictional'},v=>v.$metadata.error=null]){const v=structuredClone(event);mutate(v);assert.throws(()=>proposeHeldBackgroundObservation(both([v])));}
+ const log={timestamp:beforeAt+2,$metadata:{id:'fictional-log',requestId:'fictional-request',type:'cf-worker-log'},$workers:{scriptName:target.workerName,scriptVersion:{id:before.source.versionId},eventType:'queue'}};
+ assert.equal(proposeHeldBackgroundObservation(both([event,log])).observedBackgroundInvocations,1);
+ for(const mutate of [v=>v.error=null,v=>v.$workers.error='fictional',v=>v.$cloudflare={error:null},v=>v.$workers.outcome='exception',v=>v.$workers.outcome=null]){
+  const v=structuredClone(log);mutate(v);assert.throws(()=>proposeHeldBackgroundObservation(both([event,v])));
+ }
+ assert.throws(()=>proposeHeldBackgroundObservation({...both([event]),secondRaw:raw(now,[])}));
+ for(const mutate of [v=>v.window.allVersions=false,v=>v.pages[0].result.events.count=1,v=>v.pages[0].result.events.series=[{data:[{sampleInterval:1,errors:1}]}],v=>v.pages[0].result.run.statistics={abr_level:2},v=>v.pages[0].result.events.truncated=true,v=>v.queryStartedAt=afterAt+1]){
+  const v=JSON.parse(firstRaw);mutate(v);assert.throws(()=>proposeHeldBackgroundObservation({...args,firstRaw:Buffer.from(JSON.stringify(v,null,2)+'\n')}));
+ }
+ for(const where of ['page','result','run','events','result_info','statistics']){
+  for(const field of ['error','has_more','total_count']){
+   const v=JSON.parse(firstRaw),p=v.pages[0],r=p.result;
+   const layer=where==='page'?p:where==='result'?r:where==='run'?r.run:where==='events'?r.events:(r[where]={});
+   layer[field]=field==='error'?null:field==='has_more'?true:1;
+   assert.throws(()=>proposeHeldBackgroundObservation({...args,firstRaw:Buffer.from(JSON.stringify(v,null,2)+'\n')}));
+  }
+ }
+ for(const outer of ['page','result','run','events'])for(const inner of ['result_info','statistics']){
+  const v=JSON.parse(firstRaw),p=v.pages[0],r=p.result,layer=outer==='page'?p:outer==='result'?r:outer==='run'?r.run:r.events;
+  layer[inner]={error:'fictional'};assert.throws(()=>proposeHeldBackgroundObservation({...args,firstRaw:Buffer.from(JSON.stringify(v,null,2)+'\n')}));
+ }
+ for(const datum of [{count:1,sampleInterval:1},{aggregates:{_count:1,_interval:1}},{count:0,aggregates:{_count:1},sampleInterval:1}]){
+  const v=JSON.parse(firstRaw);v.pages[0].result.events.series=[{data:[datum]}];
+  assert.throws(()=>proposeHeldBackgroundObservation({...args,firstRaw:Buffer.from(JSON.stringify(v,null,2)+'\n')}));
+ }
+ const emptyErrorSeries=JSON.parse(firstRaw);emptyErrorSeries.pages[0].result.events.series=[{error:null,data:[]}];
+ assert.throws(()=>proposeHeldBackgroundObservation({...args,firstRaw:Buffer.from(JSON.stringify(emptyErrorSeries,null,2)+'\n')}));
+ delete emptyErrorSeries.pages[0].result.events.series[0].error;
+ assert.equal(proposeHeldBackgroundObservation({...args,firstRaw:Buffer.from(JSON.stringify(emptyErrorSeries,null,2)+'\n')}).observedBackgroundInvocations,0);
+ const contradiction=JSON.parse(firstRaw);contradiction.pages[0].result.run.timeframe={from:window.from+1,to:window.to};
+ assert.throws(()=>proposeHeldBackgroundObservation({...args,firstRaw:Buffer.from(JSON.stringify(contradiction,null,2)+'\n')}));
+ const zeroSeries=JSON.parse(firstRaw);zeroSeries.pages[0].result.events.series=[{data:[{count:0,sampleInterval:1,aggregates:{_count:0}}]}];
+ zeroSeries.pages[0].result.events.has_more=false;zeroSeries.pages[0].result.run.timeframe={from:window.from,to:window.to};
+ assert.equal(proposeHeldBackgroundObservation({...args,firstRaw:Buffer.from(JSON.stringify(zeroSeries,null,2)+'\n')}).observedBackgroundInvocations,0);
+ const run=f.routes['/actions/runs/103/attempts/1'],job=f.routes['/actions/runs/103/attempts/1/jobs?per_page=100'].jobs[0],step=job.steps[0],iso=ms=>new Date(ms).toISOString();
+ Object.assign(run,{created_at:iso(beforeAt-3000),run_started_at:iso(beforeAt-2000)});Object.assign(job,{started_at:iso(beforeAt-1000),completed_at:null});Object.assign(step,{number:4,started_at:iso(beforeAt),completed_at:null});
+ const timedBefore=await heldPreclaimReadiness(f.args),timedAfter=await heldPreclaimReadiness(f.args);
+ assert.equal(proposeHeldBackgroundObservation({...args,before:timedBefore,after:timedAfter}).reportedStartTiming,'reported_lower_bound_matched_only');
+ step.started_at=iso(beforeAt+1);const lateBefore=await heldPreclaimReadiness(f.args),lateAfter=await heldPreclaimReadiness(f.args);
+ assert.throws(()=>proposeHeldBackgroundObservation({...args,before:lateBefore,after:lateAfter}));
+});
+
+test('canonical claim intent/result proposals bind exact candidate proof and receipt chain, no actual claim authority',async t=>{
+ const {verifyGateController}=await import('../../scripts/gates/controller-provenance.mjs'),{proposeEpochClaimIntentEnvelope,readEpochClaimIntentEnvelope,proposeEpochClaimResultEnvelope,readEpochClaimResultEnvelope,verifyEpochClaimResultEnvelopeReadback,executeEpochClaimEnvelope}=await import('../../scripts/gates/epoch-claim-envelope.mjs'),{QUOTAS}=await import('../../scripts/gates/contract.mjs');
+ const f=await fixture(t),custody=f.args.custody,readiness=await heldPreclaimReadiness(f.args),controller=await verifyGateController({env:f.args.env,fetcher:f.args.ghFetch});
+ const createdAt=1800000600,at=createdAt*1000,hash=b=>createHash('sha256').update(b).digest('hex'),bytes=v=>Buffer.from(JSON.stringify(v)+'\n'),digest='a'.repeat(64);
+ const binding={target:custody.target,targetDigest:custody.targetDigest,source:{...readiness.source,recordDigest:custody.recordDigest},custodyResultReceipt:custody.resultReceipt,hold:'unclaimed-v1',markerRowsDigest:hash('[]'),controller:{commit:controller.commit,runId:'999',runAttempt:'1',repositoryId:controller.repositoryId}};
+ let parent=custody.resultReceipt.commit,seq=0;const observed=(name,value)=>{const raw=Buffer.isBuffer(value)?value:bytes(value),receipt={path:'gate-evidence/v1/cohort-'+custody.targetDigest.slice(0,32)+'/'+name+'.json',branch:'main',size:raw.length,sha256:hash(raw),blobSha:createHash('sha1').update('blob '+raw.length+'\0').update(raw).digest('hex'),...custody.privateIdentity,commit:hash('fictional-claim-envelope-'+(++seq)).slice(0,40)},out={receipt,parent,bytes:raw};parent=receipt.commit;return out;};
+ const ownerProofs={intent:observed('preclaim/intent',{schemaVersion:1,state:'intent',binding,createdAt:at-60000})};
+ ownerProofs.headroom=observed('preclaim/headroom',{schemaVersion:1,state:'candidate_retained',binding,capturedAt:at-20000,forecastReceiptDigest:digest,plannedJobs:245,quotas:Object.entries(QUOTAS).map(([id,q])=>({id,scope:q.scope,source:q.daily?'native_metered_utc':id==='account_access_seats'?'zero_trust_overview_aggregate':'native_d1_inventory',quality:'measured',coverage:'complete',used:1,plannedAdditional:id.endsWith('queue_operations')?7350:1,windowStart:q.daily?Math.floor(at/86400000)*86400000:at-30000,windowEnd:at-21000,observedAt:at-20500,proofSha256:digest}))});
+ ownerProofs.quiescence=observed('preclaim/quiescence',{schemaVersion:1,state:'candidate_retained',binding,observedAt:at-50000,capturedAt:at-10000,markerRowsDigest:binding.markerRowsDigest,...Object.fromEntries(['beforeReceiptDigest','afterReceiptDigest','firstRawDigest','secondRawDigest','ingestionWitnessDigest','ledgerDigest','queueConfigDigest','workerConfigDigest'].map(k=>[k,digest]))});
+ ownerProofs.review=observed('preclaim/review',{schemaVersion:1,state:'review_reference_retained',binding,reviewedAt:at-5000,headroomReceiptDigest:ownerProofs.headroom.receipt.sha256,quiescenceReceiptDigest:ownerProofs.quiescence.receipt.sha256,reviewAuthorityReceiptDigest:digest});
+ ownerProofs.result=observed('preclaim/result',{schemaVersion:1,state:'retained',binding,completedAt:at-1000,intentReceipt:ownerProofs.intent.receipt,headroomReceipt:ownerProofs.headroom.receipt,quiescenceReceipt:ownerProofs.quiescence.receipt,reviewReceipt:ownerProofs.review.receipt,qualification:'not_evaluated'});
+ const args={custody,readiness,controller,ownerProofs,createdAt},proposal=proposeEpochClaimIntentEnvelope(args),intent=readEpochClaimIntentEnvelope(proposal),i=JSON.parse(intent.bytes);
+ assert.equal(proposal.effectAuthority,false);assert.deepEqual(i.ownerProofDigests,Object.fromEntries(['headroom','quiescence','review'].map(k=>[k,ownerProofs[k].receipt.sha256])));
+ assert.equal(i.createdAt,createdAt);assert.equal(JSON.parse(intent.candidateRow.details_json).privateIntentDigest,hash(intent.bytes));
+ const intentReadback=observed('epoch/claim-intent',intent.bytes),resultArgs={intent:proposal,intentReadback,rows:[intent.candidateRow],readbackRows:[intent.candidateRow]},result=proposeEpochClaimResultEnvelope(resultArgs),r=readEpochClaimResultEnvelope(result),parsed=JSON.parse(r.bytes);
+ assert.equal(result.effectAuthority,false);assert.equal(parsed.claimDigest,hash(intent.candidateRow.details_json));
+ const {verifyHeldEpochClaim}=await import('../../scripts/gates/held-epoch-contract.mjs');assert.equal(verifyHeldEpochClaim({hold:'held-v1',target:custody.target,rows:[intent.candidateRow],source:readiness.source,privateIntentDigest:hash(intent.bytes)}).claimDigest,parsed.claimDigest);assert.deepEqual(parsed.intentReceipt,intentReadback.receipt);
+ assert.equal(verifyEpochClaimResultEnvelopeReadback(result,observed('epoch/claim-result',r.bytes)).effectAuthority,false);
+ for(const patch of [{readiness:{...readiness}},{controller:{...controller}},{controller:readiness.controller},{ownerProofs:{headroom:digest,quiescence:digest,review:digest}},{createdAt:createdAt+3601},{ownerProofs:{...ownerProofs,review:{...ownerProofs.review,parent:'f'.repeat(40)}}},{ownerProofs:{...ownerProofs,headroom:{...ownerProofs.headroom,bytes:Buffer.from('{}')}}}])assert.throws(()=>proposeEpochClaimIntentEnvelope({...args,...patch}));
+ for(const change of [{intent:{...proposal}},{rows:[]},{readbackRows:[{...intent.candidateRow,details_json:'{}'}]},{intentReadback:{...intentReadback,parent:'f'.repeat(40)}}])assert.throws(()=>proposeEpochClaimResultEnvelope({...resultArgs,...change}));
+ assert.throws(()=>executeEpochClaimEnvelope(new Proxy({},{get(){assert.fail('unexpected actual read');}})),{code:'epoch_claim_actual_writer_unavailable'});
+});

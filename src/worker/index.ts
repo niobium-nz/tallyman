@@ -4,6 +4,7 @@ import { readApi } from './api';
 import { apiError, privateResponse } from './http';
 import { runCron } from './scheduler';
 import { consumeBatch } from './consumer';
+import { queueApiObservation } from './queue-api-observation';
 import { categorize, FetchObservation, markHandledEvent, observesFetch } from './fetch-workload';
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -31,12 +32,22 @@ export default {
   },
   async scheduled(event, env): Promise<void> {
     markHandledEvent(env);
-    const workload = await runCron(event.cron, env);
-    // Emit once after an observed result. Exceptions remain failures without a fabricated completion event.
-    console.log(JSON.stringify(workload));
+    const observation = queueApiObservation(env, 'scheduled');
+    let returned = false;
+    try {
+      const workload = await runCron(event.cron, env, observation ? { queueObservation: observation } : {});
+      // Emit once after an observed result. Exceptions remain failures without a fabricated completion event.
+      console.log(JSON.stringify(workload));
+      returned = true;
+    } finally { observation?.finish(returned ? 'returned' : 'threw'); }
   },
   async queue(batch, env): Promise<void> {
     markHandledEvent(env);
-    await consumeBatch(batch, env);
+    const observation = queueApiObservation(env, 'queue');
+    let returned = false;
+    try {
+      await consumeBatch(batch, env, observation ? { queueObservation: observation } : {});
+      returned = true;
+    } finally { observation?.finish(returned ? 'returned' : 'threw'); }
   },
 } satisfies ExportedHandler<Env, JobMessage>;

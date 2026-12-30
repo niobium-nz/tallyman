@@ -1,5 +1,6 @@
 import type { TallymanRepository } from '../db/repository';
 import type { Env, JobMessage } from './env';
+import type { QueueApiObservation } from './queue-api-observation';
 
 export const DAILY_QUEUE_ENVELOPE = 7_500;
 const DAY_SECONDS = 86_400;
@@ -18,7 +19,7 @@ export async function reserveDeliveryOperations(repository: TallymanRepository, 
 
 /** Reserve a conservative queue envelope before publishing; an ambiguous send remains counted. */
 export async function dispatchPending(repository: TallymanRepository, env: Pick<Env, 'JOBS' | 'SCANS_ENABLED'>, now: number,
-  beforeOperation: () => void = () => {}, onPublished: (count: number) => void = () => {}): Promise<number> {
+  beforeOperation: () => void = () => {}, onPublished: (count: number) => void = () => {}, observation?: QueueApiObservation): Promise<number> {
   if (env.SCANS_ENABLED !== 'true') return 0;
   beforeOperation();
   const candidates = await repository.db.prepare(`SELECT j.id,j.scan_id FROM jobs j JOIN scans s ON s.id=j.scan_id
@@ -52,7 +53,10 @@ export async function dispatchPending(repository: TallymanRepository, env: Pick<
   if (!reserved.length) return 0;
   // A thrown send can still have accepted messages. Leave counted intents for bounded repair.
   beforeOperation();
-  await env.JOBS.sendBatch(reserved.map(({ message }) => ({ body: message, contentType: 'json' as const })));
+  const messages = reserved.map(({ message }) => ({ body: message, contentType: 'json' as const }));
+  observation?.sendAttempted(messages.length);
+  await env.JOBS.sendBatch(messages);
+  observation?.sendResolved(messages.length);
   // Only a resolved Queue send confirms acceptance. An intent or thrown send is never a completed publication metric.
   onPublished(reserved.length);
   beforeOperation();

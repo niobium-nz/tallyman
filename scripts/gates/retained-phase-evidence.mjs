@@ -161,7 +161,7 @@ export async function rehydratePhaseEvidence({custody,epoch,predecessor=epoch,ph
   byteRecords.set(o.name,{bytes:Buffer.from(bytes),sha256:o.sha256,kind:o.kind});out.push(freeze({name:o.name,kind:o.kind,size:o.size,sha256:o.sha256,receipt:manifest.receipt}));
  }
  check(rr.parent===parent&&same(await native(reader.pub,c,phaseWorkflow,phase),nativeResult));await reader.unchanged();
- const proof=freeze({phase,targetDigest:epoch.targetDigest,original:o,custodyResultDigest:epoch.custodyResultDigest,claimDigest:epoch.claimDigest,controller:c,native:{workflowId:nativeResult.workflowId,jobId:nativeResult.jobId},nativeTiming:nativeResult.timing,predecessorReceiptDigest:predecessor.resultReceipt.sha256,resultReceipt:rr.receipt,intentReceipt:ir.receipt,privateMain:reader.pinned,outputs:out});phases.set(proof,byteRecords);return proof;
+ const proof=freeze({phase,targetDigest:epoch.targetDigest,original:o,custodyResultDigest:epoch.custodyResultDigest,claimDigest:epoch.claimDigest,controller:c,native:{workflowId:nativeResult.workflowId,jobId:nativeResult.jobId},nativeTiming:nativeResult.timing,predecessorReceiptDigest:predecessor.resultReceipt.sha256,resultReceipt:rr.receipt,intentReceipt:ir.receipt,intentParent:ir.parent,privateMain:reader.pinned,outputs:out});phases.set(proof,byteRecords);return proof;
 }
 export function readRetainedPhaseSlot(proof,name){
  const r=phases.get(proof)?.get(name);check(r,'retained_phase_slot_unverified');
