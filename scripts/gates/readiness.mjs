@@ -10,10 +10,12 @@ import { loadManifests } from '../release/artifact.mjs';
 import { deploymentCredentials, inspectDeployment } from '../release/deploy.mjs';
 import { verifyProtection, stagingReadinessContext, initialPauseContext } from '../release/protection.mjs';
 import { isMain } from '../release/common.mjs';
-import { inspectFixtureQueue } from './queue-control.mjs';
-import { expectedSchema } from './restore-artifact.mjs';
+import { inspectFixtureQueue } from './queue-readonly.mjs';
+import { expectedSchema } from './schema-readonly.mjs';
 import { captureUsage } from '../ops/usage-capture.mjs';
 import { checkHealth } from '../ops/health.mjs';
+import { verifyCustodyProtection, verifyArchiveQualificationProtection } from './custody-protection.mjs';
+import { deriveEpochTargetDigest, verifyOrdinaryEpochGuard } from './epoch-guard.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const repository = 'niobium-nz/tallyman';
@@ -163,9 +165,12 @@ function summarizeUsage(observation) {
 
 /** Synthetic adapter injection for tests only; CLI accepts no arguments except readiness. */
 async function observeReadiness({ env=process.env, api, ghFetch=fetch, statusFetch=fetch, analyticsFetch=fetch,
-  now=()=>Math.floor(Date.now()/1000), load=()=>loadManifests(join(root,'infra/environments'),'staging') }={}, initialPause = false) {
+  now=()=>Math.floor(Date.now()/1000), load=()=>loadManifests(join(root,'infra/environments'),'staging') }={}, initialPause = false, custody = false, qualification=false) {
+  const strict=initialPause||custody;
+  const protectOriginal=qualification?verifyArchiveQualificationProtection:verifyCustodyProtection;
   const operation=initialPause?'initial-pause':'staging-readiness';
   const identity=await phase('source',async()=>{
+    if(custody)return protectOriginal(env,ghFetch);
     const id=initialPause?initialPauseContext(env):stagingReadinessContext(env);
     await verifyProtection({environment:'staging',token:env.GH_TOKEN,fetcher:ghFetch,context:env,operation});
     return id;
@@ -199,6 +204,7 @@ async function observeReadiness({ env=process.env, api, ghFetch=fetch, statusFet
   const version=await phase('deployment',inspect);
   const queue=await phase('queue_inventory',()=>inspectFixtureQueue({api:reads,accountId,state,allowUnknownPause:true}));
   if(initialPause) check(queue.currentPaused===null,'queue_inventory');
+  if(custody)check(queue.currentPaused===true,'queue_inventory');
   const inventory=await phase('database_inventory',async()=>{
     const expected=await schemaInventory();
     const objects=normalizeInventory(await fixedRead(connection,accountId,state,'schema'));
@@ -207,14 +213,29 @@ async function observeReadiness({ env=process.env, api, ghFetch=fetch, statusFet
     return { migrationCount:expected.paths.length,indexCount:objects.filter(row=>row.type==='index').length };
   });
   const controls=await phase('database_controls',async()=>validateControls(await fixedRead(connection,accountId,state,'controls')));
-  if(initialPause) check(controls.unknownJobs===0 && controls.unreviewedRecoveryJobs===0,'database_controls');
+  if(strict) check(controls.unknownJobs===0 && controls.unreviewedRecoveryJobs===0,'database_controls');
   const record=await phase('release_record',async()=>releaseRecord(await fixedRead(connection,accountId,state,'release',[version]),version,identity.commit));
-  await phase('release_artifacts',()=>verifyReleaseMetadata(record,env.GH_TOKEN,ghFetch,initialPause));
+  await phase('release_artifacts',()=>verifyReleaseMetadata(record,env.GH_TOKEN,ghFetch,strict));
   const health=await phase('authenticated_status',()=>checkHealth({
     TALLYMAN_ENVIRONMENT:'staging', ACCESS_SERVICE_TOKEN_ID:clientId, ACCESS_SERVICE_TOKEN_SECRET:clientSecret,
   },statusFetch,now()*1000,{commit:identity.commit,schemaVersion:String(inventory.migrationCount)}));
-  if(initialPause) check(health.ok===true && health.alerts.length===0,'authenticated_status');
-  const observation=initialPause?null:await phase('usage',()=>captureUsage({
+  if(strict) check(health.ok===true && health.alerts.length===0,'authenticated_status');
+  const epochTarget=async()=>{
+    const service=await reads.get(`/accounts/${accountId}/workers/services/${state.workerName}`);
+    const script=service?.default_environment?.script;
+    check(service?.id===state.workerName&&script?.id===state.workerName&&Array.isArray(script.tags)&&script.tags.length===1&&script.tags[0]===state.ownership.marker,'deployment');
+    const target={environment:'staging',accountId,workerName:state.workerName,workerTag:script.tag,ownershipMarker:state.ownership.marker,databaseId:state.database.id,queueId:state.queue.id};
+    const targetDigest=deriveEpochTargetDigest(target);
+    check(env.TALLYMAN_STAGING_GATE_HOLD==='unclaimed-v1','database_controls');
+    await verifyOrdinaryEpochGuard({hold:env.TALLYMAN_STAGING_GATE_HOLD,target,query:async(sql,params)=>{
+      const r=await connection.request('POST',`/accounts/${accountId}/d1/database/${state.database.id}/query`,{sql,params});
+      check(r?.success===true&&Array.isArray(r.result)&&r.result.length===1&&r.result[0].success===true&&Array.isArray(r.result[0].results),'database_inventory');
+      return r.result[0].results;
+    }});
+    return {target,targetDigest};
+  };
+  const epoch=custody?await phase('database_controls',epochTarget):null;
+  const observation=strict?null:await phase('usage',()=>captureUsage({
     api:reads,accountId,manifest:state,peer,now,queueAnalytics:{token,fetcher:analyticsFetch},
   }));
   await phase('final_readback',async()=>{
@@ -223,9 +244,13 @@ async function observeReadiness({ env=process.env, api, ghFetch=fetch, statusFet
     check(same(finalQueue,queue),'final_readback');
     check(same(validateControls(await fixedRead(connection,accountId,state,'controls')),controls),'final_readback');
     check(same(releaseRecord(await fixedRead(connection,accountId,state,'release',[version]),version,identity.commit),record),'final_readback');
-    await verifyProtection({environment:'staging',token:env.GH_TOKEN,fetcher:ghFetch,context:env,operation});
+    if(custody){
+      check(same(await epochTarget(),epoch),'database_controls');
+      check(same(await protectOriginal(env,ghFetch),identity),'source');
+    }else await verifyProtection({environment:'staging',token:env.GH_TOKEN,fetcher:ghFetch,context:env,operation});
   });
-  if(initialPause) return {
+  if(strict) return {
+    ...(custody?{...epoch,repositoryId:identity.repositoryId}:{}),
     source:{ commit:record.commit,runId:record.runId,runAttempt:record.runAttempt,artifactDigest:record.artifactDigest,versionId:version },
     recordDigest:record.recordDigest, state, peer, accountId, queue:queue.stableConfig, controls,
   };
@@ -242,6 +267,8 @@ async function observeReadiness({ env=process.env, api, ghFetch=fetch, statusFet
 export async function readiness(options) { return observeReadiness(options, false); }
 // In-process protected initial-pause runner only; separate strict workflow context.
 export async function initialPauseReadiness(options) { return observeReadiness(options, true); }
+export async function custodyReadiness(options) { return observeReadiness(options, false, true); }
+export async function archiveQualificationReadiness(options) { return observeReadiness(options, false, true, true); }
 export async function main(argv=process.argv.slice(2),env=process.env) {
   check(argv.length===1 && argv[0]==='readiness','source');
   return readiness({env});

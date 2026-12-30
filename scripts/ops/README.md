@@ -146,3 +146,11 @@ A new recovery checkpoint includes prior recovery offsets, slots, and evidence, 
 - [D1 Time Travel](https://developers.cloudflare.com/d1/reference/time-travel/).
 - [D1 database API](https://developers.cloudflare.com/api/resources/d1/subresources/database/).
 - [Worker settings API](https://developers.cloudflare.com/api/resources/workers/subresources/scripts/subresources/settings/).
+
+### Verified production monitoring notification route
+
+On 30 December 2026, native production health run [52729242316](https://github.com/niobium-nz/tallyman/actions/runs/52729242316) passed. The explicitly requested notification-test run [52729457949](https://github.com/niobium-nz/tallyman/actions/runs/52729457949) passed its protected real health read and then intentionally failed at the notification-test marker. The designated owner’s authenticated GitHub in-app CI notification was observed at 23:19 NZDT for that exact failure. This proves the in-app route, not email delivery or activation of the daily schedule. No notification preferences were changed. Actual D1 recovery and other #10 acceptance gates remain outstanding.
+
+### Verified staging storage and restrictive Queue pause
+
+Native small storage proof [52725339759](https://github.com/niobium-nz/tallyman/actions/runs/52725339759) and large fictional storage proof [52731280035](https://github.com/niobium-nz/tallyman/actions/runs/52731280035) passed. Protected one-time staging Queue pause [52731653663](https://github.com/niobium-nz/tallyman/actions/runs/52731653663) passed: independent readback gave explicit delivery_paused=true, exact unchanged producer/consumer and other Queue settings, and unique retained private intent/result verified. This is the restrictive pause and storage-proof receipt only, not measured quiescence, quota headroom, epoch admission, fixture execution or launch. The combined source external epoch hold is still unconfigured; no custody/activation result is claimed.

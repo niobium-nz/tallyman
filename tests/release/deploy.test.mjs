@@ -1,4 +1,6 @@
 import { test } from 'node:test';
+import { createHash } from 'node:crypto';
+import { deriveEpochTargetDigest,EPOCH_CLAIM_ID,EPOCH_CLOSED_ID,EPOCH_CLAIM_TYPE,EPOCH_CLOSED_TYPE,EPOCH_SUBJECT } from '../../scripts/gates/epoch-guard.mjs';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { EventEmitter } from 'node:events';
@@ -9,7 +11,7 @@ import { ReleaseError, readJSON } from '../../scripts/release/common.mjs';
 import { fixture, applyMigrations, manifest, context } from './helpers.mjs';
 
 async function setup(t, { fresh = false, failAt, active = [0], recovery = false, environment = "staging" } = {}) {
-  const f = await fixture(t, { realMigrations: true }), database = new DatabaseSync(':memory:'), events = [];
+  const f = await fixture(t, { realMigrations: true, canonicalResources: true }), database = new DatabaseSync(':memory:'), events = [];
   if (environment === 'production') [f.state, f.peer] = [f.peer, f.state];
   t.after(() => database.close());
   database.exec('PRAGMA foreign_keys=ON');
@@ -22,7 +24,7 @@ async function setup(t, { fresh = false, failAt, active = [0], recovery = false,
         assert.equal(path, `/accounts/${'0'.repeat(32)}/workers/services/${f.state.workerName}`);
         events.push('origin');
         return { id: f.state.workerName, default_environment: { script: { id: f.state.workerName,
-          tag: origin.tag, last_deployed_from: origin.source } } };
+          tag: origin.tag, tags: [f.state.ownership.marker], last_deployed_from: origin.source } } };
       }
       assert.ok(path.endsWith('/time_travel/bookmark')); events.push('bookmark'); return { bookmark: 'private-bookmark' };
     },
@@ -43,11 +45,11 @@ async function setup(t, { fresh = false, failAt, active = [0], recovery = false,
   const inspect = async (_api, _account, _state, _peer, options) => {
     events.push(options?.after ? 'readback' : 'inspect');
     assert.equal(options.queueAudit, true);
-    return { queueConsumerId: 'owned-consumer', hardOff: fresh, version: options?.after ? 'version-new' : 'version-old', secretNames: [] };
+    return { queueConsumerId: 'owned-consumer', queueDeliveryPaused:null, hardOff: fresh, previousMaintenance: fresh, previousApplicationVersion: null, version: options?.after ? 'version-new' : 'version-old', secretNames: [] };
   };
   const smoke = async () => { events.push('smoke'); if (failAt === 'smoke') throw new ReleaseError('simulated_smoke_failure'); return { coverage: 'empty' }; };
   return { ...f, api, cli, inspect, smoke, wait: async () => events.push('wait'), now: () => 1800000000,
-    origin, accountId: '0'.repeat(32), clientId: 'synthetic-client', clientSecret: 'synthetic-secret', ownerEmail: 'synthetic@example.com', database, events };
+    origin, stagingGateHold: 'unclaimed-v1', accountId: '0'.repeat(32), clientId: 'synthetic-client', clientSecret: 'synthetic-secret', ownerEmail: 'synthetic@example.com', database, events };
 }
 test('existing database pauses before migration and retains private rollback evidence', async t => {
   const s = await setup(t, { active: [1, 0] }), receipt = await deployRelease(s);
@@ -227,12 +229,12 @@ test('release Queue ownership and all five settings are confirmed, independent o
   for (const paused of [undefined,false,true]) {
     if (paused === undefined) delete s.result.queue.settings.delivery_paused;
     else s.result.queue.settings.delivery_paused=paused;
-    assert.equal(await inspectReleaseQueue(s.api,'account',s.state),'owned-consumer');
+    assert.deepEqual(await inspectReleaseQueue(s.api,'account',s.state),{queueConsumerId:'owned-consumer',queueDeliveryPaused:paused??null});
   }
   const row=s.result.consumers[0];
   s.result.queue.consumers=[{...row,script_name:row.script}];
   delete s.result.queue.consumers[0].script;
-  assert.equal(await inspectReleaseQueue(s.api,'account',s.state),'owned-consumer');
+  assert.deepEqual(await inspectReleaseQueue(s.api,'account',s.state),{queueConsumerId:'owned-consumer',queueDeliveryPaused:true});
   s.result.queue.consumers[0].script='foreign-worker';
   await assert.rejects(inspectReleaseQueue(s.api,'account',s.state),{code:'release_queue_consumer_mismatch'});
 });
@@ -648,4 +650,101 @@ test('release exact production monitoring pair; missing monitor ID, arbitrary se
   await assert.rejects(inspectDeployment(s.api,'account',s.state,s.peer,options),{code:'access_machine_policy_mismatch'});
   const stage=inspection();
   await assert.rejects(inspectDeployment(stage.api,'account',stage.state,stage.peer,options),{code:'access_machine_policy_mismatch'});
+});
+
+function insertEpochPair(s, { closed = true } = {}) {
+  const targetDigest = deriveEpochTargetDigest({ environment:'staging',accountId:s.accountId,workerName:s.state.workerName,
+    workerTag:s.origin.tag,ownershipMarker:s.state.ownership.marker,databaseId:s.state.database.id,queueId:s.state.queue.id });
+  const claim={schemaVersion:1,state:'claimed',targetDigest,sourceCommit:s.context.commit,releaseRunId:s.context.runId,
+    releaseRunAttempt:s.context.runAttempt,artifactDigest:s.release.artifactDigest,bytesDigest:s.release.bytesDigest,
+    privateIntentDigest:'a'.repeat(64),createdAt:1799990000};
+  const raw=JSON.stringify(claim), insert=s.database.prepare('INSERT INTO audit_events VALUES(?,?,?,?,?)');
+  insert.run(EPOCH_CLAIM_ID,EPOCH_CLAIM_TYPE,EPOCH_SUBJECT,claim.createdAt,raw);
+  if(closed) {
+    const receipt={schemaVersion:1,state:'closed',targetDigest,sourceCommit:claim.sourceCommit,releaseRunId:claim.releaseRunId,
+      releaseRunAttempt:claim.releaseRunAttempt,artifactDigest:claim.artifactDigest,bytesDigest:claim.bytesDigest,
+      claimDigest:createHash('sha256').update(raw).digest('hex'),privateClosureIntentDigest:'b'.repeat(64),
+      restorationReceiptDigest:'c'.repeat(64),quiescenceReceiptDigest:'d'.repeat(64),ledgerReceiptDigest:'e'.repeat(64),createdAt:1799991000};
+    insert.run(EPOCH_CLOSED_ID,EPOCH_CLOSED_TYPE,EPOCH_SUBJECT,receipt.createdAt,JSON.stringify(receipt));
+  }
+}
+test('held, absent and malformed staging epoch metadata stop before even read-only Cloudflare access; production unaffected', async t=>{
+  for(const hold of ['held-v1',undefined,'','unclaimed-v1\n','clear']){
+    const s=await setup(t); await assert.rejects(deployRelease({...s,stagingGateHold:hold}),
+      {code:hold==='held-v1'?'epoch_held':'epoch_hold_unverified'});
+    assert.deepEqual(s.events,[]);
+    assert.equal(s.database.prepare('SELECT scans_paused FROM operational_control').get().scans_paused,0);
+  }
+  const p=await setup(t,{environment:'production'});
+  assert.equal((await deployRelease({...p,stagingGateHold:'held-v1'})).result,'passed');
+});
+test('ordinary staging unclaimed with D1 marker or closed after rewind refuses before pause/journal/migration', async t=>{
+  for(const [hold,marker,code] of [['unclaimed-v1',true,'epoch_unclaimed_conflict'],['closed-v1',false,'epoch_closed_pair_missing']]){
+    const s=await setup(t); if(marker)insertEpochPair(s,{closed:false});
+    await assert.rejects(deployRelease({...s,stagingGateHold:hold}),{code});
+    assert.ok(!s.events.includes('pause')&&!s.events.includes('d1')&&!s.events.includes('deploy'));
+    assert.equal(s.database.prepare("SELECT COUNT(*) n FROM audit_events WHERE event_type='release_record'").get().n,0);
+  }
+  const s=await setup(t);insertEpochPair(s);
+  assert.equal((await deployRelease({...s,stagingGateHold:'closed-v1'})).result,'passed');
+});
+test('established missing audit table and bootstrap without exact maintenance shape fail before pause', async t=>{
+  const s=await setup(t);s.database.exec('DROP TABLE audit_events');
+  await assert.rejects(deployRelease(s),{code:'epoch_audit_table_unverified'});
+  assert.ok(!s.events.includes('pause'));
+  const f=await setup(t,{fresh:true});const inspect=f.inspect;
+  f.inspect=async(...args)=>({...await inspect(...args),previousMaintenance:false});
+  await assert.rejects(deployRelease(f),{code:'epoch_audit_table_unverified'});
+  assert.ok(!f.events.includes('d1'));
+});
+test('epoch row drift at pre-migration and upload fences stops subsequent CLI phase',async t=>{
+  for(const boundary of [2,3]){
+    const s=await setup(t);insertEpochPair(s);let reads=0;
+    const get=s.api.get;
+    s.api.get=async path=>{
+      if(path.includes('/workers/services/')&&++reads===boundary)
+        s.database.prepare('DELETE FROM audit_events WHERE id=?').run(EPOCH_CLOSED_ID);
+      return get(path);
+    };
+    await assert.rejects(deployRelease({...s,stagingGateHold:'closed-v1'}),{code:'epoch_closed_pair_missing'});
+    assert.equal(s.events.includes('deploy'),false);
+    assert.equal(s.events.includes('d1'),boundary===3);
+  }
+});
+test('legacy staging restoration requires explicit unclaimed with no epoch rows; held/closed never generic escape',async t=>{
+  for(const hold of ['held-v1','closed-v1']){
+    const s=await restorationSetup(t);
+    await assert.rejects(deployRelease({...s,stagingGateHold:hold}),{code:hold==='held-v1'?'epoch_held':'epoch_restoration_not_admitted'});
+    assert.deepEqual(s.mutations,[]);
+  }
+  const s=await restorationSetup(t);insertEpochPair(s,{closed:false});
+  await assert.rejects(deployRelease(s),{code:'epoch_unclaimed_conflict'});
+  assert.deepEqual(s.mutations,[]);
+});
+
+test('fresh maintenance bootstrap with unexpected schema objects refuses before any mutation',async t=>{
+  for(const sql of ['CREATE TABLE orphan(id INTEGER)','CREATE VIEW orphan AS SELECT 1 AS id',
+    'CREATE TABLE orphan(id INTEGER); CREATE INDEX orphan_index ON orphan(id)',
+    'CREATE TABLE orphan(id INTEGER); CREATE TRIGGER orphan_trigger AFTER INSERT ON orphan BEGIN SELECT 1; END']){
+    const f=await setup(t,{fresh:true});f.database.exec(sql);
+    await assert.rejects(deployRelease(f),{code:'epoch_audit_table_unverified'});
+    assert.ok(!f.events.includes('pause')&&!f.events.includes('bookmark')&&!f.events.includes('d1')&&!f.events.includes('deploy'));
+  }
+});
+
+test('established staging audit with missing core table refuses before effects',async t=>{
+  for(const name of ['jobs','operational_control','recovery_control']){
+    const s=await setup(t);s.database.exec('DROP TABLE '+name);
+    await assert.rejects(deployRelease(s),{code:'epoch_schema_unverified'});assert.ok(!s.events.includes('pause')&&!s.events.includes('d1')&&!s.events.includes('deploy'));
+  }
+});
+test('release Queue inspection rejects malformed explicit pause state',async()=>{
+  for(const value of [null,0,'false',undefined]){
+    const s=inspection();s.result.queue.settings.delivery_paused=value;await assert.rejects(inspectReleaseQueue(s.api,'account',s.state),{code:'release_queue_pause_unverified'});
+  }
+});
+for(const boundary of [2,3,4])test('Queue pause drift across release boundary '+boundary+' fails closed',async t=>{
+  const s=await setup(t),inspect=s.inspect;let reads=0;
+  s.inspect=async(...args)=>({...await inspect(...args),queueDeliveryPaused:++reads===boundary?false:true});
+  await assert.rejects(deployRelease(s),{code:'release_queue_pause_changed'});assert.equal(s.events.includes('deploy'),boundary===4);assert.equal(s.events.includes('smoke'),false);
 });

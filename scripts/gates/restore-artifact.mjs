@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 // Re-deploy the same sealed staging bytes between cohorts; never rebuild or restore D1.
 import { createHash } from 'node:crypto';
-import { DatabaseSync } from 'node:sqlite';
 import { lstat, mkdir, readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -9,7 +8,7 @@ import { CloudflareAPI } from '../infra/cloudflare.mjs';
 import { RemoteOperations } from '../ops/control.mjs';
 import { verifyInheritanceSource } from '../ops/worker-version.mjs';
 import { CF_VERSION, loadManifests, verifyArtifact } from '../release/artifact.mjs';
-import { deployRelease, deploymentCredentials, inspectDeployment, inspectUploadOrigin } from '../release/deploy.mjs';
+import { deployRelease, deploymentCredentials, inspectDeployment, inspectUploadOrigin, requireStagingReleaseHold, verifyStagingReleaseEpoch } from '../release/deploy.mjs';
 import { runCf } from '../release/cli.mjs';
 import { validateRequest } from './prepare-fixtures.mjs';
 import { resolveFixtureRelease } from './release-record.mjs';
@@ -20,8 +19,8 @@ import { gateError, privatePath, readPrivateJSON, writePrivateJSON } from './pri
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const check = (value, code) => { if (!value) gateError(code); };
 const integer = value => Number.isSafeInteger(value) && value > 0;
-const schemaSQL = `SELECT type,name,tbl_name,sql FROM sqlite_master
-  WHERE name NOT LIKE 'sqlite_%' AND name NOT IN ('d1_migrations','_cf_KV') AND sql IS NOT NULL ORDER BY type,name`;
+import { expectedSchema, schemaSQL } from './schema-readonly.mjs';
+export { expectedSchema } from './schema-readonly.mjs';
 function canonical(value) {
   if (Array.isArray(value)) return value.map(canonical);
   if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b))
@@ -31,15 +30,6 @@ function canonical(value) {
 const encoded = value => JSON.stringify(canonical(value));
 const same = (a, b) => encoded(a) === encoded(b);
 const digest = value => createHash('sha256').update(encoded(value)).digest('hex');
-
-export async function expectedSchema(artifactDir, release) {
-  const database = new DatabaseSync(':memory:');
-  try {
-    database.exec('PRAGMA foreign_keys=ON');
-    for (const migration of release.migrations) database.exec(await readFile(join(artifactDir, 'migrations', migration.path), 'utf8'));
-    return database.prepare(schemaSQL).all();
-  } finally { database.close(); }
-}
 
 /** Verify schema and retain a bounded digest of all durable app data except the expected pause/journal writes. */
 export async function databaseSnapshot(operator, schema, release, restorationRecordId) {
@@ -107,6 +97,7 @@ export async function restoreArtifact({ activationFile, stopFile, artifactDir, h
   quiescenceVerified, headroomReviewed, manifestDir = join(root, 'infra/environments'), lockfile = join(root, 'package-lock.json'),
   deploymentDir = join(root, '.cloudflare/output/v1'), env = process.env, api, cli, smoke,
   now = () => Math.floor(Date.now() / 1000) }) {
+  requireStagingReleaseHold(env.TALLYMAN_STAGING_GATE_HOLD, { restoration: true });
   check(quiescenceVerified === true && headroomReviewed === true, 'restoration_reviews_required');
   check(typeof now === 'function' && integer(now()), 'restoration_invalid_clock');
   check(typeof restorationId === 'string' && /^[a-z0-9][a-z0-9-]{0,31}$/.test(restorationId), 'invalid_restoration_id');
@@ -133,7 +124,10 @@ export async function restoreArtifact({ activationFile, stopFile, artifactDir, h
   const target = { api, accountId: credentials.accountId, state, peer, ownerEmail: credentials.ownerEmail, clientId,
     operator, commit: release.commit, now };
   const before = await inspectPaused(target), schema = await expectedSchema(artifactDir, release);
-  await inspectUploadOrigin(api, credentials.accountId, state);
+  const origin = await inspectUploadOrigin(api, credentials.accountId, state, { requireOwnedMarker: true });
+  const epochTables = await operator.query("SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('operational_control','audit_events','jobs','recovery_control')");
+  await verifyStagingReleaseEpoch({ hold: env.TALLYMAN_STAGING_GATE_HOLD, state, accountId: credentials.accountId,
+    origin, tables: epochTables, snapshot: before, query: (sql, params) => operator.query(sql, params), restoration: true });
   const databaseBefore = await databaseSnapshot(operator, schema, release, recordId);
   const output = resolve(outputDir);
   await privatePath(join(output, 'intent.json'), { createParent: true });
@@ -161,6 +155,7 @@ export async function restoreArtifact({ activationFile, stopFile, artifactDir, h
     const receipt = await deployRelease({ state, peer, release, artifactDir, outputDir: deploymentDir,
       context: { commit: release.commit, runId: release.runId, runAttempt: release.runAttempt },
       lockfile, accountId: credentials.accountId, api, clientId, clientSecret, ownerEmail: credentials.ownerEmail, now,
+      stagingGateHold: env.TALLYMAN_STAGING_GATE_HOLD,
       privateFile: join(output, 'deployment.json'), restoration: { id: restorationId, originalReleaseId: source.originalId,
         originalReleaseRecord: source.originalRaw }, cli: cli ?? (args => runCf(args, { cwd: root, env })), ...(smoke ? { smoke } : {}),
       verifyRestoration: async ({ deployedVersion }) => {

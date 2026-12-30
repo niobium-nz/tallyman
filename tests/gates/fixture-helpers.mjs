@@ -8,8 +8,8 @@ import { buildFixtureBatch } from '../../scripts/gates/fixture.mjs';
 import { QUOTAS } from '../../scripts/gates/contract.mjs';
 
 export const NOW = 1_800_000_000, CRON = '*/15 * * * *';
-export async function setupFixtureStart(t, stage = 'pilot') {
-  const f = await fixture(t, { realMigrations: true });
+export async function setupFixtureStart(t, stage = 'pilot', { canonicalResources = false } = {}) {
+  const f = await fixture(t, { realMigrations: true, canonicalResources });
   const privateDir = await mkdtemp(join(tmpdir(), 'tallyman-start-test-')); t.after(() => rm(privateDir, { recursive: true, force: true }));
   const db = new DatabaseSync(':memory:'); t.after(() => db.close()); db.exec('PRAGMA foreign_keys=ON'); await applyMigrations(db, f.migrationsDir);
   const request = { schemaVersion: 1, environment: 'staging', runId: 'start-synthetic', stage, scheduledAt: NOW,
@@ -50,7 +50,7 @@ export async function setupFixtureStart(t, stage = 'pilot') {
       remote.onRead?.(path);
       if (path.endsWith('/subscriptions')) return [{ state: 'Provisioned', price: 0, rate_plan: { id: 'teams_free' } }];
       if (path.endsWith(`/workers/services/${f.state.workerName}`)) return { id: f.state.workerName,
-        default_environment: { script: { id: f.state.workerName, tag: 'synthetic-tag', last_deployed_from: remote.uploadOrigin ?? 'wrangler' } } };
+        default_environment: { script: { id: f.state.workerName, tag: 'synthetic-tag', tags: [f.state.ownership.marker], last_deployed_from: remote.uploadOrigin ?? 'wrangler' } } };
       if (path.endsWith('/settings')) return structuredClone(remote.settings);
       if (path.endsWith('/versions?per_page=1')) return { items: [{ id: remote.latestVersion ?? remote.version }] };
       if (path.includes('/versions/')) return { id: remote.version, resources: { bindings: structuredClone(remote.versionBindings ?? remote.settings.bindings) } };

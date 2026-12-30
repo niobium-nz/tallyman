@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { emptyManifest } from '../../scripts/infra/reconcile.mjs';
 import { expectedSchema } from '../../scripts/gates/restore-artifact.mjs';
-import { readiness,initialPauseReadiness,main } from '../../scripts/gates/readiness.mjs';
+import { readiness,initialPauseReadiness,custodyReadiness,archiveQualificationReadiness,main } from '../../scripts/gates/readiness.mjs';
 import { fileURLToPath } from 'node:url';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -29,8 +29,10 @@ function manifest(environment) {
   s.access.servicePolicyId=environment+'-machine-policy';s.access.audience=environment+'-audience-id';
   s.access.issuer='https://synthetic.cloudflareaccess.com';s.domain.id=environment+'-domain-id';return s;
 }
-async function fixture() {
+async function fixture(custodyMode=false) {
   const state=manifest('staging'),peer=manifest('production'), account='/accounts/'+ACCOUNT,worker=account+'/workers/scripts/'+state.workerName;
+  if(custodyMode){state.database.id='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';peer.database.id='bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee';}
+  const epochRows=[];
   const schema=(await expectedSchema(ROOT,{migrations:migrations.map(path=>({path}))})).map(({type,name,tbl_name})=>({type,name,tbl_name}));
   const bindings=[
     {name:'DB',type:'d1',id:state.database.id},{name:'JOBS',type:'queue',queue_name:state.queue.name},
@@ -65,6 +67,7 @@ async function fixture() {
     async get(path){
       calls.push(['GET',path]);
       if(path===account+'/subscriptions')return [{state:'Provisioned',price:0,rate_plan:{id:'teams_free'}}];
+      if(custodyMode&&path===account+'/workers/services/'+state.workerName)return {id:state.workerName,default_environment:{script:{id:state.workerName,tag:'fictional_service-tag',tags:[state.ownership.marker]}}};
       if(path===worker+'/settings')return {bindings:structuredClone(bindings)};
       if(path===worker+'/schedules')return {schedules:[]};
       if(path===worker+'/subdomain')return {enabled:false,previews_enabled:false};
@@ -96,8 +99,9 @@ async function fixture() {
         else if(body.sql.includes('FROM operational_control'))result=rows.controls;
         else if(body.sql.includes("event_type='release_record'")) {
           assert.deepEqual(body.params,[version]);result=[{id:rows.releaseId,details_json:JSON.stringify(record)}];
-        } else assert.fail('not a fixed read query');
-        return {result:[{success:true,results:structuredClone(result)}]};
+        } else if(custodyMode&&body.sql.includes('WHERE id IN (?,?) OR event_type IN (?,?)'))result=epochRows;
+        else assert.fail('not a fixed read query');
+        return {success:true,result:[{success:true,results:structuredClone(result)}]};
       }
       assert.equal(method,'GET');assert.equal(body,undefined);
       if(path===account+'/d1/database')return {result:[{uuid:state.database.id,name:state.database.name,file_size:12288},
@@ -109,6 +113,7 @@ async function fixture() {
     },
   };
   const ghFetch=async(url,options)=>{
+    if(custodyMode&&url==='https://api.github.com/repos/niobium-nz/tallyman')return Response.json({id:71,full_name:'niobium-nz/tallyman',default_branch:'main'});
     assert.ok(url.startsWith('https://api.github.com/repos/niobium-nz/tallyman/'));
     assert.equal(options.redirect,'error');assert.equal(options.headers.Authorization,'Bearer '+GH);
     calls.push(['GITHUB',url]);
@@ -135,7 +140,9 @@ async function fixture() {
   const initialEnv={...env,GITHUB_WORKFLOW_REF:'niobium-nz/tallyman/.github/workflows/initial-pause.yml@refs/heads/main',GITHUB_JOB:'initial-pause'};
   const initial=(overrides={})=>initialPauseReadiness({env:initialEnv,api,ghFetch,statusFetch,now:()=>NOW,
     load:async()=>({state,peer}),...overrides});
-  return {run,initial,initialEnv,api,ghFetch,statusFetch,state,peer,bindings,queue,controls,record,rows,status,gh,calls,setVersion:v=>{version=v;}};
+  const custodyEnv={...env,GITHUB_WORKFLOW_REF:'niobium-nz/tallyman/.github/workflows/original-custody.yml@refs/heads/main',GITHUB_JOB:'original-custody',TALLYMAN_STAGING_GATE_HOLD:'unclaimed-v1'};
+  const custody=(overrides={})=>custodyReadiness({env:custodyEnv,api,ghFetch,statusFetch,now:()=>NOW,load:async()=>({state,peer}),...overrides});
+  return {custody,custodyEnv,epochRows,run,initial,initialEnv,api,ghFetch,statusFetch,state,peer,bindings,queue,controls,record,rows,status,gh,calls,setVersion:v=>{version=v;}};
 }
 
 test('readiness verifies actual paused release, migration/index inventory and authenticated status; no activation/evidence claim',async()=>{
@@ -395,4 +402,30 @@ test('lost result write response leaves exact prior intent and no subsequent Que
   delete f.queue.settings.delivery_paused;
   await assert.rejects(f.run());
   assert.equal(f.calls.patches,1);assert.equal(f.evidence.size,2);
+});
+
+test('custody private readiness requires explicit paused queue, current release, fixed empty global epoch rows and no cloud writes',async()=>{
+  const f=await fixture(true);f.queue.settings.delivery_paused=true;
+  const r=await f.custody();assert.equal(r.source.commit,COMMIT);assert.equal(r.target.workerTag,'fictional_service-tag');assert.equal(r.repositoryId,71);
+  assert.equal(r.targetDigest.length,64);assert.ok(f.calls.filter(c=>c[0]==='POST').every(c=>c[2].startsWith('SELECT ')));
+  assert.ok(!f.calls.some(c=>c[0]==='ANALYTICS'));
+  f.epochRows.push({id:'staging-gate-epoch-v1-claim'});await assert.rejects(f.custody());
+});
+test('custody refuses omitted/unpaused queue, held metadata, wrong main and unsafe controls',async()=>{
+  const f=await fixture(true);await assert.rejects(f.custody());
+  f.queue.settings.delivery_paused=false;await assert.rejects(f.custody());
+  f.queue.settings.delivery_paused=true;
+  await assert.rejects(f.custody({env:{...f.custodyEnv,TALLYMAN_STAGING_GATE_HOLD:'held-v1'}}));
+  f.controls.unknown_jobs=1;await assert.rejects(f.custody());
+  f.controls.unknown_jobs=0;f.gh.main.commit.sha='f'.repeat(40);await assert.rejects(f.custody());
+});
+
+test('qualification uses distinct strict protected context and same paused idle empty epoch readback, with no evidence credentials',async()=>{
+  const f=await fixture(true);f.queue.settings.delivery_paused=true;
+  const qualificationEnv={...f.custodyEnv,GITHUB_WORKFLOW_REF:'niobium-nz/tallyman/.github/workflows/original-archive-qualification.yml@refs/heads/main',GITHUB_JOB:'original-archive-qualification'};
+  const run=(overrides={})=>archiveQualificationReadiness({env:qualificationEnv,api:f.api,ghFetch:f.ghFetch,statusFetch:f.statusFetch,now:()=>NOW,load:async()=>({state:f.state,peer:f.peer}),...overrides});
+  const r=await run();assert.equal(r.source.commit,COMMIT);assert.ok(f.calls.filter(c=>c[0]==='POST').every(c=>c[2].startsWith('SELECT ')));
+  await assert.rejects(run({env:{...qualificationEnv,TALLYMAN_GATE_EVIDENCE_TOKEN:'fictional-forbidden'}}));
+  await assert.rejects(run({env:{...qualificationEnv,GITHUB_JOB:'original-custody'}}));
+  f.queue.settings.delivery_paused=false;await assert.rejects(run());
 });

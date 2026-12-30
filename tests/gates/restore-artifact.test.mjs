@@ -31,7 +31,7 @@ function refreshHeadroom(s, at, jobs = 100) {
   }
 }
 async function setup(t, { terminal = true } = {}) {
-  const s = await setupFixtureStart(t), api = s.options.api;
+  const s = await setupFixtureStart(t, 'pilot', { canonicalResources: true }), api = s.options.api;
   let sequence = 10;
   const nextVersion = () => `00000000-0000-4000-8000-${String(sequence++).padStart(12, '0')}`;
   s.remote.afterPatch = () => { s.remote.version = nextVersion(); };
@@ -72,7 +72,7 @@ async function setup(t, { terminal = true } = {}) {
   return { ...s, originalId, originalRaw, restore, operator,
     restoreOptions: { activationFile, stopFile: join(stopDir, 'result.json'), artifactDir: s.artifactDir,
       headroomFile: s.options.headroomFile, restorationId: 'between-cohorts', outputDir, deploymentDir,
-      manifestDir: s.options.manifestDir, lockfile: s.lockfile, env: { ...s.options.env, ACCESS_SERVICE_TOKEN_SECRET: 'synthetic-secret' },
+      manifestDir: s.options.manifestDir, lockfile: s.lockfile, env: { ...s.options.env, TALLYMAN_STAGING_GATE_HOLD: 'unclaimed-v1', ACCESS_SERVICE_TOKEN_SECRET: 'synthetic-secret' },
       quiescenceVerified: true, headroomReviewed: true, api, cli, smoke, now: s.options.now } };
 }
 
@@ -221,4 +221,13 @@ test('restoration CLI requires explicit staging scope and both owner reviews', (
   for (const argv of [args.filter(value => value !== '--apply'), args.filter(value => value !== '--quiescence-verified'),
     args.filter(value => value !== '--headroom-reviewed'), args.map(value => value === 'staging' ? 'production' : value), [...args, '--activate']])
     assert.throws(() => argumentsFor(argv));
+});
+test('held or closed legacy local restoration refuses before any deployment or private restoration intent', async t => {
+  const s = await setup(t);
+  for (const hold of ['held-v1','closed-v1']) {
+    await assert.rejects(restoreArtifact({...s.restoreOptions,env:{...s.restoreOptions.env,TALLYMAN_STAGING_GATE_HOLD:hold}}),
+      {code:hold==='held-v1'?'epoch_held':'epoch_restoration_not_admitted'});
+    assert.equal(s.restore.cliCalls,0);
+    await assert.rejects(stat(join(s.restoreOptions.outputDir,'intent.json')));
+  }
 });

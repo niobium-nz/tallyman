@@ -1,22 +1,26 @@
 import { test } from 'node:test';
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { deriveEpochTargetDigest, EPOCH_CLAIM_ID, EPOCH_CLOSED_ID, EPOCH_CLAIM_TYPE, EPOCH_CLOSED_TYPE, EPOCH_SUBJECT, EPOCH_ROWS_SQL, EPOCH_ROWS_PARAMS } from '../../scripts/gates/epoch-guard.mjs';
 import assert from 'node:assert/strict';
 import { CloudflareAPI, credentials, endpointCategory, InfraError } from '../../scripts/infra/cloudflare.mjs';
 import { emptyManifest, reconcile, validateManifest } from '../../scripts/infra/reconcile.mjs';
 import { argumentsFor, verifyReady } from '../../scripts/infra/bootstrap.mjs';
 
-const config = { accountId: 'a'.repeat(32), zoneId: 'b'.repeat(32), token: 'synthetic-secret', email: 'owner@example.test' };
+const config = { accountId: 'a'.repeat(32), zoneId: 'b'.repeat(32), token: 'synthetic-secret', email: 'owner@example.test', stagingGateHold: 'unclaimed-v1' };
 const prefix = `/accounts/${config.accountId}`;
 const copy = value => structuredClone(value);
 
 class SyntheticAPI {
   constructor() {
-    this.calls = []; this.subscriptions = [{ state: 'Provisioned', price: 0, rate_plan: { id: 'teams_free' } }]; this.databases = []; this.queues = []; this.scripts = [];
+    this.calls = []; this.reads = []; this.epochReads = []; this.epochTables = []; this.epochRows = []; this.userTables = []; this.subscriptions = [{ state: 'Provisioned', price: 0, rate_plan: { id: 'teams_free' } }]; this.databases = []; this.queues = []; this.scripts = [];
     this.domains = []; this.apps = []; this.idps = []; this.users = []; this.records = []; this.routes = []; this.org = null; this.serviceTokens = [];
     this.settings = {}; this.subdomains = {}; this.policies = {}; this.consumers = {}; this.schedules = {};
   }
   async optional(path) { try { return await this.get(path); } catch (e) { if (e.status === 404) return null; throw e; } }
   async list(path) { const result = await this.get(path); assert.ok(Array.isArray(result)); return result; }
   async get(path) {
+    this.reads.push(path);
     if (path === `/zones/${config.zoneId}`) return { name: 'niobium.co.nz', status: 'active', account: { id: config.accountId } };
     if (path === `/zones/${config.zoneId}/dns_records`) return copy(this.records);
     if (path === `/zones/${config.zoneId}/workers/routes`) return copy(this.routes);
@@ -26,6 +30,16 @@ class SyntheticAPI {
     if (Object.hasOwn(map, p)) return copy(map[p]);
     if (p === '/access/organizations') { if (!this.org) throw new InfraError('not_found', 'Not found', 404); return copy(this.org); }
     let m;
+    if ((m=p.match(/^\/workers\/services\/([^/]+)$/))) {
+      const row=this.scripts.find(item=>item.id===m[1]);
+      return row?{id:row.id,default_environment:{script:{id:row.id,tag:row.tag,tags:this.settings[row.id].tags}}}:null;
+    }
+    if ((m = p.match(/^\/workers\/scripts\/([^/]+)\/deployments$/))) {
+      return copy(this.activeDeployments ?? {deployments:[{created_on:'2026-12-30T00:00:00Z',versions:[{version_id:'synthetic-version',percentage:100}]}]});
+    }
+    if ((m = p.match(/^\/workers\/scripts\/([^/]+)\/versions\/([^/]+)$/))) {
+      return copy(this.activeVersionDetail ?? {id:m[2],resources:{bindings:this.settings[m[1]].bindings}});
+    }
     if ((m = p.match(/^\/workers\/scripts\/([^/]+)\/(settings|subdomain|schedules)$/))) {
       const collection = { settings: this.settings, subdomain: this.subdomains, schedules: this.schedules }[m[2]];
       return copy(collection[m[1]] ?? (m[2] === 'schedules' ? { schedules: [] } : null));
@@ -34,6 +48,17 @@ class SyntheticAPI {
     if ((m = p.match(/^\/queues\/([^/]+)\/consumers$/))) return copy(this.consumers[m[1]] ?? []);
     if ((m = p.match(/^\/queues\/([^/]+)$/))) return copy(this.queues.find(q => q.queue_id === m[1]));
     assert.fail(`Unhandled synthetic GET ${p}`);
+  }
+  async request(method,path,body) {
+    assert.equal(method,'POST');
+    assert.ok(this.databases.some(d=>path===prefix+'/d1/database/'+d.uuid+'/query'));
+    this.epochReads.push(copy(body));
+    let rows;
+    if (body.sql === EPOCH_ROWS_SQL) {assert.deepEqual(body.params,[...EPOCH_ROWS_PARAMS]);rows=this.epochRows;}
+    else if (body.sql.includes("name IN ('operational_control','audit_events','jobs','recovery_control')")) {assert.deepEqual(body.params,[]);rows=this.epochTables;}
+    else if (body.sql.includes("name<>'_cf_KV'")) {assert.deepEqual(body.params,[]);rows=this.userTables;}
+    else assert.fail('unexpected synthetic epoch query');
+    return {success:true,result:[{success:true,results:copy(rows)}]};
   }
   async write(method, path, body) {
     const p = path.slice(prefix.length); this.calls.push({ method, path: p, body });
@@ -48,8 +73,8 @@ class SyntheticAPI {
       if (method === 'POST') { const value = { ...copy(body), id: next('policy', policies.length) }; policies.push(value); return copy(value); }
       const i = policies.findIndex(policy => policy.id === m[2]); policies[i] = { ...copy(body), id: m[2] }; return copy(policies[i]);
     }
-    if (p === '/d1/database') { const value = { name: body.name, uuid: next('database', this.databases.length), file_size: 0 }; this.databases.push(value); return copy(value); }
-    if (p === '/queues') { const value = { ...copy(body), queue_id: next('queue', this.queues.length), producers: [] }; this.queues.push(value); return copy(value); }
+    if (p === '/d1/database') { const value = { name: body.name, uuid: '00000000-0000-4000-8000-'+String(this.databases.length+1).padStart(12,'0'), file_size: 0 }; this.databases.push(value); return copy(value); }
+    if (p === '/queues') { const value = { ...copy(body), queue_id: 'c'.repeat(24)+String(this.queues.length+1).padStart(8,'0'), producers: [] }; this.queues.push(value); return copy(value); }
     if ((m = p.match(/^\/queues\/([^/]+)$/))) { Object.assign(this.queues.find(q => q.queue_id === m[1]).settings, body.settings); return {}; }
     if ((m = p.match(/^\/queues\/([^/]+)\/consumers(?:\/([^/]+))?$/))) {
       const values = this.consumers[m[1]] ??= [];
@@ -58,7 +83,7 @@ class SyntheticAPI {
     }
     if ((m = p.match(/^\/workers\/scripts\/([^/]+)$/))) {
       assert.ok(body instanceof FormData); this.settings[m[1]] = JSON.parse(await body.get('metadata').text());
-      this.scripts.push({ id: m[1] }); this.subdomains[m[1]] = { enabled: true, previews_enabled: true }; return {};
+      this.scripts.push({ id: m[1],tag:'synthetic_service_'+(this.scripts.length+1) }); this.subdomains[m[1]] = { enabled: true, previews_enabled: true }; return {};
     }
     if ((m = p.match(/^\/workers\/scripts\/([^/]+)\/subdomain$/))) { this.subdomains[m[1]] = copy(body); return {}; }
     if (p === '/workers/domains') {
@@ -184,6 +209,8 @@ test('an active or unreadable external recovery lock blocks plan and apply befor
 
 test('an absent, empty or explicitly clear recovery lock permits an idempotent apply', async () => {
   const f = await fixture(); await f.run(); f.api.calls = [];
+  // This recovery-lock case represents a schema-bearing deployed target.
+  f.api.epochTables=['operational_control','audit_events','jobs','recovery_control'].map(name=>({name}));
   await f.run();
   f.api.settings[f.state.workerName].bindings.push({ name: 'RECOVERY_LOCK', type: 'plain_text', text: '' });
   const report = await f.run();
@@ -465,6 +492,122 @@ test('enrollment cannot mutate without immediate exact protected context recheck
   assert.equal(f.api.calls.length,0);
 });
 
+
+const establishedTables = ['operational_control','audit_events','jobs','recovery_control'].map(name=>({name}));
+test('staging infrastructure held or unverified external metadata refuses before any read/write/checkpoint', async () => {
+  for (const value of [undefined,'held-v1','wrong','unclaimed-v1\n']) {
+    const f=await fixture();
+    await assert.rejects(f.run('apply',{config:{...config,stagingGateHold:value}}),
+      {code:value==='held-v1'?'epoch_held':'epoch_hold_unverified'});
+    assert.equal(f.api.reads.length,0); assert.equal(f.api.calls.length,0);assert.equal(f.checkpoints.length,0);
+    const plan=await f.run('plan',{config:{...config,stagingGateHold:value}});
+    assert.equal(plan.plan,'not evaluated');
+    assert.equal(plan.epochHold,value==='held-v1'?'held':'unverified');
+    assert.equal(f.api.calls.length,0);
+  }
+});
+
+test('established staging exact empty epoch admits read-only plan and ordinary apply', async () => {
+  const f=await fixture();await f.run();f.api.epochTables=copy(establishedTables);
+  f.api.epochRows=[];f.api.epochReads=[];f.api.calls=[];
+  const plan=await f.run('plan');assert.deepEqual(plan.actions,[]);
+  assert.ok(f.api.epochReads.some(r=>r.sql===EPOCH_ROWS_SQL));assert.equal(f.api.calls.length,0);
+  f.api.epochReads=[];const applied=await f.run('apply');
+  assert.deepEqual(applied.actions,[]);assert.ok(f.api.epochReads.some(r=>r.sql===EPOCH_ROWS_SQL));
+  assert.equal(f.api.calls.length,0);
+});
+
+test('ordinary unclaimed infrastructure refuses existing epoch marker before mutation/checkpoint', async () => {
+  const f=await fixture();await f.run();f.api.epochTables=copy(establishedTables);
+  f.api.epochRows=[{id:EPOCH_CLAIM_ID}];f.api.calls=[];const checkpoints=f.checkpoints.length;
+  await assert.rejects(f.run('apply'),{code:'epoch_unclaimed_conflict'});
+  assert.equal(f.api.calls.length,0);assert.equal(f.checkpoints.length,checkpoints);
+});
+
+test('closed infrastructure requires the exact linked immutable claim and closure; rewind refuses', async () => {
+  const f=await fixture();await f.run();f.api.epochTables=copy(establishedTables);f.api.calls=[];
+  const targetDigest=deriveEpochTargetDigest({environment:'staging',accountId:config.accountId,workerName:f.state.workerName,
+    workerTag:f.api.scripts[0].tag,ownershipMarker:f.state.ownership.marker,databaseId:f.state.database.id,queueId:f.state.queue.id});
+  const common={schemaVersion:1,targetDigest,sourceCommit:'1'.repeat(40),releaseRunId:'101',releaseRunAttempt:'1',
+    artifactDigest:'2'.repeat(64),bytesDigest:'3'.repeat(64)};
+  const claim=JSON.stringify({...common,state:'claimed',privateIntentDigest:'4'.repeat(64),createdAt:1});
+  const closed=JSON.stringify({...common,state:'closed',claimDigest:createHash('sha256').update(claim).digest('hex'),privateClosureIntentDigest:'5'.repeat(64),
+    restorationReceiptDigest:'6'.repeat(64),quiescenceReceiptDigest:'7'.repeat(64),ledgerReceiptDigest:'8'.repeat(64),createdAt:2});
+  f.api.epochRows=[
+    {id:EPOCH_CLAIM_ID,event_type:EPOCH_CLAIM_TYPE,subject_id:EPOCH_SUBJECT,created_at:1,details_json:claim},
+    {id:EPOCH_CLOSED_ID,event_type:EPOCH_CLOSED_TYPE,subject_id:EPOCH_SUBJECT,created_at:2,details_json:closed}
+  ];
+  assert.deepEqual((await f.run('apply',{config:{...config,stagingGateHold:'closed-v1'}})).actions,[]);
+  f.api.epochRows.pop();const checkpoints=f.checkpoints.length;
+  await assert.rejects(f.run('apply',{config:{...config,stagingGateHold:'closed-v1'}}),{code:'epoch_closed_pair_missing'});
+  assert.equal(f.api.calls.length,0);assert.equal(f.checkpoints.length,checkpoints);
+});
+
+test('missing audit on established nonmaintenance target and any application table refuses', async () => {
+  for (const change of [f=>f.api.settings[f.state.workerName].bindings.push({name:'APPLICATION_VERSION',type:'plain_text',text:'1'.repeat(40)}),
+    f=>{f.api.userTables=[{name:'unverified_table'}];}]) {
+    const f=await fixture();await f.run();change(f);f.api.calls=[];const checkpoints=f.checkpoints.length;
+    await assert.rejects(f.run('apply'),{code:'epoch_audit_table_unverified'});
+    assert.equal(f.api.calls.length,0);assert.equal(f.checkpoints.length,checkpoints);
+  }
+});
+
+test('production infrastructure does not consume staging hold or D1 epoch reads', async () => {
+  const f=await fixture('production');
+  await f.run('apply',{config:{...config,stagingGateHold:undefined}});
+  assert.equal(f.api.epochReads.length,0);
+});
+
+
+test('staging fixed epoch SELECT denial refuses before any ordinary effect', async () => {
+  const f=await fixture();await f.run();f.api.epochTables=copy(establishedTables);
+  const original=f.api.request.bind(f.api);f.api.request=async(method,path,body)=>{
+    if(body.sql===EPOCH_ROWS_SQL)throw new Error('fictional denial');return original(method,path,body);
+  };
+  f.api.calls=[];const checkpoints=f.checkpoints.length;
+  await assert.rejects(f.run('apply'),{code:'epoch_rows_unavailable'});
+  assert.equal(f.api.calls.length,0);assert.equal(f.checkpoints.length,checkpoints);
+});
+
+test('closed hold never turns missing audit schema into fresh bootstrap', async () => {
+  const f=await fixture();await f.run();f.api.calls=[];const checkpoints=f.checkpoints.length;
+  await assert.rejects(f.run('apply',{config:{...config,stagingGateHold:'closed-v1'}}),{code:'epoch_audit_table_unverified'});
+  assert.equal(f.api.calls.length,0);assert.equal(f.checkpoints.length,checkpoints);
+});
+
+test('staging infrastructure workflow gates epoch metadata before protected cloud apply and checkpoints', async () => {
+  const yaml=await readFile(new URL('../../.github/workflows/infrastructure.yml',import.meta.url),'utf8');
+  const preflight=yaml.indexOf('id: epoch-hold'), cloud=yaml.indexOf('CLOUDFLARE_API_TOKEN:');
+  assert.ok(preflight>0&&cloud>preflight);
+  assert.match(yaml,/if: inputs.apply && inputs.environment == 'staging'/);
+  assert.match(yaml,/steps.epoch-hold.outcome == 'success'/);
+  assert.match(yaml,/TALLYMAN_STAGING_GATE_HOLD: \$\{\{ inputs.environment == 'staging' && secrets.TALLYMAN_STAGING_GATE_HOLD \|\| '' \}\}/);
+});
+
+test('existing pre-schema Worker requires exact sole active 100% maintenance version, not only current settings', async () => {
+  for (const change of [
+    f=>{f.api.activeVersionDetail={id:'synthetic-version',resources:{bindings:[...copy(f.api.settings[f.state.workerName].bindings),{name:'APPLICATION_VERSION',type:'plain_text',text:'1'.repeat(40)}]}};},
+    f=>{f.api.activeVersionDetail={id:'wrong-version',resources:{bindings:copy(f.api.settings[f.state.workerName].bindings)}};},
+    f=>{f.api.activeDeployments={deployments:[{created_on:'2026-12-30T00:00:00Z',versions:[{version_id:'synthetic-version',percentage:50},{version_id:'other-version',percentage:50}]}]};},
+    f=>{f.api.activeDeployments={deployments:[{created_on:'2026-12-30T00:00:00Z',versions:[{version_id:'synthetic-version',percentage:100}]},{created_on:'2026-12-30T00:00:00Z',versions:[{version_id:'other-version',percentage:100}]}]};},
+  ]) {
+    const f=await fixture();await f.run();change(f);f.api.calls=[];const checkpoints=f.checkpoints.length;
+    await assert.rejects(f.run('apply'),{code:'epoch_audit_table_unverified'});
+    assert.equal(f.api.calls.length,0);assert.equal(f.checkpoints.length,checkpoints);
+  }
+});
+test('workflow persists/uploads only after actual local changed ownership manifest and clean baseline', async () => {
+  const yaml=await readFile(new URL('../../.github/workflows/infrastructure.yml',import.meta.url),'utf8');
+  const pre=yaml.indexOf('id: manifest-baseline'), effect=yaml.indexOf('name: Reconcile approved Free infrastructure');
+  const detector=yaml.indexOf('id: manifest-checkpoint'), persist=yaml.indexOf('name: Persist ownership checkpoints');
+  assert.ok(pre>0&&effect>pre&&detector>effect&&persist>detector);
+  assert.match(yaml,/steps.manifest-baseline.outcome == 'success'/);
+  assert.equal((yaml.match(/git status --porcelain --untracked-files=all -- infra\/environments\/staging\.json infra\/environments\/production\.json/g)||[]).length,2);
+  assert.match(yaml,/echo "changed=true" >> "\$GITHUB_OUTPUT"; else echo "changed=false" >> "\$GITHUB_OUTPUT"/);
+  assert.equal((yaml.match(/steps.manifest-checkpoint.outputs.changed == 'true'/g)||[]).length,2);
+  assert.doesNotMatch(yaml,/echo "\$changed"/);
+});
+
 // The actual Cloudflare application inventory mirrors the full policies array.
 // Only the existing machine entry's include and its updated timestamp change.
 async function mirroredMonitorFixture(transform = (_, entries) => entries, referenceOnly = false) {
@@ -536,4 +679,18 @@ test('mirrored owner/foreign policy, non-include machine drift or changed shape 
     await assert.rejects(f.run('apply',{config:pair,ready:async()=>assert.fail('unexpected readiness')}),{code:'readback_failed'});
     assert.equal(f.api.calls.length,1);assert.equal(f.checkpoints.length,checkpoints);
   }
+});
+
+test('retention repair preserves explicit paused/false or omitted queue delivery state',async()=>{
+  for(const paused of [true,false,undefined]){
+    const f=await fixture();await f.run();f.api.queues[0].settings.message_retention_period=1;
+    if(paused!==undefined)f.api.queues[0].settings.delivery_paused=paused;
+    const count=f.api.calls.length;await f.run();assert.equal(f.api.queues[0].settings.delivery_paused,paused);
+    assert.deepEqual(f.api.calls.slice(count).filter(c=>c.method==='PATCH').map(c=>c.body),[{settings:{message_retention_period:86400,delivery_delay:0}}]);
+  }
+});
+test('retention repair stops immediately if native readback altered queue pause',async()=>{
+  const f=await fixture();await f.run();f.api.queues[0].settings.message_retention_period=1;f.api.queues[0].settings.delivery_paused=true;
+  const write=f.api.write.bind(f.api);f.api.write=async(...args)=>{const result=await write(...args);if(args[0]==='PATCH')f.api.queues[0].settings.delivery_paused=false;return result;};
+  await assert.rejects(f.run(),{code:'readback_failed'});
 });

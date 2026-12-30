@@ -17,7 +17,7 @@ export function manifest(environment) {
   state.domain.id = `${prefix}-domain-id`;
   return state;
 }
-export async function fixture(t, { realMigrations = false } = {}) {
+export async function fixture(t, { realMigrations = false, canonicalResources = false } = {}) {
   await mkdir('.cloudflare/release/tests', { recursive: true });
   const root = await mkdtemp('.cloudflare/release/tests/case-');
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -45,8 +45,13 @@ export async function fixture(t, { realMigrations = false } = {}) {
   const lockfile = join(root, 'package-lock.json'); await writeFile(lockfile, '{"lockfileVersion":3}');
   const artifactDir = join(root, 'artifact');
   const release = await sealArtifact({ sourceDir, artifactDir, migrationsDir, lockfile, context });
+  const state = manifest('staging'), peer = manifest('production');
+  if (canonicalResources) {
+    state.database.id = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'; state.queue.id = '2'.repeat(32);
+    peer.database.id = 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff'; peer.queue.id = '3'.repeat(32);
+  }
   return { root, sourceDir, migrationsDir, lockfile, artifactDir, release, context,
-    state: manifest('staging'), peer: manifest('production'), outputDir: join(root, 'output'), privateFile: join(root, 'private/record.json') };
+    state, peer, outputDir: join(root, 'output'), privateFile: join(root, 'private/record.json') };
 }
 export async function applyMigrations(database, directory) {
   for (const file of (await readdir(directory)).sort()) database.exec(await readFile(join(directory, file), 'utf8'));

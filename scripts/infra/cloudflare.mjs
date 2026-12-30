@@ -40,7 +40,8 @@ export function credentials(env, environment) {
       !/^[a-zA-Z0-9._-]{8,253}$/.test(monitoringClientId) || monitoringClientId === serviceTokenClientId))
     fail('invalid_input', 'Monitoring identity must be a distinct protected production-only client ID.');
   return { accountId: env.CLOUDFLARE_ACCOUNT_ID, zoneId: env.CLOUDFLARE_ZONE_ID, token: env.CLOUDFLARE_API_TOKEN, email, serviceTokenClientId,
-    ...(monitoringClientId ? { monitoringClientId } : {}) };
+    ...(monitoringClientId ? { monitoringClientId } : {}),
+    ...(environment === 'staging' ? { stagingGateHold: env.TALLYMAN_STAGING_GATE_HOLD } : {}) };
 }
 
 export class CloudflareAPI {
