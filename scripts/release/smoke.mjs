@@ -1,9 +1,13 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { check } from './common.mjs';
 
-async function boundedText(response) {
-  check(Number(response.headers.get('content-length') ?? 0) <= 1024 ** 2, 'smoke_response_limit');
+const MAINTENANCE = Buffer.from('Deployment pending', 'utf8');
+const PROPAGATION_DELAYS_MS = [2000, 4000, 8000, 16000, 30000];
+
+async function boundedBytes(response, limit = 1024 ** 2) {
+  check(Number(response.headers.get('content-length') ?? 0) <= limit, 'smoke_response_limit');
   check(response.body, 'smoke_empty_response');
   const reader = response.body.getReader(), chunks = [];
   let length = 0;
@@ -12,13 +16,42 @@ async function boundedText(response) {
       const { value, done } = await reader.read();
       if (done) break;
       length += value.length;
-      check(length <= 1024 ** 2, 'smoke_response_limit');
+      check(length <= limit, 'smoke_response_limit');
       chunks.push(value);
     }
   } finally { await reader.cancel().catch(() => {}); }
-  return Buffer.concat(chunks).toString('utf8');
+  return Buffer.concat(chunks);
 }
-export async function smokeReadOnly({ state, release, artifactDir, clientId, clientSecret, fetcher = fetch }) {
+async function boundedText(response) { return (await boundedBytes(response)).toString('utf8'); }
+
+// The sole retryable response is the byte-exact denying first-upload placeholder.
+// Other failures, including an oversized candidate, never enter the wait path.
+async function maintenanceResponse(response) {
+  const mime = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
+  const noStore = response.headers.get('cache-control')?.split(',').some(value => value.trim().toLowerCase() === 'no-store');
+  if (response.status !== 503 || mime !== 'text/plain' || !noStore) {
+    await response.body?.cancel().catch(() => {});
+    return false;
+  }
+  const advertised = response.headers.get('content-length');
+  if (advertised !== null && advertised !== String(MAINTENANCE.length)) {
+    await response.body?.cancel().catch(() => {});
+    return false;
+  }
+  try { return (await boundedBytes(response, MAINTENANCE.length)).equals(MAINTENANCE); }
+  catch { return false; }
+}
+function previousPausedStatus(status, previousApplicationVersion, release) {
+  const nonnegative = value => Number.isSafeInteger(value) && value >= 0;
+  const utc = value => typeof value === 'string' && /Z$/.test(value) && Number.isFinite(Date.parse(value));
+  return status && typeof status === 'object' && !Array.isArray(status) && Object.keys(status).length === 9 &&
+    status.applicationVersion === previousApplicationVersion && status.schemaVersion === release.schemaVersionExpected &&
+    status.scansEnabled === false && status.service === 'paused' &&
+    nonnegative(status.unknownJobs) && nonnegative(status.staleBusinesses) && nonnegative(status.unfinishedScans) &&
+    utc(status.checkedAt) && (status.lastDispatcherAt === null || utc(status.lastDispatcherAt));
+}
+export async function smokeReadOnly({ state, release, artifactDir, clientId, clientSecret, previousApplicationVersion = null, previousMaintenance = false,
+  fetcher = fetch, wait = sleep }) {
   check(typeof clientId === 'string' && clientId.trim() && typeof clientSecret === 'string' && clientSecret.trim(), 'missing_access_smoke_credentials');
   const origin = `https://${state.hostname}`;
   const request = async (path, authenticated) => {
@@ -30,35 +63,68 @@ export async function smokeReadOnly({ state, release, artifactDir, clientId, cli
   const localHTML = await readFile(join(artifactDir, 'build/workers/default/assets/index.html'), 'utf8');
   const assetPaths = [...localHTML.matchAll(/(?:src|href)="(\/assets\/[^"?#]+\.(?:js|css))"/g)].map(match => match[1]);
   check(assetPaths.length > 0 && assetPaths.length <= 10, 'smoke_asset_inventory');
-  for (const path of ['/', '/api/v1/status', assetPaths[0]]) {
-    const response = await request(path, false);
-    // An edge Access challenge is stronger evidence than a Worker-only 401.
-    let destination;
-    try { destination = new URL(response.headers.get('location')); } catch { /* denied below */ }
-    check([302, 303, 307].includes(response.status) && destination?.origin === state.access.issuer &&
-      destination.pathname.startsWith('/cdn-cgi/access/'), 'anonymous_access_not_protected');
-    await response.body?.cancel();
-  }
-  const html = await request('/', true);
-  check(html.status === 200 && html.headers.get('content-type')?.includes('text/html'), 'authenticated_asset_failed');
-  check(await boundedText(html) === localHTML, 'deployed_asset_mismatch');
-  for (const path of assetPaths) {
-    const response = await request(path, true);
-    check(response.status === 200 && (path.endsWith('.css') ? response.headers.get('content-type')?.includes('text/css') :
-      /(?:text|application)\/javascript/.test(response.headers.get('content-type') ?? '')), 'authenticated_asset_failed');
-    const actual = await boundedText(response);
-    const expected = await readFile(join(artifactDir, 'build/workers/default/assets', path), 'utf8');
-    check(actual === expected, 'deployed_asset_mismatch');
+  const anonymousFence = async () => {
+    for (const path of ['/', '/api/v1/status', assetPaths[0]]) {
+      const response = await request(path, false);
+      // An edge Access challenge is stronger evidence than a Worker-only 401.
+      let destination;
+      try { destination = new URL(response.headers.get('location')); } catch { /* denied below */ }
+      check([302, 303, 307].includes(response.status) && destination?.origin === state.access.issuer &&
+        destination.pathname.startsWith('/cdn-cgi/access/'), 'anonymous_access_not_protected');
+      await response.body?.cancel();
+    }
+  };
+  // Only a pre-upload, exact SHA binding can explain a previous paused app.
+  const knownPrevious = typeof previousApplicationVersion === 'string' &&
+    /^[a-f0-9]{40}$/.test(previousApplicationVersion) && previousApplicationVersion !== release.commit;
+  const knownMaintenance = previousMaintenance === true && previousApplicationVersion === null;
+  const statusStale = async () => {
+    const response = await request('/api/v1/status', true);
+    if (response.status !== 200 || !response.headers.get('content-type')?.includes('application/json')) {
+      check(knownMaintenance && await maintenanceResponse(response), 'authenticated_api_failed');
+      return true;
+    }
+    let status;
+    try { status = JSON.parse(await boundedText(response)); } catch { check(false, 'smoke_json_invalid'); }
+    if (knownPrevious && previousPausedStatus(status, previousApplicationVersion, release)) return true;
+    check(status?.applicationVersion === release.commit && status.schemaVersion === release.schemaVersionExpected &&
+      status.scansEnabled === false && status.service === 'paused' && Number.isInteger(status.unknownJobs) &&
+      Number.isInteger(status.staleBusinesses), 'deployed_status_mismatch');
+    return false;
+  };
+  const verifyApp = async () => {
+    // On upgrades, establish the target app before inspecting assets. A known
+    // paused prior app may have different sealed asset bytes; no asset mismatch
+    // itself is ever retryable.
+    if (knownPrevious && await statusStale()) return false;
+    const html = await request('/', true);
+    if (html.status !== 200 || !html.headers.get('content-type')?.includes('text/html')) {
+      check(knownMaintenance && await maintenanceResponse(html), 'authenticated_asset_failed');
+      return false;
+    }
+    check(await boundedText(html) === localHTML, 'deployed_asset_mismatch');
+    for (const path of assetPaths) {
+      const response = await request(path, true);
+      check(response.status === 200 && (path.endsWith('.css') ? response.headers.get('content-type')?.includes('text/css') :
+        /(?:text|application)\/javascript/.test(response.headers.get('content-type') ?? '')), 'authenticated_asset_failed');
+      const actual = await boundedText(response);
+      const expected = await readFile(join(artifactDir, 'build/workers/default/assets', path), 'utf8');
+      check(actual === expected, 'deployed_asset_mismatch');
+    }
+    // A second status read after sealed assets is still mandatory.
+    return !await statusStale();
+  };
+  for (let attempt = 0; ; attempt++) {
+    await anonymousFence();
+    if (await verifyApp()) break;
+    check(attempt < PROPAGATION_DELAYS_MS.length, 'maintenance_propagation_timeout');
+    await wait(PROPAGATION_DELAYS_MS[attempt]);
   }
   const json = async path => {
     const response = await request(path, true);
     check(response.status === 200 && response.headers.get('content-type')?.includes('application/json'), 'authenticated_api_failed');
     try { return JSON.parse(await boundedText(response)); } catch { check(false, 'smoke_json_invalid'); }
   };
-  const status = await json('/api/v1/status');
-  check(status.applicationVersion === release.commit && status.schemaVersion === release.schemaVersionExpected &&
-    status.scansEnabled === false && status.service === 'paused' && Number.isInteger(status.unknownJobs) &&
-    Number.isInteger(status.staleBusinesses), 'deployed_status_mismatch');
   const missing = await request('/api/v1/release-smoke-missing', true);
   check(missing.status === 404 && missing.headers.get('content-type')?.includes('application/json'), 'api_spa_fallback');
   await missing.body?.cancel();
