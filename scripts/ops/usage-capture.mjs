@@ -5,9 +5,11 @@ import { fileURLToPath } from 'node:url';
 import { CloudflareAPI } from '../infra/cloudflare.mjs';
 import { validateManifest } from '../infra/reconcile.mjs';
 import { privatePath, writePrivateJSON } from '../gates/private-files.mjs';
+import { readQueueAnalytics } from './queue-analytics.mjs';
 import { parseUsageObservation, USAGE_METRICS } from '../../src/worker/usage.ts';
 
 const DAY = 86400;
+const QUEUES = 'cloudflare_graphql_queues';
 const D1 = 'cloudflare_d1_database_inventory', INSIGHTS = 'cloudflare_d1_database_insights', LOGS = 'cloudflare_observability_usage';
 const seconds = () => Math.floor(Date.now() / 1000);
 const object = v => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -178,7 +180,7 @@ async function captureLogs(api, account, worker, metrics, now) {
       : unknown(key, LOGS, 'incomplete');
   }
 }
-export async function captureUsage({ api, accountId, manifest, peer, now = seconds }) {
+export async function captureUsage({ api, accountId, manifest, peer, now = seconds, queueAnalytics }) {
   check(/^[a-f0-9]{32}$/i.test(accountId ?? ''), 'capture_account_invalid');
   validateManifest(peer, peer.environment);
   const account = '/accounts/' + accountId, start = now();
@@ -187,6 +189,19 @@ export async function captureUsage({ api, accountId, manifest, peer, now = secon
   await captureStorage(api, account, manifest, peer, metrics, now);
   await captureD1Usage(api, account, manifest, peer, metrics, now);
   await captureLogs(api, account, manifest.workerName, metrics, now);
+  // Optional because the existing operations token may not have Analytics
+  // read access; never expand permissions or silently substitute credentials.
+  if (queueAnalytics !== undefined) {
+    const result = await readQueueAnalytics({
+      token: queueAnalytics.token, accountId, queueId: manifest.queue.id,
+      now, fetcher: queueAnalytics.fetcher,
+    });
+    for (const [key, metric] of [['queueOperations', result.owned], ['accountQueueOperations', result.account]]) {
+      metrics[key] = metric.value === null
+        ? unknown(key, QUEUES, metric.reason)
+        : known(key, QUEUES, 'estimated', 'partial', metric.value, result.start, result.end, result.observedAt);
+    }
+  }
   await verifyTarget(api, account, manifest, peer);
   const capturedAt = now();
   check(integer(start) && integer(capturedAt) && capturedAt >= start && capturedAt - start <= 3600 &&
@@ -199,6 +214,10 @@ export function parseArguments(argv) {
   check(argv[0] === 'capture', 'explicit_capture_required');
   for (let i = 1; i < argv.length; i++) {
     const key = argv[i];
+    if (key === '--queue-analytics') {
+      check(!Object.hasOwn(args, key), 'invalid_capture_arguments');
+      args[key] = true; continue;
+    }
     check(['--environment', '--manifest', '--out'].includes(key) && !Object.hasOwn(args, key) &&
       typeof argv[i + 1] === 'string' && argv[i + 1] && !argv[i + 1].startsWith('--'), 'invalid_capture_arguments');
     args[key] = argv[++i];
@@ -220,11 +239,20 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   const peerName = args['--environment'] === 'staging' ? 'production' : 'staging';
   const peer = validateManifest(JSON.parse(await readFile(resolve(dirname(file), peerName + '.json'), 'utf8')), peerName);
   const manifest = validateManifest(JSON.parse(await readFile(file, 'utf8')), args['--environment'], peer);
-  const observation = await captureUsage({ api: new CloudflareAPI(env.CLOUDFLARE_API_TOKEN), accountId: env.CLOUDFLARE_ACCOUNT_ID, manifest, peer });
+  const observation = await captureUsage({ api: new CloudflareAPI(env.CLOUDFLARE_API_TOKEN),
+    accountId: env.CLOUDFLARE_ACCOUNT_ID, manifest, peer,
+    ...(args['--queue-analytics'] ? { queueAnalytics: { token: env.CLOUDFLARE_API_TOKEN } } : {}),
+  });
   await writePrivateJSON(out, observation);
   console.log(JSON.stringify({ ok: true, operation: 'capture',
     knownMetrics: Object.values(observation.metrics).filter(metric => metric.quality !== 'unknown').length,
-    unknownMetrics: Object.values(observation.metrics).filter(metric => metric.quality === 'unknown').length }));
+    unknownMetrics: Object.values(observation.metrics).filter(metric => metric.quality === 'unknown').length,
+    // Fixed categories only; let the operator distinguish partial telemetry
+    // from a missing permission without disclosing counters or identities.
+    queueAnalytics: Object.fromEntries(['queueOperations', 'accountQueueOperations'].map(key => {
+      const metric = observation.metrics[key]; return [key, metric.reason ?? 'estimated_partial'];
+    })),
+  }));
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch(() => {
