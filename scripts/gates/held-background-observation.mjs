@@ -3,8 +3,8 @@
 import {createHash,randomUUID} from 'node:crypto';
 import {isDeepStrictEqual as same} from 'node:util';
 import {isVerifiedRetainedCustody} from './original-custody-rehydrate.mjs';
-import {isVerifiedHeldPreclaimReadiness} from './held-preclaim-readiness.mjs';
-import {readControllerReportedStart,requireControllerReportedStepStarted} from './controller-provenance.mjs';
+import {isVerifiedHeldPreclaimReadiness,isVerifiedUnclaimedPreclaimReadback} from './held-preclaim-readiness.mjs';
+import {readControllerReportedStart,requireControllerReportedStepStarted,readPreclaimReportedStart,sameVerifiedPreclaimNative} from './controller-provenance.mjs';
 import {telemetryIngestionEnvelopeConsistent,telemetryIngestionEventConsistent} from './telemetry-ingestion.mjs';
 import {gateError} from './private-files.mjs';
 const fail=v=>{if(!v)gateError('held_background_candidate_unverified');};
@@ -97,12 +97,33 @@ function exactWindow({custody,before,after,beforeAt,afterAt,now,...extra}={}){
 export function proposeHeldBackgroundObservation({custody,before,after,beforeAt,afterAt,firstRaw,secondRaw,now,...extra}={}){
  fail(Object.keys(extra).length===0);
  const {window,cutoff,timing:x}=exactWindow({custody,before,after,beforeAt,afterAt,now});
+ return proposeWindow({custody,before,window,cutoff,timing:x,firstRaw,secondRaw,now});
+}
+
+function proposeWindow({custody,before,window,cutoff,timing:x,firstRaw,secondRaw,now}){
  const a=raw(firstRaw,window,before.source.versionId,cutoff,now),b=raw(secondRaw,window,before.source.versionId,cutoff,now);
  fail(b.v.queryStartedAt>=a.v.capturedAt+2*M&&now-b.v.capturedAt<=2*M&&same(a.events,b.events));
  return Object.freeze({disposition:'background_candidate_only',targetDigest:custody.targetDigest,sourceCommit:before.source.commit,versionId:before.source.versionId,
   from:window.from,to:window.to,quietTailFrom:cutoff,firstCapturedAt:a.v.capturedAt,secondCapturedAt:b.v.capturedAt,
   firstRawDigest:hash(firstRaw),secondRawDigest:hash(secondRaw),observedBackgroundInvocations:b.invocationCount,
   invocationInterval:'not_evaluated',logCorrelation:'native_request_id_only',reportedStartTiming:x===null?'unavailable':'reported_lower_bound_matched_only',clockProvenance:'supplied_reference_only',actualIngestionFinality:'not_evaluated',physicalBacklog:'not_evaluated',quiescenceVerified:false,effectAuthority:false});
+}
+// Separate prospective unclaimed brand guard; not a selector for the held
+// entry point. The supplied clock bounds do not establish acquisition time.
+function exactUnclaimedWindow({custody,before,after,beforeAt,afterAt,now,...extra}={}){
+ fail(Object.keys(extra).length===0&&isVerifiedRetainedCustody(custody)&&isVerifiedUnclaimedPreclaimReadback(before)&&isVerifiedUnclaimedPreclaimReadback(after)&&
+  before!==after&&same(before,after)&&sameVerifiedPreclaimNative(before.controller,after.controller)&&
+  before.targetDigest===custody.targetDigest&&same(before.target,custody.target)&&before.recordDigest===custody.recordDigest&&same(before.custodyResultReceipt,custody.resultReceipt)&&
+  same(before.source,{...custody.source,bytesDigest:custody.release.bytesDigest})&&ms(beforeAt)&&ms(afterAt)&&ms(now)&&
+  afterAt-beforeAt>32*M&&afterAt-beforeAt<=60*M&&now>=afterAt&&now-beforeAt<=75*M);
+ const timing=readPreclaimReportedStart(before.controller);
+ fail(timing!==null&&same(timing,readPreclaimReportedStart(after.controller))&&beforeAt>=timing.stepStartedAtMs&&afterAt>=timing.stepStartedAtMs);
+ return {window:{workerName:custody.target.workerName,handlers:[...handlers],allVersions:true,from:beforeAt,to:afterAt},cutoff:beforeAt+30*M,timing};
+}
+export function proposeUnclaimedBackgroundObservation({custody,before,after,beforeAt,afterAt,firstRaw,secondRaw,now,...extra}={}){
+ fail(Object.keys(extra).length===0);
+ const {window,cutoff,timing}=exactUnclaimedWindow({custody,before,after,beforeAt,afterAt,now});
+ return Object.freeze({...proposeWindow({custody,before,window,cutoff,timing,firstRaw,secondRaw,now}),disposition:'unclaimed_background_candidate_only'});
 }
 
 
@@ -159,10 +180,24 @@ async function boundedPage(response,remaining,sample,abort){
 export async function acquireHeldBackgroundCandidate({custody,before,after,beforeAt,afterAt,token,fetcher,wallNow,monotonicNow,...extra}={}){
  fail(Object.keys(extra).length===0&&typeof token==='string'&&token.length>0&&token.length<=4096&&token.trim()===token&&!/[\u0000-\u001f\u007f]/.test(token)&&
   typeof fetcher==='function'&&typeof wallNow==='function'&&typeof monotonicNow==='function');
+ return acquireWindow({custody,before,wallNow,monotonicNow,windowAt:now=>exactWindow({custody,before,after,beforeAt,afterAt,now}),
+  queryPrefix:'tallyman-private-held-background-',request:(endpoint,init)=>fetcher(endpoint,{...init,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'}})});
+}
+// Explicit separately supplied telemetry transport; no token or authorization
+// header is accepted by this wrapper. The actual separately reviewed adapter
+// integration is unavailable; an injected adapter must not hide credentials
+// from a writer process to obtain native-only authority.
+export async function acquireUnclaimedBackgroundCandidate({custody,before,after,beforeAt,afterAt,telemetryFetch,wallNow,monotonicNow,...extra}={}){
+ fail(Object.keys(extra).length===0&&[telemetryFetch,wallNow,monotonicNow].every(v=>typeof v==='function'));
+ const value=await acquireWindow({custody,before,wallNow,monotonicNow,windowAt:now=>exactUnclaimedWindow({custody,before,after,beforeAt,afterAt,now}),
+  queryPrefix:'tallyman-private-unclaimed-background-',request:(endpoint,init)=>telemetryFetch(endpoint,{...init,headers:{'Content-Type':'application/json'}})});
+ return Object.freeze({...value,disposition:'unclaimed_background_acquisition_candidate_only'});
+}
+async function acquireWindow({custody,before,wallNow,monotonicNow,windowAt,queryPrefix,request}){
  const clocks=()=>{try{return [wallNow(),monotonicNow()];}catch{gateError('held_background_candidate_unverified');}};
  const [startingWall,startingMono]=clocks();
  fail(ms(startingWall)&&Number.isFinite(startingMono)&&startingMono>=0);
- const {window,cutoff}=exactWindow({custody,before,after,beforeAt,afterAt,now:startingWall});
+ const {window,cutoff}=windowAt(startingWall);
  fail(startingWall>=window.to+2*M&&startingWall<=window.to+10*M);
  let lastWall=startingWall,lastMono=startingMono;
  const sample=()=>{
@@ -173,7 +208,7 @@ export async function acquireHeldBackgroundCandidate({custody,before,after,befor
  };
  const accountId=custody.target.accountId;fail(/^[a-f0-9]{32}$(?![\s\S])/.test(accountId));
  const endpoint='https://api.cloudflare.com/client/v4/accounts/'+accountId+'/workers/observability/telemetry/query';
- const pages=[],state=pageState(),queryId='tallyman-private-held-background-'+randomUUID();let cursor,bytes=0;
+ const pages=[],state=pageState(),queryId=queryPrefix+randomUUID();let cursor,bytes=0;
  for(let i=0;i<5;i++){
   sample();
   const body={queryId,timeframe:{from:window.from,to:window.to},view:'events',dry:true,limit:2000,
@@ -184,8 +219,8 @@ export async function acquireHeldBackgroundCandidate({custody,before,after,befor
   const pageWall=lastWall,pageMono=lastMono,abort=new AbortController(),signal=AbortSignal.any([abort.signal,AbortSignal.timeout(30000)]);
   const pageSample=()=>{sample();fail(!signal.aborted&&lastWall-pageWall<=30000&&lastMono-pageMono<=30000);};
   try{
-   const response=await fetcher(endpoint,{method:'POST',redirect:'error',credentials:'omit',referrerPolicy:'no-referrer',
-    signal,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(body)});
+   const response=await request(endpoint,{method:'POST',redirect:'error',credentials:'omit',referrerPolicy:'no-referrer',
+    signal,body:JSON.stringify(body)});
    pageSample();
    const decoded=await boundedPage(response,MAX_CAPTURE-bytes,pageSample,abort);bytes+=decoded.size;pageSample();
    const b=decoded.page?.result?.events;

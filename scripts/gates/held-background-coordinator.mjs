@@ -1,15 +1,16 @@
 // Source-only candidate assembly; no default adapter, wait, storage or authority.
 import {isDeepStrictEqual as same} from 'node:util';
 import {isVerifiedRetainedCustody} from './original-custody-rehydrate.mjs';
-import {heldPreclaimReadiness,isVerifiedHeldPreclaimReadiness} from './held-preclaim-readiness.mjs';
-import {readControllerReportedStart,requireControllerReportedStepStarted} from './controller-provenance.mjs';
-import {acquireHeldBackgroundCandidate,proposeHeldBackgroundObservation} from './held-background-observation.mjs';
+import {heldPreclaimReadiness,isVerifiedHeldPreclaimReadiness,unclaimedPreclaimReadback,isVerifiedUnclaimedPreclaimReadback} from './held-preclaim-readiness.mjs';
+import {readControllerReportedStart,requireControllerReportedStepStarted,readPreclaimReportedStart,sameVerifiedPreclaimNative} from './controller-provenance.mjs';
+import {acquireHeldBackgroundCandidate,proposeHeldBackgroundObservation,acquireUnclaimedBackgroundCandidate,proposeUnclaimedBackgroundObservation} from './held-background-observation.mjs';
 import {gateError} from './private-files.mjs';
 
 const fail=v=>{if(!v)gateError('held_background_coordinator_unverified');};
 const M=60000;
 const positive=v=>Number.isSafeInteger(v)&&v>0;
-const captured=new WeakMap();
+const captured=new WeakMap(),unclaimedCaptured=new WeakMap();
+export const isUnclaimedBackgroundCoordinatorCandidate=v=>unclaimedCaptured.has(v);
 export const isHeldBackgroundCoordinatorCandidate=v=>captured.has(v);
 /** Exact read/wait/query/read sequence, only with explicitly supplied adapters.
  * Supplied clocks bracket completed reads and waits but cannot prove continuous
@@ -23,6 +24,18 @@ export async function coordinateHeldBackgroundCandidate({custody,env,api,ghFetch
  const originalEnv=env;env=Object.freeze({...env});
  const fixedApi=Object.freeze({get:api.get.bind(api),list:api.list.bind(api),request:api.request.bind(api)});
  const unchanged=()=>fail(same({...originalEnv},env));
+ return coordinateWindow({unchanged,wait,wallNow,monotonicNow,readFacts:()=>heldPreclaimReadiness({custody,env,api:fixedApi,ghFetch,load}),
+  verifyRead:(value,at)=>{
+   fail(isVerifiedHeldPreclaimReadiness(value));const timing=readControllerReportedStart(value.controller);
+   if(timing!==null)requireControllerReportedStepStarted({controller:value.controller,atMs:at.wall});return timing;
+  },sameNative:()=>true,
+  acquire:args=>acquireHeldBackgroundCandidate({custody,token:env.CLOUDFLARE_API_TOKEN,fetcher,...args}),
+  propose:args=>proposeHeldBackgroundObservation({custody,...args}),
+  disposition:'held_background_coordinator_candidate_only',store:captured});
+}
+// Only the two fixed wrappers construct these private closures. A caller
+// cannot select a mode, verifier, timing policy, query or result brand.
+async function coordinateWindow({unchanged,wait,wallNow,monotonicNow,readFacts,verifyRead,sameNative,acquire:acquireRaw,propose,disposition,store}){
  const clocks=()=>{try{return {wall:wallNow(),mono:monotonicNow()};}catch{gateError('held_background_coordinator_unverified');}};
  const start=clocks();fail(positive(start.wall)&&Number.isFinite(start.mono)&&start.mono>=0);
  let last=start;
@@ -37,15 +50,14 @@ export async function coordinateHeldBackgroundCandidate({custody,env,api,ghFetch
  // implementation internally re-verifies native identity and repeated controls.
  const read=async()=>{
   const from=sample();
-  let value;try{value=await heldPreclaimReadiness({custody,env,api:fixedApi,ghFetch,load});}catch{gateError('held_background_coordinator_unverified');}
+  let value;try{value=await readFacts();}catch{gateError('held_background_coordinator_unverified');}
   const at=sample();
-  fail(isVerifiedHeldPreclaimReadiness(value)&&at.wall-from.wall<=2*M&&at.mono-from.mono<=2*M);
-  const timing=readControllerReportedStart(value.controller);
-  if(timing!==null)requireControllerReportedStepStarted({controller:value.controller,atMs:at.wall});
+  fail(at.wall-from.wall<=2*M&&at.mono-from.mono<=2*M);
+  const timing=verifyRead(value,at);
   return {value,at,timing};
  };
  const identical=(a,b)=>{
-  fail(a.value!==b.value&&a.value.controller!==b.value.controller&&same(a.value,b.value)&&same(a.timing,b.timing));
+  fail(a.value!==b.value&&a.value.controller!==b.value.controller&&same(a.value,b.value)&&same(a.timing,b.timing)&&sameNative(a.value.controller,b.value.controller));
  };
  const delay=async(duration)=>{
   const from=sample(),signal=AbortSignal.timeout(duration+M);
@@ -67,8 +79,7 @@ export async function coordinateHeldBackgroundCandidate({custody,env,api,ghFetch
   monotonicNow:()=>{fail(paired!==undefined);const mono=paired.mono;paired=undefined;return mono;}
  };
  const acquire=async()=>{
-  let v;try{v=await acquireHeldBackgroundCandidate({custody,before:before.value,after:after.value,beforeAt:before.at.wall,afterAt:after.at.wall,
-   token:env.CLOUDFLARE_API_TOKEN,fetcher,...acquisitionClock});}catch{gateError('held_background_coordinator_unverified');}
+  let v;try{v=await acquireRaw({before:before.value,after:after.value,beforeAt:before.at.wall,afterAt:after.at.wall,...acquisitionClock});}catch{gateError('held_background_coordinator_unverified');}
   fail(paired===undefined&&Buffer.isBuffer(v.rawBytes)&&v.rawBytes.length>0&&v.rawBytes.length<=32*1024**2&&v.quiescenceVerified===false&&v.effectAuthority===false);
   sample();return v;
  };
@@ -76,23 +87,50 @@ export async function coordinateHeldBackgroundCandidate({custody,env,api,ghFetch
  const first=await acquire();
  await delay(2*M);
  const second=await acquire();
- const derive=now=>proposeHeldBackgroundObservation({custody,before:before.value,after:after.value,
+ const derive=now=>propose({before:before.value,after:after.value,
   beforeAt:before.at.wall,afterAt:after.at.wall,firstRaw:first.rawBytes,secondRaw:second.rawBytes,now});
  let observation;try{observation=derive(sample().wall);}catch{gateError('held_background_coordinator_unverified');}
  const final=await read();identical(before,final);identical(after,final);
  fail(final.at.wall-second.capturedAt<=2*M&&final.at.wall>=second.capturedAt);
  let checked;try{checked=derive(final.at.wall);}catch{gateError('held_background_coordinator_unverified');}
  fail(same(observation,checked)&&checked.firstRawDigest===first.rawDigest&&checked.secondRawDigest===second.rawDigest&&checked.quiescenceVerified===false&&checked.effectAuthority===false);
- const value=Object.freeze({disposition:'held_background_coordinator_candidate_only',observation:checked,
+ const value=Object.freeze({disposition,observation:checked,
   beforeCompletedAt:before.at.wall,afterCompletedAt:after.at.wall,finalCompletedAt:final.at.wall,
   beforeMonotonicElapsedMs:before.at.mono-start.mono,afterMonotonicElapsedMs:after.at.mono-start.mono,monotonicElapsedMs:final.at.mono-start.mono,
   firstAcquisitionElapsedMs:first.monotonicElapsedMs,secondAcquisitionElapsedMs:second.monotonicElapsedMs,
   clockProvenance:'supplied_read_wait_query_brackets_only',finalReadback:'same_candidate_controls_and_native_identity',
   continuousHold:'not_evaluated',physicalBacklog:'not_evaluated',actualIngestionFinality:'not_evaluated',ownerReviewVerified:false,headroomQualified:false,quiescenceVerified:false,effectAuthority:false});
- captured.set(value,{firstRaw:Buffer.from(first.rawBytes),secondRaw:Buffer.from(second.rawBytes)});return value;
+ store.set(value,{firstRaw:Buffer.from(first.rawBytes),secondRaw:Buffer.from(second.rawBytes)});return value;
 }
 /** Private raw copies for future independent retention review; never a store. */
 export function readHeldBackgroundCoordinatorCaptures(value){
  const v=captured.get(value);fail(v);
+ return {firstRaw:Buffer.from(v.firstRaw),secondRaw:Buffer.from(v.secondRaw)};
+}
+
+// Prospective native-only preclaim context and separately authorized read
+// adapters. No real credential, default transport or wait is created here.
+export async function coordinateUnclaimedBackgroundCandidate({custody,nativeEnv,api,ghFetch,load,ownerClient,telemetryFetch,wait,wallNow,monotonicNow,...extra}={}){
+ try{
+  fail(Object.keys(extra).length===0&&isVerifiedRetainedCustody(custody)&&nativeEnv&&typeof nativeEnv==='object'&&!Array.isArray(nativeEnv)&&
+   nativeEnv.TARGET_ENVIRONMENT==='staging'&&nativeEnv.TALLYMAN_STAGING_GATE_HOLD==='unclaimed-v1'&&nativeEnv.GITHUB_JOB==='preclaim'&&
+   api&&['get','list','request'].every(k=>typeof api[k]==='function')&&ownerClient&&typeof ownerClient==='object'&&!Array.isArray(ownerClient)&&
+   [ghFetch,load,telemetryFetch,wait,wallNow,monotonicNow].every(v=>typeof v==='function'));
+  const snapshot=Object.freeze({...nativeEnv}),identity=Object.freeze({...ownerClient}),methods={get:api.get,list:api.list,request:api.request};
+  const fixedApi=Object.freeze({get:methods.get.bind(api),list:methods.list.bind(api),request:methods.request.bind(api)});
+  const unchanged=()=>fail(same({...nativeEnv},snapshot)&&same({...ownerClient},identity)&&Object.entries(methods).every(([k,v])=>api[k]===v));
+  return await coordinateWindow({unchanged,wait,wallNow,monotonicNow,
+   readFacts:()=>unclaimedPreclaimReadback({custody,nativeEnv:snapshot,api:fixedApi,ghFetch,load,ownerClient:identity}),
+   verifyRead:(value,at)=>{
+    fail(isVerifiedUnclaimedPreclaimReadback(value));const timing=readPreclaimReportedStart(value.controller);
+    fail(timing!==null&&at.wall>=timing.stepStartedAtMs);return timing;
+   },sameNative:sameVerifiedPreclaimNative,
+   acquire:args=>acquireUnclaimedBackgroundCandidate({custody,telemetryFetch,...args}),
+   propose:args=>proposeUnclaimedBackgroundObservation({custody,...args}),
+   disposition:'unclaimed_background_coordinator_candidate_only',store:unclaimedCaptured});
+ }catch{gateError('unclaimed_background_coordinator_unverified');}
+}
+export function readUnclaimedBackgroundCoordinatorCaptures(value){
+ const v=unclaimedCaptured.get(value);fail(v);
  return {firstRaw:Buffer.from(v.firstRaw),secondRaw:Buffer.from(v.secondRaw)};
 }

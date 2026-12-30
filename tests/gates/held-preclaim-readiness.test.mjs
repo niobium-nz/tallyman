@@ -6,8 +6,8 @@ import {join} from 'node:path';
 import {createHash} from 'node:crypto';
 import {retainedFixture,target} from './fictional-retained-custody.mjs';
 import {manifest} from '../release/helpers.mjs';
-import {heldPreclaimReadiness,isVerifiedHeldPreclaimReadiness} from '../../scripts/gates/held-preclaim-readiness.mjs';
-import {isVerifiedGateController} from '../../scripts/gates/controller-provenance.mjs';
+import {heldPreclaimReadiness,isVerifiedHeldPreclaimReadiness,unclaimedPreclaimReadback,isVerifiedUnclaimedPreclaimReadback} from '../../scripts/gates/held-preclaim-readiness.mjs';
+import {isVerifiedGateController,isVerifiedPreclaimNative,sameVerifiedPreclaimNative,readPreclaimReportedStart} from '../../scripts/gates/controller-provenance.mjs';
 
 async function fixture(t){
  const f=await retainedFixture(t),source=f.source;source.versionId='11111111-2222-3333-4444-555555555555';
@@ -305,4 +305,153 @@ test('held background coordinator refuses drift, early wait, changed controls/id
   };
   await assert.rejects(()=>coordinateHeldBackgroundCandidate(x.args));assert.equal(x.queries.length,2);
  }
+});
+
+async function unclaimedFixture(t){
+ const f=await fixture(t),c=f.args.custody,sha=c.source.commit,repo={id:c.repositoryId,full_name:'niobium-nz/tallyman',default_branch:'main'};
+ // Construct a fresh fictional native-only boundary, not a filtered held or
+ // evidence-writing context. Cloud identity metadata and adapter are separate.
+ const root=await mkdtemp(join(tmpdir(),'unclaimed-native-fiction-'));t.after(()=>rm(root,{recursive:true,force:true}));
+ await mkdir(join(root,'_github_workflow'));const eventPath=join(root,'_github_workflow','event.json'),flow='.github/workflows/staging-gate-preclaim.yml';
+ const event={ref:'main',repository:repo,workflow:flow,inputs:null};await writeFile(eventPath,JSON.stringify(event));
+ const nativeEnv={GITHUB_ACTIONS:'true',GITHUB_REPOSITORY:repo.full_name,GITHUB_REPOSITORY_ID:String(repo.id),GITHUB_REF:'refs/heads/main',
+  GITHUB_EVENT_NAME:'workflow_dispatch',GITHUB_RUN_ID:'9901',GITHUB_RUN_ATTEMPT:'1',GITHUB_JOB:'preclaim',GITHUB_SHA:sha,
+  GITHUB_WORKFLOW_SHA:sha,GITHUB_WORKFLOW_REF:repo.full_name+'/'+flow+'@refs/heads/main',GITHUB_SERVER_URL:'https://github.com',GITHUB_API_URL:'https://api.github.com',
+  TARGET_ENVIRONMENT:'staging',TALLYMAN_STAGING_GATE_HOLD:'unclaimed-v1',GH_TOKEN:'fictional-native-only',RUNNER_TEMP:root,GITHUB_EVENT_PATH:eventPath};
+ const routes={'':repo,'/environments/staging':{name:'staging',id:23,deployment_branch_policy:{custom_branch_policies:true,protected_branches:false},protection_rules:[{type:'branch_policy'}]},
+  '/environments/staging/deployment-branch-policies?per_page=100':{total_count:1,branch_policies:[{type:'branch',name:'main'}]},
+  '/actions/workflows/staging-gate-preclaim.yml':{id:34,path:flow,name:'Protected staging gate preclaim',state:'active'},
+  '/actions/runs/9901/attempts/1':{id:9901,path:flow,workflow_id:34,event:'workflow_dispatch',head_branch:'main',head_sha:sha,run_attempt:1,display_title:'Tallyman staging gate preclaim',
+   status:'in_progress',conclusion:null,repository:repo,head_repository:repo,created_at:'2026-12-30T00:00:00Z',run_started_at:'2026-12-30T00:00:01Z'},
+  '/actions/runs/9901/attempts/1/jobs?per_page=100':{total_count:1,jobs:[{id:55,name:'preclaim',run_id:9901,run_attempt:1,head_sha:sha,head_branch:'main',status:'in_progress',conclusion:null,
+   started_at:'2026-12-30T00:00:02Z',completed_at:null,steps:[{name:'Retain exact unclaimed staging gate preclaim evidence',number:3,status:'in_progress',conclusion:null,started_at:'2026-12-30T00:00:03Z',completed_at:null}]}]},
+  '/branches/main':{name:'main',protected:true,commit:{sha}}};
+ const nativeCalls=[],ghFetch=async(u,o)=>{assert.equal(o.method,'GET');assert.equal(o.headers.Authorization,'Bearer fictional-native-only');const k=u.slice('https://api.github.com/repos/niobium-nz/tallyman'.length);nativeCalls.push(k);assert.ok(Object.hasOwn(routes,k));return Response.json(routes[k]);};
+ const args={custody:c,nativeEnv,ghFetch,api:f.args.api,load:f.args.load,ownerClient:{ownerEmail:'fictional@example.invalid',clientId:'fictional-client'}};
+ return {f,args,routes,nativeCalls,event,eventPath};
+}
+test('distinct unclaimed native-only readback reuses exact closed facts and two matched native fences, never held authority',async t=>{
+ const x=await unclaimedFixture(t),p=await unclaimedPreclaimReadback(x.args);
+ assert.ok(isVerifiedUnclaimedPreclaimReadback(p)&&isVerifiedPreclaimNative(p.controller));assert.equal(isVerifiedHeldPreclaimReadiness(p),false);assert.equal(isVerifiedGateController(p.controller),false);
+ assert.equal(isVerifiedUnclaimedPreclaimReadback({...p}),false);assert.equal(p.gateAdmission,false);assert.equal(p.effectAuthority,false);assert.equal(p.holdDelivery,'unclaimed_snapshot_only');
+ assert.equal(p.actualAcquisitionTiming,'not_evaluated');assert.equal(p.physicalBacklog,'not_evaluated');assert.equal(p.headroom,'not_qualified');assert.equal(p.quiescence,'not_evaluated');
+ assert.deepEqual(p.rows,[]);assert.deepEqual(x.f.calls,['controls','counts','phases','months','release','markers','controls','counts','phases','months','release','markers']);
+ assert.equal(x.nativeCalls.length,28);assert.ok(Object.isFrozen(p));assert.ok(!JSON.stringify(p).includes('fictional-native-only'));
+ const held=await heldPreclaimReadiness(x.f.args);
+ for(const k of ['target','targetDigest','source','recordDigest','custodyResultReceipt','controls','counts','phases','months','rows','originalReleaseRaw','stableQueue','bindings','logging'])assert.deepEqual(p[k],held[k]);
+ assert.ok(!sameVerifiedPreclaimNative(p.controller,held.controller));assert.equal(sameVerifiedPreclaimNative(p.controller,p.controller),false);
+ assert.equal(readPreclaimReportedStart(p.controller).stepNumber,3);
+ await assert.rejects(heldPreclaimReadiness({...x.f.args,env:x.args.nativeEnv,ghFetch:x.args.ghFetch}));
+});
+test('unclaimed rejects forged/held native input, wrong scope or identity, hidden credential context and arbitrary arguments before fixed SELECTs',async t=>{
+ for(const patch of [
+  x=>({custody:{...x.args.custody}}),x=>({nativeEnv:x.f.args.env}),x=>({nativeEnv:{...x.args.nativeEnv,TALLYMAN_STAGING_GATE_HOLD:'held-v1'}}),
+  x=>({nativeEnv:{...x.args.nativeEnv,CLOUDFLARE_API_TOKEN:'fictional'}}),x=>({nativeEnv:{...x.args.nativeEnv,GITHUB_JOB:'epoch-claim'}}),
+  x=>({nativeEnv:{...x.args.nativeEnv,GITHUB_SHA:'b'.repeat(40),GITHUB_WORKFLOW_SHA:'b'.repeat(40)}}),
+  x=>({ownerClient:{...x.args.ownerClient,token:'fictional'}}),x=>({ownerClient:{...x.args.ownerClient,ownerEmail:'other@example.invalid'}}),
+  x=>({ownerClient:{...x.args.ownerClient,clientId:'other-client'}}),x=>({ownerClient:{...x.args.ownerClient,clientId:'invalid client'}}),
+  x=>({api:{request:async()=>assert.fail('unexpected cloud call')}}),x=>({accountId:'other'}),x=>({sql:'SELECT 1'}),x=>({mode:'held'}),
+ ]){const x=await unclaimedFixture(t);await assert.rejects(unclaimedPreclaimReadback({...x.args,...patch(x)}));assert.equal(x.f.calls.length,0);}
+});
+test('unclaimed refuses exact closed D1/Queue/Worker/release/marker mismatches and repeated fact drift',async t=>{
+ const x=await unclaimedFixture(t),f=x.f;
+ for(const [o,k,v] of [[f.queue.settings,'delivery_paused',false],[f.rows.counts[0],'jobs',1],[f.rows.controls[0],'schedules',1],[f.rows.months[0],'cap_microusd',5000001],
+  [f.rows.release[0],'details_json','{}'],[f.gets[f.w+'/versions?per_page=1'].items[0],'id','other-version'],[f.gets[f.w+'/settings'].observability.logs,'persist',false]]){
+   const old=o[k];o[k]=v;await assert.rejects(unclaimedPreclaimReadback(x.args));o[k]=old;
+ }
+ f.rows.markers.push({id:'fictional'});await assert.rejects(unclaimedPreclaimReadback(x.args));f.rows.markers.pop();
+ const request=x.args.api.request;
+ for(const change of [e=>e.errors=[{}],e=>e.result[0].meta.truncated=true,e=>e.result[0].meta.rows_written=1,e=>e.result_info={total_count:2}]){
+  x.args.api.request=async(...args)=>{const e=await request(...args);change(e);return e;};await assert.rejects(unclaimedPreclaimReadback(x.args));
+ }
+ let n=0;x.args.api.request=async(...args)=>{const e=await request(...args);if(args[2].sql.includes('FROM monthly_budgets')&&++n===2)e.result[0].results[0].cap_microusd--;return e;};
+ await assert.rejects(unclaimedPreclaimReadback(x.args));x.args.api.request=request;
+ const load=x.args.load;await assert.rejects(unclaimedPreclaimReadback({...x.args,load:async()=>{const v=await load();v.state.database.id=v.peer.database.id;return v;}}));
+});
+test('unclaimed rejects changed metadata, adapter methods and native environment/protection/timing across the two fact read groups',async t=>{
+ for(const change of [
+  x=>x.args.ownerClient.clientId='other-client',x=>x.args.nativeEnv.TALLYMAN_STAGING_GATE_HOLD='held-v1',
+  x=>x.args.api.get=async()=>assert.fail('unexpected replaced adapter method'),
+  x=>x.routes['/environments/staging'].id++,x=>x.routes['/branches/main'].protected=false,
+  x=>x.routes['/actions/runs/9901/attempts/1/jobs?per_page=100'].jobs[0].steps[0].started_at='2026-12-30T00:00:04Z',
+ ]){const x=await unclaimedFixture(t),original=x.args.api.request;let n=0;
+  x.args.api.request=async(...args)=>{const r=await original(...args);if(++n===12)change(x);return r;};
+  await assert.rejects(unclaimedPreclaimReadback(x.args),{code:'unclaimed_preclaim_readback_unverified'});
+ }
+});
+
+async function unclaimedBackgroundFixture(t){
+ const x=await unclaimedFixture(t),start=1800000000000,M=60000;
+ const state={wall:start,mono:100,queries:[],waits:[],lastSignal:null};
+ const event={timestamp:start+1,$metadata:{id:'unclaimed-fictional-event',requestId:'unclaimed-fictional-request',type:'cf-worker-event'},
+  $workers:{scriptName:target.workerName,scriptVersion:{id:x.args.custody.source.versionId},eventType:'queue',outcome:'ok',cpuTimeMs:1,wallTimeMs:100}};
+ const page=(events=[event],count=events.length)=>({success:true,result:{run:{status:'COMPLETED',timeframe:{from:start,to:start+33*M}},events:{count,events}}});
+ const telemetryFetch=async(url,opts)=>{
+  assert.equal(url,'https://api.cloudflare.com/client/v4/accounts/'+target.accountId+'/workers/observability/telemetry/query');
+  assert.equal(opts.method,'POST');assert.equal(opts.redirect,'error');assert.equal(opts.credentials,'omit');assert.equal(opts.referrerPolicy,'no-referrer');
+  assert.deepEqual(opts.headers,{'Content-Type':'application/json'});assert.ok(opts.signal instanceof AbortSignal);
+  const q=JSON.parse(opts.body);state.queries.push(q);state.lastSignal=opts.signal;
+  assert.match(q.queryId,/^tallyman-private-unclaimed-background-/);assert.deepEqual(q.timeframe,{from:start,to:start+33*M});
+  assert.equal(q.dry,true);assert.equal(q.view,'events');assert.equal(q.limit,2000);
+  assert.deepEqual(q.parameters,{filterCombination:'and',filters:[{key:'$workers.scriptName',operation:'eq',type:'string',value:target.workerName},{key:'$workers.eventType',operation:'in',type:'string',value:'scheduled,cron,queue'}]});
+  state.wall+=125;state.mono+=125;return Response.json(page());
+ };
+ const wait=async(ms,signal)=>{assert.ok(signal instanceof AbortSignal);state.waits.push(ms);state.wall+=ms;state.mono+=ms;};
+ const args={...x.args,telemetryFetch,wait,wallNow:()=>state.wall,monotonicNow:()=>state.mono};
+ return {x,state,args,event,page,start,M};
+}
+test('unclaimed background candidate internally performs three genuine readbacks and two fixed raw queries with supplied clocks, no authority',async t=>{
+ const {coordinateUnclaimedBackgroundCandidate,isUnclaimedBackgroundCoordinatorCandidate,isHeldBackgroundCoordinatorCandidate,readUnclaimedBackgroundCoordinatorCaptures,readHeldBackgroundCoordinatorCaptures}=await import('../../scripts/gates/held-background-coordinator.mjs');
+ const {proposeHeldBackgroundObservation,proposeUnclaimedBackgroundObservation,acquireUnclaimedBackgroundCandidate,acquireHeldBackgroundCandidate}=await import('../../scripts/gates/held-background-observation.mjs');
+ const {x,args,state,start,M}=await unclaimedBackgroundFixture(t),p=await coordinateUnclaimedBackgroundCandidate(args);
+ assert.ok(isUnclaimedBackgroundCoordinatorCandidate(p));assert.equal(isHeldBackgroundCoordinatorCandidate(p),false);assert.equal(isUnclaimedBackgroundCoordinatorCandidate({...p}),false);
+ assert.equal(p.effectAuthority,false);assert.equal(p.quiescenceVerified,false);assert.equal(p.ownerReviewVerified,false);assert.equal(p.headroomQualified,false);
+ assert.equal(p.observation.reportedStartTiming,'reported_lower_bound_matched_only');assert.equal(p.observation.observedBackgroundInvocations,1);
+ assert.deepEqual(state.waits,[33*M,2*M,2*M]);assert.equal(state.queries.length,2);assert.notEqual(state.queries[0].queryId,state.queries[1].queryId);
+ assert.equal(x.f.calls.length,36);assert.equal(x.nativeCalls.length,84);
+ const raw=readUnclaimedBackgroundCoordinatorCaptures(p),hash=b=>createHash('sha256').update(b).digest('hex');
+ assert.equal(hash(raw.firstRaw),p.observation.firstRawDigest);assert.equal(hash(raw.secondRaw),p.observation.secondRawDigest);
+ assert.equal(JSON.parse(raw.firstRaw).source,'cloudflare_worker_background_logs_candidate');
+ raw.firstRaw[0]^=1;assert.equal(hash(readUnclaimedBackgroundCoordinatorCaptures(p).firstRaw),p.observation.firstRawDigest);
+ assert.throws(()=>readHeldBackgroundCoordinatorCaptures(p));assert.throws(()=>readUnclaimedBackgroundCoordinatorCaptures({...p}));
+ const before=await unclaimedPreclaimReadback(x.args),after=await unclaimedPreclaimReadback(x.args);
+ const pair={custody:x.args.custody,before,after,beforeAt:start,afterAt:start+33*M,...readUnclaimedBackgroundCoordinatorCaptures(p),now:state.wall};
+ assert.equal(proposeUnclaimedBackgroundObservation(pair).firstRawDigest,p.observation.firstRawDigest);
+ assert.throws(()=>proposeHeldBackgroundObservation(pair));
+ const heldBefore=await heldPreclaimReadiness(x.f.args),heldAfter=await heldPreclaimReadiness(x.f.args);
+ assert.throws(()=>proposeUnclaimedBackgroundObservation({...pair,before:heldBefore,after:heldAfter}));
+ const acquisition={custody:x.args.custody,beforeAt:start,afterAt:start+33*M,wallNow:()=>state.wall,monotonicNow:()=>state.mono};
+ await assert.rejects(acquireUnclaimedBackgroundCandidate({...acquisition,before:heldBefore,after:heldAfter,telemetryFetch:async()=>assert.fail('unexpected query')}));
+ await assert.rejects(acquireHeldBackgroundCandidate({...acquisition,before,after,token:'fictional',fetcher:async()=>assert.fail('unexpected query')}));
+});
+test('unclaimed background rejects wrong native hold/credential, arbitrary adapter flags, early/late wait and clock drift, no query',async t=>{
+ const {coordinateUnclaimedBackgroundCandidate}=await import('../../scripts/gates/held-background-coordinator.mjs');
+ for(const change of [
+  x=>({nativeEnv:x.x.f.args.env}),x=>({nativeEnv:{...x.args.nativeEnv,CLOUDFLARE_API_TOKEN:'fictional'}}),
+  x=>({token:'fictional'}),x=>({workerName:'other'}),x=>({versionId:'other'}),x=>({telemetryFetch:undefined}),
+  x=>({wait:async(ms)=>{x.state.wall+=ms-1;x.state.mono+=ms-1;}}),
+  x=>({wait:async(ms)=>{x.state.wall+=ms+60001;x.state.mono+=ms+60001;}}),
+  x=>({wait:async(ms)=>{x.state.wall+=ms+1001;x.state.mono+=ms;}}),
+  x=>({wait:async()=>{x.state.wall--;x.state.mono--;}}),
+  x=>({wait:async(ms)=>{x.state.wall+=ms;x.state.mono+=ms;x.args.nativeEnv.TALLYMAN_STAGING_GATE_HOLD='held-v1';}}),
+ ]){const x=await unclaimedBackgroundFixture(t);await assert.rejects(coordinateUnclaimedBackgroundCandidate({...x.args,...change(x)}),{code:'unclaimed_background_coordinator_unverified'});assert.equal(x.state.queries.length,0);}
+});
+test('unclaimed background stops on malformed, duplicate, foreign-version or incomplete native capture without query replay',async t=>{
+ const {coordinateUnclaimedBackgroundCandidate}=await import('../../scripts/gates/held-background-coordinator.mjs');
+ for(const response of [
+  x=>new Response(null,{status:403}),
+  x=>new Response(JSON.stringify(x.page()).replace('{"success":true','{"success":false,"success":true')),
+  x=>{const e=structuredClone(x.event);e.$workers.scriptVersion.id='foreign';return Response.json(x.page([e]));},
+  x=>Response.json(x.page([x.event,x.event])),
+  x=>Response.json(x.page([],1)),
+ ]){const x=await unclaimedBackgroundFixture(t);let n=0;await assert.rejects(coordinateUnclaimedBackgroundCandidate({...x.args,telemetryFetch:async()=>{n++;return response(x);}}));assert.equal(n,1);}
+});
+test('unclaimed background rejects final closed/native drift and second partial capture, no candidate or extra queries',async t=>{
+ const {coordinateUnclaimedBackgroundCandidate}=await import('../../scripts/gates/held-background-coordinator.mjs');
+ for(const change of [
+  x=>{x.x.f.rows.counts[0].jobs=1;},
+  x=>{x.x.routes['/environments/staging'].id++;},
+  x=>{x.x.routes['/actions/runs/9901/attempts/1/jobs?per_page=100'].jobs[0].steps[0].started_at='2026-12-30T00:00:04Z';},
+ ]){const x=await unclaimedBackgroundFixture(t),get=x.args.telemetryFetch;await assert.rejects(coordinateUnclaimedBackgroundCandidate({...x.args,telemetryFetch:async(...a)=>{const r=await get(...a);if(x.state.queries.length===2)change(x);return r;}}));assert.equal(x.state.queries.length,2);}
+ const x=await unclaimedBackgroundFixture(t),get=x.args.telemetryFetch;await assert.rejects(coordinateUnclaimedBackgroundCandidate({...x.args,telemetryFetch:async(...a)=>{const r=await get(...a);if(x.state.queries.length===2)return Response.json(x.page([],1));return r;}}));assert.equal(x.state.queries.length,2);
 });
