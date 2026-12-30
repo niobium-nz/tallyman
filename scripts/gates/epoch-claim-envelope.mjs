@@ -5,8 +5,7 @@ import {isDeepStrictEqual as same} from 'node:util';
 import {isVerifiedRetainedCustody} from './original-custody-rehydrate.mjs';
 import {isVerifiedHeldPreclaimReadiness} from './held-preclaim-readiness.mjs';
 import {isVerifiedGateController,readControllerReportedStart,requireControllerReportedStepStarted} from './controller-provenance.mjs';
-import {QUOTAS} from './contract.mjs';
-import {validateHeadroom} from './start.mjs';
+import {validatePreclaimLinks} from './preclaim-record-contract.mjs';
 import {proposeHeldEpochClaim,verifyClaimWriteResult} from './held-epoch-contract.mjs';
 import {deriveEpochTargetDigest} from './epoch-guard.mjs';
 import {evidencePath,MAX_EVIDENCE_BYTES} from './evidence-store.mjs';
@@ -36,29 +35,8 @@ function record(c,n,observed,parent,seen){
 function ownerReferences(c,controller,ownerProofs,createdAt){
  fail(exact(ownerProofs,names));const rs={},seen=new Set([c.resultReceipt.commit]);let parent=c.resultReceipt.commit;
  for(const n of names){rs[n]=record(c,'preclaim/'+n+'.json',ownerProofs[n],parent,seen);parent=rs[n].receipt.commit;}
- const i=rs.intent.value,b=i.binding,prior=b?.controller;
- fail(exact(i,['schemaVersion','state','binding','createdAt'])&&i.schemaVersion===1&&i.state==='intent'&&positive(i.createdAt)&&
-  exact(b,['target','targetDigest','source','custodyResultReceipt','hold','markerRowsDigest','controller'])&&same(b.target,c.target)&&b.targetDigest===c.targetDigest&&
-  same(b.source,{...c.source,bytesDigest:c.release.bytesDigest,recordDigest:c.recordDigest})&&same(b.custodyResultReceipt,c.resultReceipt)&&b.hold==='unclaimed-v1'&&b.markerRowsDigest===hash(Buffer.from('[]'))&&
-  exact(prior,['commit','runId','runAttempt','repositoryId'])&&prior.commit===controller.commit&&prior.repositoryId===controller.repositoryId&&prior.runAttempt==='1'&&typeof prior.runId==='string'&&positive(Number(prior.runId))&&String(Number(prior.runId))===prior.runId&&
-  ![controller.runId,c.source.runId,c.controller.runId].includes(prior.runId));
- const h=rs.headroom.value,q=rs.quiescence.value,r=rs.review.value,end=rs.result.value;
- for(const x of [h,q,r,end])fail(x?.schemaVersion===1&&same(x.binding,b));
- fail(exact(h,['schemaVersion','state','binding','capturedAt','forecastReceiptDigest','plannedJobs','quotas'])&&h.state==='candidate_retained'&&positive(h.capturedAt)&&hex(h.forecastReceiptDigest,64)&&h.plannedJobs===245&&Array.isArray(h.quotas)&&h.quotas.length===12&&
-  exact(q,['schemaVersion','state','binding','observedAt','capturedAt','markerRowsDigest','beforeReceiptDigest','afterReceiptDigest','firstRawDigest','secondRawDigest','ingestionWitnessDigest','ledgerDigest','queueConfigDigest','workerConfigDigest'])&&q.state==='candidate_retained'&&positive(q.observedAt)&&positive(q.capturedAt)&&q.observedAt<=q.capturedAt&&q.markerRowsDigest===b.markerRowsDigest&&
-  ['beforeReceiptDigest','afterReceiptDigest','firstRawDigest','secondRawDigest','ingestionWitnessDigest','ledgerDigest','queueConfigDigest','workerConfigDigest'].every(k=>hex(q[k],64))&&
-  exact(r,['schemaVersion','state','binding','reviewedAt','headroomReceiptDigest','quiescenceReceiptDigest','reviewAuthorityReceiptDigest'])&&r.state==='review_reference_retained'&&positive(r.reviewedAt)&&r.headroomReceiptDigest===rs.headroom.receipt.sha256&&r.quiescenceReceiptDigest===rs.quiescence.receipt.sha256&&hex(r.reviewAuthorityReceiptDigest,64)&&
-  exact(end,['schemaVersion','state','binding','completedAt','intentReceipt','headroomReceipt','quiescenceReceipt','reviewReceipt','qualification'])&&end.state==='retained'&&end.qualification==='not_evaluated'&&positive(end.completedAt)&&
-  same(end.intentReceipt,rs.intent.receipt)&&same(end.headroomReceipt,rs.headroom.receipt)&&same(end.quiescenceReceipt,rs.quiescence.receipt)&&same(end.reviewReceipt,rs.review.receipt)&&
-  i.createdAt<=Math.min(h.capturedAt,q.observedAt)&&r.reviewedAt>=Math.max(h.capturedAt,q.capturedAt)&&end.completedAt>=r.reviewedAt&&end.completedAt<=createdAt*1000&&createdAt*1000-i.createdAt<=3600000);
- const quotaRows=h.quotas.map(v=>{
-  fail(exact(v,['id','scope','source','quality','coverage','used','plannedAdditional','windowStart','windowEnd','observedAt','proofSha256'])&&Object.hasOwn(QUOTAS,v.id)&&
-   v.quality==='measured'&&v.coverage==='complete'&&hex(v.proofSha256,64)&&
-   (QUOTAS[v.id].daily?['native_metered_utc','dashboard_metered_utc'].includes(v.source):v.source===(v.id==='account_access_seats'?'zero_trust_overview_aggregate':'native_d1_inventory')));
-  return {id:v.id,scope:v.scope,source:'cloudflare',observedAt:v.observedAt,windowStart:v.windowStart,windowEnd:v.windowEnd,used:v.used,plannedAdditional:v.plannedAdditional};
- });
- validateHeadroom({schemaVersion:1,environment:'staging',capturedAt:h.capturedAt,quotas:quotaRows},createdAt*1000,245);
- return {parent,seen,digests:{headroom:rs.headroom.receipt.sha256,quiescence:rs.quiescence.receipt.sha256,review:rs.review.receipt.sha256}};
+ const digests=validatePreclaimLinks(c,rs,createdAt*1000,controller);
+ return {parent,seen,digests};
 }
 /** Produces only a serialization proposal. Supplied owner receipt bytes are
  * bound, never interpreted as actual independent owner/quota/quiet authority. */
