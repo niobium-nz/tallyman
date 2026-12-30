@@ -86,7 +86,7 @@ export async function loadCalibrationSource({ request, artifactDir, manifestDir 
     ['commit','runId','runAttempt','artifactDigest'].every(key => record[key] === release[key]) &&
     record.deployedVersion === request.release.versionId && (!Object.hasOwn(record, 'bytesDigest') || record.bytesDigest === release.bytesDigest),
   'calibration_release_not_passed');
-  return { request, release, source: structuredClone(rows[0]), state, peer, accountId, api, operator, ownerEmail, clientId, now,
+  return { request, release, source: structuredClone(rows[0]), state, peer, accountId, api, operator, ownerEmail, clientId, monitoringClientId: env.MONITORING_ACCESS_SERVICE_TOKEN_ID, now,
     artifactDir, lockfile, manifestDir };
 }
 
@@ -194,7 +194,7 @@ export async function inspectCalibrationTarget(c, { expectedVersion, expectedBin
   'calibration_target_expectation_invalid');
   const api = metadataAPI(c.api);
   const deployed = await inspectDeployment(api, c.accountId, c.state, c.peer, { after: false, ownerEmail: c.ownerEmail,
-    clientId: c.clientId, nowMs: c.now() * 1000 });
+    clientId: c.clientId, monitoringClientId: c.monitoringClientId, nowMs: c.now() * 1000 });
   const settings = await api.get(`${c.operator.worker}/settings`), bindings = settings.bindings;
   const text = name => bindings.find(binding => binding.name === name && binding.type === 'plain_text')?.text;
   check(text('ENVIRONMENT') === 'production' && text('PROVIDER_MODE') === 'live' && text('LOCAL_IDENTITY') === 'false' &&

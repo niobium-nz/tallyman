@@ -17,12 +17,34 @@ export function evidenceProofContext(context = process.env) {
   return identity;
 }
 
+export function monitoringContext(context = process.env) {
+  check(['workflow_dispatch', 'schedule'].includes(context.GITHUB_EVENT_NAME) &&
+    (context.GITHUB_EVENT_NAME !== 'schedule' || context.TALLYMAN_RELEASED === 'true') &&
+    context.GITHUB_WORKFLOW_REF === 'niobium-nz/tallyman/.github/workflows/health.yml@refs/heads/main' &&
+    context.GITHUB_JOB === 'health', 'monitoring_untrusted_context');
+  // Schedule is deliberately admitted only here; reuse strict repo/ref/SHA
+  // validation without changing release's push/dispatch event restrictions.
+  return trustedContext({ ...context, GITHUB_EVENT_NAME: 'workflow_dispatch' });
+}
+
+export function productionInfrastructureContext(context = process.env) {
+  const identity = trustedContext(context);
+  check(context.GITHUB_EVENT_NAME === 'workflow_dispatch' &&
+    context.GITHUB_WORKFLOW_REF === 'niobium-nz/tallyman/.github/workflows/infrastructure.yml@refs/heads/main' &&
+    context.GITHUB_JOB === 'bootstrap', 'production_infrastructure_untrusted_context');
+  return identity;
+}
+
 export async function verifyProtection({ environment, token, fetcher = fetch, context = process.env, operation }) {
   const identity = operation === 'staging-readiness' ? stagingReadinessContext(context) :
-    operation === 'evidence-proof' ? evidenceProofContext(context) : trustedContext(context);
+    operation === 'evidence-proof' ? evidenceProofContext(context) :
+    operation === 'production-monitoring' ? monitoringContext(context) :
+    operation === 'production-infrastructure' ? productionInfrastructureContext(context) : trustedContext(context);
   const stagingScoped = ['staging-readiness', 'evidence-proof'].includes(operation);
-  check(operation === undefined || (stagingScoped && environment === 'staging'), 'invalid_protection_operation');
-  check(['staging', 'production', 'sandbox-integration'].includes(environment) && token, 'missing_environment_protection_input');
+  check(operation === undefined || (stagingScoped && environment === 'staging') ||
+    (operation === 'production-monitoring' && environment === 'monitoring') ||
+    (operation === 'production-infrastructure' && environment === 'production'), 'invalid_protection_operation');
+  check(['staging', 'production', 'sandbox-integration', 'monitoring'].includes(environment) && token, 'missing_environment_protection_input');
   const get = async path => {
     let response;
     try { response = await fetcher(`https://api.github.com/repos/niobium-nz/tallyman/${path}`, {
@@ -33,6 +55,19 @@ export async function verifyProtection({ environment, token, fetcher = fetch, co
   };
   const config = await get(`environments/${environment}`);
   check(config.name === environment && config.deployment_branch_policy, 'environment_not_protected');
+  if (environment === 'monitoring') {
+    // GitHub's documented environment response may include its native
+    // branch_policy protection rule even with no approval or wait timer.
+    // Verify the actual exact main branch independently below.
+    const rules = config.protection_rules;
+    const branchRule = Array.isArray(rules) && rules.length === 1 && rules[0]?.type === 'branch_policy' &&
+      Object.keys(rules[0]).every(key => ['id', 'node_id', 'type'].includes(key)) &&
+      (!Object.hasOwn(rules[0], 'id') || (Number.isSafeInteger(rules[0].id) && rules[0].id > 0)) &&
+      (!Object.hasOwn(rules[0], 'node_id') || (typeof rules[0].node_id === 'string' && rules[0].node_id.length > 0));
+    check(operation === 'production-monitoring' && Number.isSafeInteger(config.id) && config.id > 0 &&
+      config.deployment_branch_policy.custom_branch_policies === true && config.deployment_branch_policy.protected_branches === false &&
+      Array.isArray(rules) && (rules.length === 0 || branchRule), 'monitoring_environment_policy');
+  }
   if (stagingScoped) check(config.deployment_branch_policy.custom_branch_policies === true,
     operation === 'evidence-proof' ? 'evidence_proof_requires_exact_main_policy' : 'readiness_requires_exact_main_policy');
   if (environment === 'sandbox-integration') check(context.GITHUB_EVENT_NAME === 'workflow_dispatch' &&
@@ -50,11 +85,21 @@ export async function verifyProtection({ environment, token, fetcher = fetch, co
     check(main.name === 'main' && main.commit?.sha === identity.commit,
       operation === 'evidence-proof' ? 'evidence_proof_source_not_current_main' : 'readiness_source_not_current_main');
   }
+  if (environment === 'monitoring') {
+    const main = await get('branches/main');
+    check(main.name === 'main' && main.commit?.sha === identity.commit, 'monitoring_source_not_current_main');
+  }
   if (environment === 'sandbox-integration') {
     const review = config.protection_rules?.find(rule => rule.type === 'required_reviewers');
     check(Array.isArray(review?.reviewers) && review.reviewers.length > 0, 'sandbox_reviewer_missing');
     const main = await get('branches/main');
     check(main.commit?.sha === identity.commit, 'sandbox_source_not_current_main');
+  }
+  if (operation === 'production-infrastructure') {
+    check(config.deployment_branch_policy.custom_branch_policies === true && config.deployment_branch_policy.protected_branches === false,
+      'production_infrastructure_environment_policy');
+    const main = await get('branches/main');
+    check(main.name === 'main' && main.commit?.sha === identity.commit, 'production_infrastructure_source_not_current_main');
   }
   if (environment === 'production') {
     const review = config.protection_rules?.find(rule => rule.type === 'required_reviewers');

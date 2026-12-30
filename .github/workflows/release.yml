@@ -155,6 +155,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           TALLYMAN_ACCESS_EMAILS: ${{ secrets.TALLYMAN_ACCESS_EMAILS }}
           ACCESS_SERVICE_TOKEN_ID: ${{ secrets.ACCESS_SERVICE_TOKEN_ID }}
+          MONITORING_ACCESS_SERVICE_TOKEN_ID: ${{ secrets.MONITORING_ACCESS_SERVICE_TOKEN_ID }}
           ACCESS_SERVICE_TOKEN_SECRET: ${{ secrets.ACCESS_SERVICE_TOKEN_SECRET }}
         run: node scripts/release/deploy.mjs
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { verifyProtection } from '../release/protection.mjs';
 import { readFile, writeFile, rename, mkdir, open, unlink } from 'node:fs/promises';
 import { resolve, dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -67,7 +68,10 @@ export async function verifyReady(state, snapshot, { fetcher = fetch, resolver =
 export async function main(argv = process.argv.slice(2), env = process.env) {
   const args = argumentsFor(argv);
   // Validate all credentials before inventory, local state mutation or account mutation.
-  const config = credentials(env);
+  const config = credentials(env, args.environment);
+  const verifyMonitoring = config.monitoringClientId ? () => verifyProtection({ environment: 'production', token: env.GH_TOKEN,
+    context: env, operation: 'production-infrastructure' }) : undefined;
+  if (verifyMonitoring) await verifyMonitoring();
   const directory = resolve(args.stateDirectory);
   const path = resolve(directory, `${args.environment}.json`);
   const peerName = args.environment === 'staging' ? 'production' : 'staging';
@@ -80,7 +84,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       await mkdir(directory, { recursive: true });
       try { lock = await open(lockPath, 'wx', 0o600); } catch { fail('locked', 'Another infrastructure apply may be running. Inspect the local state lock before retrying.'); }
     }
-    const report = await reconcile({ api: new CloudflareAPI(config.token), config, state, peer, mode: args.mode,
+    const report = await reconcile({ api: new CloudflareAPI(config.token), config, state, peer, mode: args.mode, verifyMonitoring,
       save: manifest => saveManifest(path, manifest), ready: (manifest, snapshot) => verifyReady(manifest, snapshot, { progress: message => console.error(message) }) });
     console.log(JSON.stringify(report, null, 2));
   } finally {

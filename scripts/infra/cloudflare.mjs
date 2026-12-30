@@ -19,7 +19,7 @@ export function endpointCategory(path) {
   return categories.find(([pattern]) => pattern.test(path))?.[1] ?? 'unclassified Cloudflare endpoint';
 }
 
-export function credentials(env) {
+export function credentials(env, environment) {
   for (const name of ['CLOUDFLARE_ACCOUNT_ID', 'CLOUDFLARE_ZONE_ID', 'CLOUDFLARE_API_TOKEN', 'TALLYMAN_ACCESS_EMAILS']) {
     if (!env[name]?.trim()) fail('missing_input', `Missing protected environment value: ${name}.`);
   }
@@ -35,7 +35,12 @@ export function credentials(env) {
   if (serviceTokenClientId && !/^[a-zA-Z0-9._-]{8,253}$/.test(serviceTokenClientId)) {
     fail('invalid_input', 'ACCESS_SERVICE_TOKEN_ID must be one protected Access service token client ID.');
   }
-  return { accountId: env.CLOUDFLARE_ACCOUNT_ID, zoneId: env.CLOUDFLARE_ZONE_ID, token: env.CLOUDFLARE_API_TOKEN, email, serviceTokenClientId };
+  const monitoringClientId = env.MONITORING_ACCESS_SERVICE_TOKEN_ID?.trim() || null;
+  if (monitoringClientId && (environment !== 'production' || !serviceTokenClientId ||
+      !/^[a-zA-Z0-9._-]{8,253}$/.test(monitoringClientId) || monitoringClientId === serviceTokenClientId))
+    fail('invalid_input', 'Monitoring identity must be a distinct protected production-only client ID.');
+  return { accountId: env.CLOUDFLARE_ACCOUNT_ID, zoneId: env.CLOUDFLARE_ZONE_ID, token: env.CLOUDFLARE_API_TOKEN, email, serviceTokenClientId,
+    ...(monitoringClientId ? { monitoringClientId } : {}) };
 }
 
 export class CloudflareAPI {

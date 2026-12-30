@@ -179,11 +179,11 @@ test('recovery barrier and missing smoke credentials stop before mutation', asyn
   await assert.rejects(deployRelease({ ...s, clientId: '' }), { code: 'missing_access_smoke_credentials' }); assert.equal(s.events.length, 0);
 });
 
-function inspection() {
-  const state = manifest('staging'), peer = manifest('production');
+function inspection(environment = 'staging') {
+  const state = manifest(environment), peer = manifest(environment === 'staging' ? 'production' : 'staging');
   const settings = { bindings: [{ name: 'DB', type: 'd1', id: state.database.id }, { name: 'JOBS', type: 'queue', queue_name: state.queue.name },
-    ...Object.entries({ SCANS_ENABLED: 'false', LOCAL_IDENTITY: 'false', ENVIRONMENT: 'staging', APPLICATION_VERSION: context.commit,
-      PROVIDER_MODE: 'fixture', ACCESS_ISSUER: state.access.issuer, ACCESS_AUDIENCE: state.access.audience })
+    ...Object.entries({ SCANS_ENABLED: 'false', LOCAL_IDENTITY: 'false', ENVIRONMENT: environment, APPLICATION_VERSION: context.commit,
+      PROVIDER_MODE: environment === 'production' ? 'live' : 'fixture', ACCESS_ISSUER: state.access.issuer, ACCESS_AUDIENCE: state.access.audience })
       .map(([name, text]) => ({ name, text, type: 'plain_text' }))] };
   const result = { subscriptions: [{ state: 'Provisioned', price: 0, rate_plan: { id: 'teams_free' } }],
     app: { domain: state.hostname, type: 'self_hosted', aud: state.access.audience },
@@ -200,7 +200,7 @@ function inspection() {
     async list(path) {
       if (path.endsWith('/consumers')) return result.consumers;
       if (path.endsWith('/policies')) return [result.policy, result.machine];
-      if (path.endsWith('/service_tokens')) return [result.token];
+      if (path.endsWith('/service_tokens')) return result.tokens ?? [result.token];
       assert.ok(path.endsWith('/workers/domains')); return [{ id: state.domain.id, hostname: state.hostname, service: state.workerName }];
     },
     async get(path) {
@@ -635,4 +635,17 @@ for (const boundary of [2, 3]) test(`previous app or bootstrap source drift at p
   await assert.rejects(deployRelease(s), { code: 'previous_application_version_unverified' });
   assert.equal(s.events.includes('deploy'), false);
   assert.equal(s.events.includes('smoke'), false);
+});
+
+test('release exact production monitoring pair; missing monitor ID, arbitrary second token and staging monitor rejected', async () => {
+  const s=inspection('production'), monitor={id:'monitor-fiction',client_id:'monitor.access.test',name:'tallyman-production-monitor',enabled:true,expires_at:'2099-01-01'};
+  const options={clientId:'synthetic-client',ownerEmail:'synthetic@example.com',monitoringClientId:monitor.client_id};
+  s.result.tokens=[s.result.token,monitor];
+  s.result.machine.include.push({service_token:{token_id:monitor.id}});s.result.machine.include.reverse();
+  assert.equal((await inspectDeployment(s.api,'account',s.state,s.peer,options)).hardOff,true);
+  await assert.rejects(inspectDeployment(s.api,'account',s.state,s.peer,{...options,monitoringClientId:undefined}),{code:'access_machine_policy_mismatch'});
+  s.result.machine.include[0].service_token.token_id='foreign-fiction';
+  await assert.rejects(inspectDeployment(s.api,'account',s.state,s.peer,options),{code:'access_machine_policy_mismatch'});
+  const stage=inspection();
+  await assert.rejects(inspectDeployment(stage.api,'account',stage.state,stage.peer,options),{code:'access_machine_policy_mismatch'});
 });

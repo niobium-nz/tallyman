@@ -3,6 +3,7 @@ import { join, resolve } from 'node:path';
 import { CloudflareAPI } from '../infra/cloudflare.mjs';
 import { coversExactHostname } from '../infra/access-host.mjs';
 import { freePlanStatus } from '../infra/free-plans.mjs';
+import { monitorInputValid, resolveMachineTokens, machinePolicyMatches } from '../infra/machine-access.mjs';
 import { ownedConsumer, comparableConsumer } from '../infra/queue-consumer.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { check, isMain, readJSON, ReleaseError, reportError, trustedContext, writeJSON } from './common.mjs';
@@ -64,7 +65,7 @@ export async function inspectReleaseQueue(api, accountId, state) {
       comparableConsumer(consumer, state)), 'release_queue_consumer_mismatch');
   return consumer.consumer_id;
 }
-export async function inspectDeployment(api, accountId, state, peer, { after = false, commit, clientId, ownerEmail, nowMs = Date.now(), queueAudit = false, previousVersionAudit = false } = {}) {
+export async function inspectDeployment(api, accountId, state, peer, { after = false, commit, clientId, monitoringClientId, ownerEmail, nowMs = Date.now(), queueAudit = false, previousVersionAudit = false } = {}) {
   const account = `/accounts/${accountId}`, workerPath = `${account}/workers/scripts/${state.workerName}`;
   const plan = freePlanStatus(await api.get(`${account}/subscriptions`));
   check(plan === 'verified', plan);
@@ -80,12 +81,11 @@ export async function inspectDeployment(api, accountId, state, peer, { after = f
   check(typeof ownerEmail === 'string' && ownerEmail.length > 0 && policy.decision === 'allow' && policy.precedence === 1 &&
     JSON.stringify(policy.include) === JSON.stringify([{ email: { email: ownerEmail } }]) &&
     !policy.exclude?.length && !policy.require?.length, 'access_owner_policy_mismatch');
-  const tokens = (await api.list(`${account}/access/service_tokens`)).filter(token => token.client_id === clientId);
-  check(tokens.length === 1 && idPattern.test(tokens[0].id) && tokens[0].enabled === true && !tokens[0].leak_reported_at &&
-    (tokens[0].duration === 'forever' || Date.parse(tokens[0].expires_at) > nowMs), 'access_service_token_inactive');
-  check(machine.name === `${state.workerName}-machine` && machine.decision === 'non_identity' && machine.precedence === 2 &&
-    JSON.stringify(machine.include) === JSON.stringify([{ service_token: { token_id: tokens[0].id } }]) &&
-    !machine.exclude?.length && !machine.require?.length, 'access_machine_policy_mismatch');
+  check(monitorInputValid(state.environment, clientId, monitoringClientId), 'access_machine_policy_mismatch');
+  const resolved = resolveMachineTokens(await api.list(`${account}/access/service_tokens`), state.environment,
+    clientId, monitoringClientId, nowMs);
+  check(!resolved.error, 'access_service_token_inactive');
+  check(machinePolicyMatches(machine, state, resolved.tokens.map(token => token.id)), 'access_machine_policy_mismatch');
   // Never print identities, change an allowlist or add a bypass policy.
   const settings = await api.get(`${workerPath}/settings`);
   check(!settings.bindings?.some(binding => binding.name === 'RECOVERY_LOCK' &&
@@ -167,7 +167,7 @@ async function runDeploymentCli(cli, phase, args) {
 /** Injection points are for offline tests. CLI mode always installs the real adapters. */
 export async function deployRelease({ state, peer, release, artifactDir, outputDir, context, lockfile, accountId, api,
   cli = runCf, smoke = smokeReadOnly, wait = sleep, now = () => Math.floor(Date.now() / 1000), privateFile,
-  clientId, clientSecret, ownerEmail, inspect = inspectDeployment, restoration, verifyRestoration }) {
+  clientId, clientSecret, monitoringClientId, ownerEmail, inspect = inspectDeployment, restoration, verifyRestoration }) {
   check(clientId?.trim() && clientSecret?.trim(), 'missing_access_smoke_credentials');
   let restore;
   if (restoration !== undefined) {
@@ -194,12 +194,12 @@ export async function deployRelease({ state, peer, release, artifactDir, outputD
     restore = { id: restoration.id, originalReleaseId: restoration.originalReleaseId, originalReleaseRecord: restoration.originalReleaseRecord };
   }
   const query = (sql, params) => d1Query(api, accountId, state.database.id, sql, params);
-  const snapshot = await inspect(api, accountId, state, peer, { clientId, ownerEmail, queueAudit: true, previousVersionAudit: true });
+  const snapshot = await inspect(api, accountId, state, peer, { clientId, monitoringClientId, ownerEmail, queueAudit: true, previousVersionAudit: true });
   // This native confirmation cannot be answered by a noninteractive release.
   // Refuse before even querying D1, let alone pausing or writing a release record.
   const origin = await inspectUploadOrigin(api, accountId, state);
   const recheckUpload = async () => {
-    const observed = await inspect(api, accountId, state, peer, { clientId, ownerEmail, queueAudit: true, previousVersionAudit: true });
+    const observed = await inspect(api, accountId, state, peer, { clientId, monitoringClientId, ownerEmail, queueAudit: true, previousVersionAudit: true });
     const current = await inspectUploadOrigin(api, accountId, state);
     check(observed.queueConsumerId === snapshot.queueConsumerId, 'release_queue_consumer_changed');
     check(observed.previousApplicationVersion === snapshot.previousApplicationVersion &&
@@ -300,7 +300,7 @@ export async function deployRelease({ state, peer, release, artifactDir, outputD
     // Keep the tested fixture build context. Target bindings are metadata only.
     record.lastAttemptedPhase = 'upload';
     await runDeploymentCli(cli, 'upload', ['deploy', '--prebuilt', '--provision=false', '--mode', 'fixture']);
-    const deployed = await inspect(api, accountId, state, peer, { after: true, commit: release.commit, clientId, ownerEmail, queueAudit: true });
+    const deployed = await inspect(api, accountId, state, peer, { after: true, commit: release.commit, clientId, monitoringClientId, ownerEmail, queueAudit: true });
     check(deployed.queueConsumerId === snapshot.queueConsumerId, 'release_queue_consumer_changed');
     check(JSON.stringify(deployed.secretNames) === JSON.stringify(snapshot.secretNames), 'secret_binding_set_changed');
     record.deployedVersion = deployed.version; record.state = 'deployed'; await persist();
@@ -335,7 +335,7 @@ if (isMain(import.meta)) {
     const receipt = await deployRelease({ state, peer, release, artifactDir, outputDir: '.cloudflare/output/v1', context, lockfile,
       accountId: credentials.accountId, api: new CloudflareAPI(credentials.token), privateFile: `.cloudflare/release/private/${environment}.json`,
       ownerEmail: credentials.ownerEmail,
-      clientId: process.env.ACCESS_SERVICE_TOKEN_ID, clientSecret: process.env.ACCESS_SERVICE_TOKEN_SECRET });
+      clientId: process.env.ACCESS_SERVICE_TOKEN_ID, monitoringClientId: process.env.MONITORING_ACCESS_SERVICE_TOKEN_ID, clientSecret: process.env.ACCESS_SERVICE_TOKEN_SECRET });
     await writeJSON(join('.cloudflare/release', environment, 'receipt.json'), receipt);
     console.log(JSON.stringify(receipt));
   } catch (error) { reportError(error); }
