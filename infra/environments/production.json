@@ -18,7 +18,7 @@
   "access": {
     "applicationId": "b295f365-857c-43c2-a059-390ef0e1eae3",
     "policyId": "cebf3695-9abb-440d-b658-d002e841e1d7",
-    "servicePolicyId": null,
+    "servicePolicyId": "44ac92b3-17e2-4d84-9e8c-b7cb053b4af6",
     "audience": "0db457dbced849534aa280e1a21535b78d214bb0f30430e5cef18a3a7111d47a",
     "issuer": "https://patient-cloud-602f.cloudflareaccess.com"
   },
