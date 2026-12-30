@@ -347,3 +347,39 @@ test('a subscription result must not be a single page of a larger inventory', as
     await assert.rejects(get(info), { code: 'free_plan_unverified' });
   assert.equal((await get({ total_count: 1, count: 1, page: 1 })).length, 1);
 });
+
+test('readback accepts the owned Worker under script without recreating or editing the consumer', async () => {
+  const f = await fixture(); await f.run();
+  const row = f.api.consumers[f.state.queue.id][0];
+  row.script = row.script_name; delete row.script_name;
+  Object.assign(row, { queue_id: f.state.queue.id, queue_name: f.state.queue.name });
+  f.api.calls = [];
+  assert.deepEqual((await f.run('plan')).actions, []);
+  assert.deepEqual((await f.run()).actions, []); assert.equal(f.api.calls.length, 0);
+  for (const change of [{script_name:'other-worker'}, {script_name:null}, {script:'other-worker'},
+    {queue_id:'other-queue'}, {queue_name:'other-name'}, {consumer_id:''}, {type:'http_pull'}]) {
+    const saved = structuredClone(row);
+    Object.assign(row, change); await assert.rejects(f.run(), { code: 'queue_conflict' }); assert.equal(f.api.calls.length, 0);
+    for (const key of Object.keys(row)) delete row[key]; Object.assign(row, saved);
+  }
+});
+
+test('bootstrap rejects contradictory direct Queue and embedded consumer inventory before any mutation', async () => {
+  const f = await fixture(); await f.run();
+  const row = f.api.consumers[f.state.queue.id][0], queue = f.api.queues[0];
+  row.queue_id = f.state.queue.id; row.queue_name = f.state.queue.name; row.script = row.script_name; delete row.script_name;
+  const summary = { type: 'worker', script: row.script, consumer_id: row.consumer_id, settings: structuredClone(row.settings) };
+  queue.consumers = [structuredClone(summary)]; queue.consumers_total_count = 1; f.api.calls = [];
+  assert.deepEqual((await f.run('plan')).actions, []);
+  for (const changed of [{ script: 'other-worker' }, { consumer_id: 'other-consumer' }, { queue_name: 'other-queue' },
+    { settings: { ...row.settings, max_retries: 0 } }, { extra_policy: 'unexpected' }]) {
+    queue.consumers = [{ ...summary, ...changed }];
+    await assert.rejects(f.run(), { code: 'queue_conflict' }); assert.equal(f.api.calls.length, 0);
+  }
+  queue.consumers = []; await assert.rejects(f.run(), { code: 'queue_conflict' });
+  queue.consumers = [summary]; queue.consumers_total_count = 2; await assert.rejects(f.run(), { code: 'queue_conflict' });
+  queue.consumers_total_count = 1;
+  const get = f.api.get.bind(f.api); f.api.get = async path => path.endsWith('/queues/' + f.state.queue.id) ?
+    { ...await get(path), queue_name: 'other-queue' } : get(path);
+  await assert.rejects(f.run(), { code: 'queue_conflict' }); assert.equal(f.api.calls.length, 0);
+});

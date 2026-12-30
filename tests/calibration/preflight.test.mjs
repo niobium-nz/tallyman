@@ -142,3 +142,16 @@ test('code-only gate dependency supports offline lifecycle setup without a fabri
     { code: 'calibration_free_gate_not_passed' });
   assert.equal(f.remote.queries, 1);
 });
+
+test('calibration verifies listed and embedded aliases against the same owned Queue and Worker', async t => {
+  const f = await setup(t), c = await f.context(), row = f.remote.consumers[0];
+  row.script = c.state.workerName; delete row.script_name; row.queue_id = c.state.queue.id; row.queue_name = c.state.queue.name;
+  const embedded = { ...structuredClone(row), script_name: c.state.workerName };
+  delete embedded.script; delete embedded.queue_id; delete embedded.queue_name;
+  f.remote.queue.consumers = [embedded];
+  await inspectCalibrationTarget(c, { expectedVersion: VERSION });
+  embedded.script = 'another-worker';
+  await assert.rejects(inspectCalibrationTarget(c, { expectedVersion: VERSION }), { code: 'calibration_queue_consumer_mismatch' });
+  delete embedded.script; row.queue_id = 'foreign-queue';
+  await assert.rejects(inspectCalibrationTarget(c, { expectedVersion: VERSION }), { code: 'calibration_queue_consumer_mismatch' });
+});

@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util';
+import { ownedConsumer, comparableConsumer } from './queue-consumer.mjs';
 import { fail } from './cloudflare.mjs';
 import { freePlanStatus } from './free-plans.mjs';
 
@@ -115,8 +117,17 @@ export async function inspect(api, config, state, peer) {
   const routes = await api.list(`/zones/${config.zoneId}/workers/routes`);
   check(!routes.some(route => route.script && routeMatchesHost(route.pattern, state.hostname)), 'route_conflict', 'An existing Worker Route intercepts this hostname. Refusing origin reassignment.');
   const queue = queueSummary ? await api.get(`${a}/queues/${queueSummary.queue_id}`) : null;
+  check(!queueSummary || (queue?.queue_id === state.queue.id && queue.queue_name === state.queue.name),
+    'queue_conflict', 'The Queue readback does not match this environment manifest.');
   const consumers = queue ? await api.list(`${a}/queues/${queue.queue_id}/consumers`) : [];
-  check(consumers.length <= 1 && consumers.every(c => c.type === 'worker' && c.script_name === state.workerName && !c.dead_letter_queue), 'queue_conflict', 'Queue consumer ownership conflicts with this environment.');
+  check(Array.isArray(consumers) && consumers.length <= 1 && consumers.every(c => ownedConsumer(c, state)) &&
+    (queue?.consumers_total_count === undefined || queue.consumers_total_count === consumers.length),
+    'queue_conflict', 'Queue consumer ownership conflicts with this environment.');
+  if (queue?.consumers !== undefined) {
+    check(Array.isArray(queue.consumers) && queue.consumers.length === consumers.length && queue.consumers.every((c, i) =>
+      ownedConsumer(c, state) && isDeepStrictEqual(comparableConsumer(c, state), comparableConsumer(consumers[i], state))),
+      'queue_conflict', 'The Queue and consumer inventories disagree.');
+  }
   check(!queue || (queue.producers ?? []).every(p => p.type === 'worker' && p.script === state.workerName), 'queue_conflict', 'An unrelated producer uses this environment queue.');
   // Do not mistake a 403 for an absent organization; insufficient scope must stop the job.
   const organization = await api.optional(`${a}/access/organizations`);

@@ -73,7 +73,7 @@ The application `cloudflare.config.ts` should consume `workerName`, `hostname`, 
 
 ## Ownership, recovery and readiness
 
-Existing resources must match their manifest identifiers and deterministic names. Name similarity alone is not ownership proof. Unknown resources, missing recorded resources, overlapping Access apps/path rules, additional policies, other queue consumers/producers, conflicting DNS records or Worker Routes stop reconciliation before mutation. No deletion, automatic adoption, hostname transfer, DNS-record write, R2 creation or certificate-plan change is implemented.
+Existing resources must match their manifest identifiers and deterministic names. Consumer writes use the documented `script_name`. Readback accepts `script_name` or the observed `script` only when every supplied value matches the owned Worker. Any supplied Queue ID/name must also match. A readback conflict is not authorization to recreate the consumer. Name similarity alone is not ownership proof. Unknown resources, missing recorded resources, overlapping Access apps/path rules, additional policies, other queue consumers/producers, conflicting DNS records or Worker Routes stop reconciliation before mutation. No deletion, automatic adoption, hostname transfer, DNS-record write, R2 creation or certificate-plan change is implemented.
 
 A nonempty Worker `RECOVERY_LOCK` binding other than the explicit literal `clear` blocks both plan and apply before mutation. This incident lock lives outside D1 and remains authoritative after a database restore. An unreadable or incorrectly typed lock fails closed. Bootstrap never clears it; complete the approved recovery workflow first. Only an absent binding or a plain-text value of exactly `""` or `"clear"` is treated as unlocked.
 

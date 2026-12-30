@@ -1,3 +1,4 @@
+import { ownedConsumer, comparableConsumer } from '../infra/queue-consumer.mjs';
 // Read-only operator preflight. Returned contexts contain protected credentials; never persist them.
 import { isDeepStrictEqual as same } from 'node:util';
 import { join } from 'node:path';
@@ -177,13 +178,10 @@ async function queueInventory(c) {
     (queue.consumers_total_count === undefined || queue.consumers_total_count === 1) &&
     Array.isArray(consumers) && consumers.length === 1, 'calibration_queue_ownership_mismatch');
   const consumer = consumers[0];
-  check(object(consumer) && consumer.type === 'worker' && consumer.script_name === c.state.workerName &&
-    typeof consumer.consumer_id === 'string' && /^[A-Za-z0-9-]{8,128}$/.test(consumer.consumer_id) &&
-    (consumer.queue_name === undefined || consumer.queue_name === c.state.queue.name) &&
-    (consumer.dead_letter_queue === undefined || consumer.dead_letter_queue === '') && object(consumer.settings) &&
+  check(ownedConsumer(consumer, c.state) && object(consumer.settings) &&
     Object.entries(QUEUE_SETTINGS).every(([key, value]) => consumer.settings[key] === value), 'calibration_queue_consumer_mismatch');
   if (queue.consumers !== undefined) check(Array.isArray(queue.consumers) && queue.consumers.length === 1 &&
-    same(stripTimes(queue.consumers[0]), stripTimes(consumer)), 'calibration_queue_consumer_mismatch');
+    ownedConsumer(queue.consumers[0], c.state) && same(comparableConsumer(queue.consumers[0], c.state), comparableConsumer(consumer, c.state)), 'calibration_queue_consumer_mismatch');
   return { schemaVersion: 1, target: { environment: 'production', workerName: c.state.workerName, queueId: c.state.queue.id },
     queue: { ...stripTimes(queue), ...(queue.consumers === undefined ? {} : { consumers: queue.consumers.map(stripTimes) }) },
     consumers: consumers.map(stripTimes) };
