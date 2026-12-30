@@ -99,3 +99,35 @@ profiles and invented JWT/JWKS fixtures can diagnose relative application
 work, but local sampling, inspector and transport overhead are not deployed
 CPU evidence. Keep authentication, workload telemetry and the representative
 native CPU gate unchanged until the exact source is remeasured.
+
+### Optional protected status diagnostic (not the fixture gate)
+
+`diagnosticReadiness` is a separate in-process diagnostic helper with explicitly
+supplied trusted read adapters and clocks. The fixed protected wrapper provides
+its only intended execution path. It uses the dedicated protected
+staging-status-diagnostic native identity and exact current-main
+paused release metadata, the same owned staging Access pair and target,
+explicit paused Queue, idle controls and unclaimed epoch marker readbacks.
+The separate first-attempt manual status-diagnostic workflow checks the existing
+protected staging hold, exact native main/environment and independently read
+current Actions workflow, attempt-1 run, sole job and currently executing named
+preflight step before its second step
+receives the existing staging API/Access credentials. The diagnostic step
+independently verifies its own named in-progress step before any cloud call and
+again after the sample. These are diagnostic provenance checks, not actual
+execution evidence or gate authority. The ordinary staging-
+readiness workflow cannot invoke this helper. It cannot run when the deployed
+release does not match current main. No automatic dispatch or inputs are defined.
+
+One baseline and ten additional fixed authenticated GET status requests are
+sequential, no retry, no selectable target/route/count, bounded status bodies
+and cooperative 10-second abort per request, plus a 180-second monotonic/wall
+refusal fence across the operation. A trusted adapter must honor abortion;
+there is no guaranteed deadline for an uncooperative adapter. The exact compact
+status contract is checked on every response; generic counts are returned only
+after exact private before/after target, active version, journal, controls,
+Queue and native source checks. No credentials or raw private response are
+returned, and no usage analytics, storage, mutation or provider request occurs.
+These eleven status reads are diagnostic observations only, not representative
+100-request measurements, shared-account quota headroom, workload acceptance,
+ingestion finality, physical quiescence or admission.

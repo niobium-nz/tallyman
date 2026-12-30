@@ -2,12 +2,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { emptyManifest } from '../../scripts/infra/reconcile.mjs';
 import { expectedSchema } from '../../scripts/gates/restore-artifact.mjs';
-import { readiness,initialPauseReadiness,custodyReadiness,archiveQualificationReadiness,main } from '../../scripts/gates/readiness.mjs';
+import { readiness,initialPauseReadiness,custodyReadiness,archiveQualificationReadiness,diagnosticReadiness,main } from '../../scripts/gates/readiness.mjs';
 import { fileURLToPath } from 'node:url';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
+import { runStatusDiagnostic,statusDiagnosticPreflight } from '../../scripts/gates/status-diagnostic-runner.mjs';
 import { runInitialPause } from '../../scripts/gates/initial-pause-runner.mjs';
 const ROOT=fileURLToPath(new URL('../..',import.meta.url));
 const NOW=Date.parse('2026-12-30T06:00:00Z')/1000, START=NOW-21600;
@@ -67,6 +68,7 @@ async function fixture(custodyMode=false) {
     async get(path){
       calls.push(['GET',path]);
       if(path===account+'/subscriptions')return [{state:'Provisioned',price:0,rate_plan:{id:'teams_free'}}];
+      if(custodyMode&&path===account+'/d1/database/'+state.database.id)return {uuid:state.database.id,name:state.database.name};
       if(custodyMode&&path===account+'/workers/services/'+state.workerName)return {id:state.workerName,default_environment:{script:{id:state.workerName,tag:'fictional_service-tag',tags:[state.ownership.marker]}}};
       if(path===worker+'/settings')return {bindings:structuredClone(bindings)};
       if(path===worker+'/schedules')return {schedules:[]};
@@ -120,6 +122,9 @@ async function fixture(custodyMode=false) {
     if(url.endsWith('branches/main'))return Response.json(gh.main);
     if(url.endsWith('environments/staging'))return Response.json(gh.environment);
     if(url.includes('deployment-branch-policies'))return Response.json(gh.branches);
+    if(url.endsWith('actions/workflows/staging-status-diagnostic.yml'))return Response.json(gh.diagnosticWorkflow);
+    if(url.endsWith('actions/runs/999/attempts/1'))return Response.json(gh.diagnosticRun);
+    if(url.endsWith('actions/runs/999/attempts/1/jobs?per_page=100'))return Response.json(gh.diagnosticJobs);
     if(url.endsWith('actions/workflows/release.yml'))return Response.json(gh.workflow);
     if(url.endsWith('actions/runs/'+RID))return Response.json(gh.run);
     if(url.includes('actions/runs/'+RID+'/attempts/'+ATTEMPT+'/jobs?'))return Response.json(gh.jobs);
@@ -428,4 +433,196 @@ test('qualification uses distinct strict protected context and same paused idle 
   await assert.rejects(run({env:{...qualificationEnv,TALLYMAN_GATE_EVIDENCE_TOKEN:'fictional-forbidden'}}));
   await assert.rejects(run({env:{...qualificationEnv,GITHUB_JOB:'original-custody'}}));
   f.queue.settings.delivery_paused=false;await assert.rejects(run());
+});
+
+async function diagnosticFixture(){
+ const f=await fixture(true);
+ f.queue.settings.delivery_paused=true;f.gh.main.protected=true;delete f.status.privateField;f.status.lastDispatcherAt=null;
+ const repository={id:71,full_name:'niobium-nz/tallyman'},path='.github/workflows/staging-status-diagnostic.yml';
+ f.gh.diagnosticWorkflow={id:27,path,name:'Staging paused status diagnostic',state:'active'};
+ f.gh.diagnosticRun={id:999,workflow_id:27,path,event:'workflow_dispatch',head_branch:'main',head_sha:COMMIT,run_attempt:1,
+   status:'in_progress',conclusion:null,repository,head_repository:repository};
+ f.gh.diagnosticJobs={total_count:1,jobs:[{id:199,name:'status-diagnostic',run_id:999,run_attempt:1,head_sha:COMMIT,head_branch:'main',
+   status:'in_progress',conclusion:null,steps:[{name:'Verify current protected main and unclaimed staging hold',status:'completed',conclusion:'success'},
+   {name:'Fixed paused status diagnostic',status:'in_progress',conclusion:null}]}]};
+ const opts={env:{...env,TALLYMAN_STAGING_GATE_HOLD:'unclaimed-v1',GITHUB_WORKFLOW_REF:'niobium-nz/tallyman/.github/workflows/staging-status-diagnostic.yml@refs/heads/main',GITHUB_JOB:'status-diagnostic',GITHUB_REPOSITORY_ID:'71',GITHUB_WORKFLOW_SHA:COMMIT,GITHUB_SERVER_URL:'https://github.com',GITHUB_API_URL:'https://api.github.com'},api:f.api,ghFetch:f.ghFetch,statusFetch:f.statusFetch,
+   load:async()=>({state:f.state,peer:f.peer}),wall:()=>NOW*1000,monotonic:()=>0};
+ return {f,opts,run:(extra={})=>diagnosticReadiness({...opts,...extra})};
+}
+test('diagnostic uses dedicated native protected readiness, exactly eleven fixed paused status reads, no usage or effects',async()=>{
+ const {f,run}=await diagnosticFixture();
+ assert.deepEqual(await run(),{ok:true,operation:'staging_status_diagnostic',baselineReads:1,additionalReads:10,activationReady:false,quotaHeadroom:'not_qualified',deployedAcceptance:'not_evaluated',physicalQuiescence:'not_evaluated'});
+ assert.equal(f.calls.filter(c=>c[0]==='STATUS').length,11);
+ assert.ok(f.calls.every(c=>c[0]!=='ANALYTICS'));
+ assert.equal(f.calls.filter(c=>c[0]==='POST'&&c[2].includes('WHERE id IN (?,?)')).length,2);
+});
+test('diagnostic refuses wrong context, unknown hold, absent pause, arbitrary inputs, marker and unsafe work before extra status reads',async()=>{
+ for(const mutate of [
+  ({opts})=>opts.env.TALLYMAN_STAGING_GATE_HOLD='held-v1',
+  ({opts})=>opts.env.GITHUB_JOB='epoch-claim',
+  ({opts})=>opts.route='/api/v1/businesses',
+  ({opts})=>opts.count=1,
+  ({f})=>delete f.queue.settings.delivery_paused,
+  ({f})=>f.epochRows.push({id:'foreign'}),
+  ({f})=>f.controls.unknown_jobs=1,
+  ({f})=>f.state.hostname='elsewhere.example.test',
+ ]){const x=await diagnosticFixture();mutate(x);await assert.rejects(x.run());assert.equal(x.f.calls.filter(c=>c[0]==='STATUS').length,0);}
+});
+test('diagnostic stops on first unsuccessful or ambiguous response and never retries',async()=>{
+ for(const bad of [
+  ()=>new Response(null,{status:503}),
+  status=>Response.json({...status,service:'healthy'}),
+  status=>Response.json({...status,applicationVersion:'b'.repeat(40)}),
+  status=>Response.json({...status,unknownJobs:1}),
+  status=>new Response(JSON.stringify(status).replace('{','{"unknownJobs":1,'),{headers:{'content-type':'application/json'}}),
+  status=>new Response(JSON.stringify(status).slice(0,-1),{headers:{'content-type':'application/json'}}),
+  status=>new Response('\uFEFF'+JSON.stringify(status),{headers:{'content-type':'application/json'}}),
+  ()=>new Response(new Uint8Array([0xff]),{headers:{'content-type':'application/json'}}),
+  ()=>new Response('x'.repeat(16385),{headers:{'content-type':'application/json'}}),
+ ]){
+  const {f,run}=await diagnosticFixture();let n=0;
+  await assert.rejects(run({statusFetch:async(...args)=>{if(++n===4)return bad(f.status);return f.statusFetch(...args);}}),/authenticated_status/);
+  assert.equal(n,4);
+ }
+});
+test('diagnostic rejects changed final controls, version, hold markers, or current main',async()=>{
+ for(const mutate of [f=>f.controls.development_cap=900000,f=>f.setVersion('different-version'),f=>f.epochRows.push({id:'foreign'}),f=>f.gh.main.commit.sha='b'.repeat(40)]){
+  const {f,run}=await diagnosticFixture();let n=0;
+  await assert.rejects(run({statusFetch:async(...args)=>{const r=await f.statusFetch(...args);if(++n===11)mutate(f);return r;}}));
+  assert.equal(n,11);
+ }
+});
+test('diagnostic rejects incomplete/ambiguous D1 envelope before any status call',async()=>{
+ for(const extra of [{truncated:true},{errors:[{code:1}]},{result_info:{count:100}},{meta:{rows_written:1}}]){
+  const {f,run}=await diagnosticFixture(),request=f.api.request;
+  f.api.request=async(...args)=>{const r=await request(...args);return args[0]==='POST'?{...r,...extra}:r;};
+  await assert.rejects(run());assert.equal(f.calls.filter(c=>c[0]==='STATUS').length,0);
+ }
+});
+test('diagnostic refuses elapsed clock drift and changed source env, no next status',async()=>{
+ for(const change of ['clock','env']){
+  const {f,opts,run}=await diagnosticFixture();let n=0,wall=NOW*1000,mono=0;
+  await assert.rejects(run({wall:()=>wall,monotonic:()=>mono,statusFetch:async(...args)=>{
+   const r=await f.statusFetch(...args);if(++n===3){if(change==='clock')wall+=2000;else opts.env.TALLYMAN_STAGING_GATE_HOLD='held-v1';}return r;
+  }}),/authenticated_status/);
+  assert.equal(n,3);
+ }
+});
+
+test('legacy wrappers refuse caller diagnostic selector before any adapter call',async()=>{
+ const {f,opts}=await diagnosticFixture();
+ for(const entry of [readiness,initialPauseReadiness,custodyReadiness,archiveQualificationReadiness]){
+   await assert.rejects(entry({...opts,diagnostic:()=>NOW*1000}),/configuration/);
+ }
+ assert.equal(f.calls.length,0);
+});
+test('diagnostic requires protected native main both before and after sample',async()=>{
+ for(const value of [false,undefined,'true']){
+  const {f,run}=await diagnosticFixture();f.gh.main.protected=value;
+  await assert.rejects(run(),/source/);assert.equal(f.calls.filter(c=>c[0]==='STATUS').length,0);
+ }
+ const {f,run}=await diagnosticFixture();let n=0;
+ await assert.rejects(run({statusFetch:async(...args)=>{const r=await f.statusFetch(...args);if(++n===11)f.gh.main.protected=false;return r;}}),/final_readback/);
+ assert.equal(n,11);
+});
+test('diagnostic initial and final supplied clock errors never expose callback details',async()=>{
+ for(const key of ['wall','monotonic']){
+  const {run}=await diagnosticFixture();
+  await assert.rejects(run({[key]:()=>{throw Error('private-clock-value');}}),e=>e.message==='configuration');
+ }
+ const {f,run}=await diagnosticFixture();let final=false;
+ const gh=f.ghFetch;
+ await assert.rejects(run({ghFetch:async(url,opts)=>{const r=await gh(url,opts);if(url.endsWith('branches/main')&&f.calls.filter(c=>c[0]==='STATUS').length===11&&opts.method==='GET')final=true;return r;},
+ wall:()=>{if(final)throw Error('private-clock-value');return NOW*1000;}}),e=>e.message==='configuration');
+ assert.ok(final);
+});
+
+test('dedicated workflow runner preflight rejects wrong native context, hold and attempt before Cloudflare reads',async()=>{
+ for(const changes of [
+   {GITHUB_WORKFLOW_REF:env.GITHUB_WORKFLOW_REF,GITHUB_JOB:env.GITHUB_JOB},
+   {GITHUB_WORKFLOW_REF:'niobium-nz/tallyman/.github/workflows/original-custody.yml@refs/heads/main'},
+   {GITHUB_JOB:'epoch-claim'},{GITHUB_RUN_ATTEMPT:'2'},{GITHUB_RUN_ID:'0'},
+   {GITHUB_REF:'refs/heads/other'},{GITHUB_REPOSITORY:'elsewhere/tallyman'},
+   {GITHUB_EVENT_NAME:'push'},{TALLYMAN_STAGING_GATE_HOLD:'held-v1'},
+   {TALLYMAN_STAGING_GATE_HOLD:''},{DATAFORSEO_TOKEN:'invented'},{MONITORING_ACCESS_SERVICE_TOKEN_ID:'invented'},
+ ]){
+   const {f,opts}=await diagnosticFixture();
+   await assert.rejects(runStatusDiagnostic(['diagnostic'],{...opts.env,...changes},opts));
+   assert.equal(f.calls.length,0);
+ }
+ for(const argv of [[],['diagnostic','/api/v1/businesses'],['preflight','10'],['other']]){
+   const {f,opts}=await diagnosticFixture();await assert.rejects(runStatusDiagnostic(argv,opts.env,opts));
+   assert.equal(f.calls.length,0);
+ }
+ const {f,opts}=await diagnosticFixture();
+ const {CLOUDFLARE_API_TOKEN,CLOUDFLARE_ACCOUNT_ID,TALLYMAN_ACCESS_EMAILS,ACCESS_SERVICE_TOKEN_ID,ACCESS_SERVICE_TOKEN_SECRET,...preflightEnv}=opts.env;
+ f.gh.diagnosticJobs.jobs[0].steps=[{name:'Verify current protected main and unclaimed staging hold',status:'in_progress',conclusion:null}];
+ assert.deepEqual(await runStatusDiagnostic(['preflight'],preflightEnv,{ghFetch:f.ghFetch}),{ok:true,operation:'staging_status_diagnostic_preflight',activationReady:false});
+ assert.ok(f.calls.every(c=>c[0]==='GITHUB'));
+ f.gh.environment.deployment_branch_policy.protected_branches=true;
+ await assert.rejects(statusDiagnosticPreflight(preflightEnv,f.ghFetch));
+ assert.ok(f.calls.every(c=>c[0]==='GITHUB'));
+});
+test('dedicated runner executes only fixed source-only injected diagnostic and rejects legacy workflow context',async()=>{
+ const {f,opts}=await diagnosticFixture();
+ const result=await runStatusDiagnostic(['diagnostic'],opts.env,opts);
+ assert.equal(result.additionalReads,10);
+ assert.equal(f.calls.filter(c=>c[0]==='STATUS').length,11);
+ assert.ok(f.calls.filter(c=>c[0]==='POST').every(c=>c[2].startsWith('SELECT ')));
+ const legacy=await diagnosticFixture();
+ await assert.rejects(legacy.run({env:{...legacy.opts.env,GITHUB_WORKFLOW_REF:env.GITHUB_WORKFLOW_REF,GITHUB_JOB:env.GITHUB_JOB}}),/source/);
+ assert.equal(legacy.f.calls.length,0);
+});
+test('manual diagnostic workflow is fixed main/first attempt, staging, read-only, no other trigger or credential',async()=>{
+ const {readFile}=await import('node:fs/promises');
+ const yaml=await readFile(new URL('../../.github/workflows/staging-status-diagnostic.yml',import.meta.url),'utf8');
+ assert.match(yaml,/on:\n  workflow_dispatch:\n\npermissions:\n  contents: read\n  actions: read/);
+ assert.match(yaml,/group: tallyman-cloudflare\n  cancel-in-progress: false/);
+ assert.match(yaml,/github.repository == 'niobium-nz\/tallyman'.*github.ref == 'refs\/heads\/main'.*github.event_name == 'workflow_dispatch'.*github.run_attempt == 1/);
+ assert.match(yaml,/environment: staging/);assert.match(yaml,/ref: \$\{\{ github.sha \}\}/);
+ assert.match(yaml,/persist-credentials: false/);
+ assert.doesNotMatch(yaml,/inputs:|schedule:|pull_request:|upload-artifact|download-artifact|npm |DATAFORSEO|write:/);
+ const [preflight,execution]=yaml.split('      - name: Fixed paused status diagnostic');
+ assert.doesNotMatch(preflight,/CLOUDFLARE_API_TOKEN|ACCESS_SERVICE_TOKEN_ID|ACCESS_SERVICE_TOKEN_SECRET|TALLYMAN_ACCESS_EMAILS/);
+ assert.match(preflight,/TALLYMAN_STAGING_GATE_HOLD: \$\{\{ secrets.TALLYMAN_STAGING_GATE_HOLD \}\}/);
+ assert.deepEqual([...execution.matchAll(/secrets\.([A-Z_]+)/g)].map(m=>m[1]),['TALLYMAN_STAGING_GATE_HOLD','CLOUDFLARE_API_TOKEN','CLOUDFLARE_ACCOUNT_ID','TALLYMAN_ACCESS_EMAILS','ACCESS_SERVICE_TOKEN_ID','ACCESS_SERVICE_TOKEN_SECRET']);
+ assert.match(execution,/run: node scripts\/gates\/status-diagnostic-runner.mjs diagnostic/);
+});
+
+test('diagnostic independent native readback rejects wrong workflow/run/attempt/job/step/repo/source before cloud access',async()=>{
+ for(const mutate of [
+   f=>f.gh.diagnosticWorkflow.path='.github/workflows/release.yml',
+   f=>f.gh.diagnosticWorkflow.state='disabled',
+   f=>f.gh.diagnosticRun.id=998,f=>f.gh.diagnosticRun.run_attempt=2,
+   f=>f.gh.diagnosticRun.event='push',f=>f.gh.diagnosticRun.head_branch='other',
+   f=>f.gh.diagnosticRun.head_sha='b'.repeat(40),f=>f.gh.diagnosticRun.status='completed',
+   f=>f.gh.diagnosticRun.head_repository={id:72,full_name:'niobium-nz/tallyman'},
+   f=>f.gh.diagnosticJobs.total_count=2,f=>f.gh.diagnosticJobs.jobs[0].name='other',
+   f=>f.gh.diagnosticJobs.jobs[0].run_id=998,f=>f.gh.diagnosticJobs.jobs[0].run_attempt=2,
+   f=>f.gh.diagnosticJobs.jobs[0].head_sha='b'.repeat(40),
+   f=>f.gh.diagnosticJobs.jobs[0].steps[1].name='Other step',
+   f=>f.gh.diagnosticJobs.jobs[0].steps[0].status='in_progress',
+   f=>f.gh.diagnosticJobs.jobs[0].steps[1].status='completed',
+ ]){
+  const {f,opts}=await diagnosticFixture();mutate(f);
+  await assert.rejects(runStatusDiagnostic(['diagnostic'],opts.env,opts));
+  assert.ok(f.calls.every(c=>c[0]==='GITHUB'));
+ }
+});
+test('diagnostic wrong named step refuses both direct helper and preflight; final native drift prevents result',async()=>{
+ const x=await diagnosticFixture();
+ await assert.rejects(runStatusDiagnostic(['preflight'],x.opts.env,x.opts));
+ assert.ok(x.f.calls.every(c=>c[0]==='GITHUB'));
+ const y=await diagnosticFixture();y.f.gh.diagnosticJobs.jobs[0].steps[1].name='Wrong';
+ await assert.rejects(y.run(),/source/);assert.ok(y.f.calls.every(c=>c[0]==='GITHUB'));
+ const {f,run}=await diagnosticFixture();let n=0;
+ await assert.rejects(run({statusFetch:async(...args)=>{const r=await f.statusFetch(...args);if(++n===11)f.gh.diagnosticRun.status='completed';return r;}}),/final_readback/);
+ assert.equal(n,11);
+});
+test('diagnostic native metadata is bounded and callback errors remain categorical',async()=>{
+ for(const bad of [()=>new Response('x'.repeat(1024**2+1)),()=>{throw Error('private-native-response');}]){
+   const {f,opts}=await diagnosticFixture(),ghFetch=async(url,options)=>url.endsWith('actions/workflows/staging-status-diagnostic.yml')?bad():f.ghFetch(url,options);
+   await assert.rejects(runStatusDiagnostic(['diagnostic'],opts.env,{...opts,ghFetch}),e=>e.message==='status_diagnostic_native_unverified');
+   assert.ok(f.calls.every(c=>c[0]==='GITHUB'));
+ }
 });
