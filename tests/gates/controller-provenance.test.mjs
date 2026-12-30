@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,writeFile,rm,symlink,readFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {verifyGateController,isVerifiedGateController,qualifyGateController,observeExternalHoldDelivery} from '../../scripts/gates/controller-provenance.mjs';
+import {verifyGateController,isVerifiedGateController,qualifyGateController,observeExternalHoldDelivery,verifyPreclaimNative,isVerifiedPreclaimNative,readPreclaimReportedStart,readControllerReportedStart} from '../../scripts/gates/controller-provenance.mjs';
 
 import {qualificationFailure} from '../../scripts/gates/controller-qualification.mjs';
 
@@ -12,15 +12,15 @@ async function fixture(t,job='gate-phase'){
  const temp=await mkdtemp(join(tmpdir(),'controller-fiction-'));t.after(()=>rm(temp,{force:true,recursive:true}));
  const dir=join(temp,'_github_workflow');await mkdir(dir);
  const path=join(dir,'event.json'),phase=job==='gate-phase'?'pilot-prepare':null,
- filename=job==='epoch-hold-status'?'staging-gate-hold-status.yml':job==='controller-qualification'?'controller-qualification.yml':job==='gate-phase'?'staging-gate-phase.yml':'staging-gate-epoch-claim.yml',
+ filename=job==='preclaim'?'staging-gate-preclaim.yml':job==='epoch-hold-status'?'staging-gate-hold-status.yml':job==='controller-qualification'?'controller-qualification.yml':job==='gate-phase'?'staging-gate-phase.yml':'staging-gate-epoch-claim.yml',
  flow='.github/workflows/'+filename,
- name=job==='epoch-hold-status'?'Protected staging gate hold status':job==='controller-qualification'?'Protected staging controller qualification':job==='gate-phase'?'Protected staging gate phase':'Protected staging gate epoch claim',
- step=job==='epoch-hold-status'?'Verify delivered held staging gate status':job==='controller-qualification'?'Qualify native controller provenance without effects':job==='gate-phase'?'Execute exact held staging gate phase':'Claim exact held staging gate epoch';
+ name=job==='preclaim'?'Protected staging gate preclaim':job==='epoch-hold-status'?'Protected staging gate hold status':job==='controller-qualification'?'Protected staging controller qualification':job==='gate-phase'?'Protected staging gate phase':'Protected staging gate epoch claim',
+ step=job==='preclaim'?'Retain exact unclaimed staging gate preclaim evidence':job==='epoch-hold-status'?'Verify delivered held staging gate status':job==='controller-qualification'?'Qualify native controller provenance without effects':job==='gate-phase'?'Execute exact held staging gate phase':'Claim exact held staging gate epoch';
  const env={GITHUB_ACTIONS:'true',GITHUB_REPOSITORY:repo.full_name,GITHUB_REPOSITORY_ID:'45',GITHUB_REF:'refs/heads/main',
   GITHUB_EVENT_NAME:'workflow_dispatch',GITHUB_RUN_ID:'12',GITHUB_RUN_ATTEMPT:'1',GITHUB_JOB:job,GITHUB_SHA:sha,
   GITHUB_WORKFLOW_SHA:sha,GITHUB_WORKFLOW_REF:repo.full_name+'/'+flow+'@refs/heads/main',
   GITHUB_SERVER_URL:'https://github.com',GITHUB_API_URL:'https://api.github.com',TARGET_ENVIRONMENT:'staging',
-  TALLYMAN_STAGING_GATE_HOLD:job==='controller-qualification'?'unclaimed-v1':'held-v1',GH_TOKEN:'fictional-token',RUNNER_TEMP:temp,GITHUB_EVENT_PATH:path};
+  TALLYMAN_STAGING_GATE_HOLD:job==='controller-qualification'||job==='preclaim'?'unclaimed-v1':'held-v1',GH_TOKEN:'fictional-token',RUNNER_TEMP:temp,GITHUB_EVENT_PATH:path};
  const event={ref:'main',repository:repo,workflow:flow,inputs:phase?{phase}:null};
  const write=async()=>writeFile(path,JSON.stringify(event));await write();
  const routes={
@@ -28,7 +28,7 @@ async function fixture(t,job='gate-phase'){
   '/environments/staging':{name:'staging',id:23,deployment_branch_policy:{custom_branch_policies:true,protected_branches:false},protection_rules:[{type:'branch_policy'}]},
   '/environments/staging/deployment-branch-policies?per_page=100':{total_count:1,branch_policies:[{type:'branch',name:'main'}]},
   ['/actions/workflows/'+filename]:{id:34,name,path:flow,state:'active'},
-  '/actions/runs/12/attempts/1':{display_title:job==='epoch-hold-status'?'Tallyman staging gate hold status':job==='controller-qualification'?'Tallyman staging controller qualification':job==='epoch-claim'?'Tallyman staging gate epoch claim':'Tallyman staging gate phase: '+phase,id:12,workflow_id:34,path:flow,event:'workflow_dispatch',head_branch:'main',head_sha:sha,run_attempt:1,status:'in_progress',conclusion:null,repository:repo,head_repository:repo},
+  '/actions/runs/12/attempts/1':{display_title:job==='preclaim'?'Tallyman staging gate preclaim':job==='epoch-hold-status'?'Tallyman staging gate hold status':job==='controller-qualification'?'Tallyman staging controller qualification':job==='epoch-claim'?'Tallyman staging gate epoch claim':'Tallyman staging gate phase: '+phase,id:12,workflow_id:34,path:flow,event:'workflow_dispatch',head_branch:'main',head_sha:sha,run_attempt:1,status:'in_progress',conclusion:null,repository:repo,head_repository:repo},
   '/actions/runs/12/attempts/1/jobs?per_page=100':{total_count:1,jobs:[{id:56,name:job,run_id:12,run_attempt:1,head_sha:sha,head_branch:'main',status:'in_progress',conclusion:null,steps:[{name:step,status:'in_progress',conclusion:null}]}]},
   '/branches/main':{name:'main',commit:{sha},protected:true},
  };
@@ -151,3 +151,61 @@ for(const value of [undefined,'','unclaimed-v1','closed-v1','held-v1 '])test('st
 test('status refuses injected other inputs, credentials, partial native proof or drift',async t=>{for(const edit of [f=>f.event.inputs={phase:'pilot-prepare'},f=>f.env.CLOUDFLARE_API_TOKEN='fictional',f=>f.env.ACCESS_SERVICE_TOKEN_ID='fictional',f=>f.env.TALLYMAN_GATE_EVIDENCE_TOKEN='fictional',f=>f.env.GITHUB_RUN_ATTEMPT='2',f=>f.routes['/branches/main'].protected=false,f=>f.routes['/environments/staging/deployment-branch-policies?per_page=100'].branch_policies[0].name='*',f=>f.routes['/actions/runs/12/attempts/1'].display_title='other']){const f=await fixture(t,'epoch-hold-status');edit(f);await f.write();await assert.rejects(()=>status(f));}});
 
 test('status never obtains genuine timed admission identity or projects incomplete current timing',async t=>{const f=await fixture(t,'epoch-hold-status');f.routes['/actions/runs/12/attempts/1'].created_at='2026-12-30T00:00:00Z';const r=await status(f);assert.equal(r.gateAdmission,false);const {readControllerReportedStart}=await import('../../scripts/gates/controller-provenance.mjs');assert.throws(()=>readControllerReportedStart(r));});
+
+async function preclaimFixture(t){
+ const f=await fixture(t,'preclaim'),r=f.routes['/actions/runs/12/attempts/1'],j=f.routes['/actions/runs/12/attempts/1/jobs?per_page=100'].jobs[0],s=j.steps[0];
+ Object.assign(r,{created_at:'2026-12-30T00:00:00Z',run_started_at:'2026-12-30T00:00:01Z'});
+ Object.assign(j,{started_at:'2026-12-30T00:00:02Z',completed_at:null});
+ Object.assign(s,{number:4,started_at:'2026-12-30T00:00:03Z',completed_at:null});
+ return f;
+}
+const preclaim=f=>verifyPreclaimNative({env:f.env,fetcher:f.fetcher});
+test('distinct prospective current preclaim native reader repeats strict metadata and never emits gate controller brand',async t=>{
+ const f=await preclaimFixture(t),r=await preclaim(f);
+ assert.ok(isVerifiedPreclaimNative(r)&&Object.isFrozen(r));assert.equal(isVerifiedPreclaimNative({...r}),false);
+ assert.equal(isVerifiedGateController(r),false);assert.throws(()=>readControllerReportedStart(r));
+ assert.equal(r.effectAuthority,false);assert.equal(r.holdDelivery,'unclaimed_snapshot_only');assert.equal(r.markerRows,'not_evaluated');
+ assert.equal(r.ownerReview,'not_evaluated');assert.equal(r.headroom,'not_qualified');assert.equal(r.quiescence,'not_evaluated');
+ assert.equal(readPreclaimReportedStart(r).stepStartedAtMs,Date.parse('2026-12-30T00:00:03Z'));
+ assert.throws(()=>readPreclaimReportedStart({...r}));assert.equal(f.calls.length,14);
+ await assert.rejects(run(f));await assert.rejects(qualify(f));await assert.rejects(status(f));
+ assert.equal(f.calls.length,14);
+});
+test('prospective preclaim rejects wrong context, hold, event, forbidden secrets and arbitrary arguments before native reads',async t=>{
+ for(const edit of [
+  f=>f.env.GITHUB_JOB='epoch-claim',f=>f.env.GITHUB_WORKFLOW_REF+='x',f=>f.env.GITHUB_RUN_ATTEMPT='2',
+  f=>f.env.TALLYMAN_STAGING_GATE_HOLD='held-v1',f=>delete f.env.TALLYMAN_STAGING_GATE_HOLD,
+  f=>f.env.TARGET_ENVIRONMENT='production',f=>f.env.GH_TOKEN='fictional\n',f=>f.env.GITHUB_EVENT_PATH+='.other',f=>f.event.inputs={phase:'pilot-prepare'},
+  f=>f.event.workflow='other.yml',f=>f.event.repository={...repo,id:99},
+  ...['DATAFORSEO_APIKEY_BASE64','MONITORING_ACCESS_SERVICE_TOKEN_ID','CLOUDFLARE_API_TOKEN','CLOUDFLARE_ACCOUNT_ID','CF_API_TOKEN','ACCESS_SERVICE_TOKEN_ID','ACCESS_SERVICE_TOKEN_SECRET','TALLYMAN_ACCESS_EMAILS','TALLYMAN_GATE_EVIDENCE_TOKEN','TALLYMAN_GATE_EVIDENCE_PROOF_PIN'].map(k=>f=>f.env[k]='fictional'),
+ ]){const f=await preclaimFixture(t);edit(f);await f.write();await assert.rejects(preclaim(f));assert.equal(f.calls.length,0);}
+ const f=await preclaimFixture(t);await assert.rejects(verifyPreclaimNative({env:f.env}));await assert.rejects(verifyPreclaimNative({env:f.env,fetcher:f.fetcher,phase:'other'}));assert.equal(f.calls.length,0);
+ const raw=JSON.stringify(f.event).replace('{','{"ref":"other",');await writeFile(f.path,raw);await assert.rejects(preclaim(f));assert.equal(f.calls.length,0);
+});
+test('prospective preclaim rejects malformed/ambiguous native metadata, missing start and invalid step without a brand',async t=>{
+ for(const mutate of [
+  f=>f.routes['/branches/main'].protected=false,
+  f=>f.routes['/environments/staging/deployment-branch-policies?per_page=100'].branch_policies[0].name='*',
+  f=>f.routes['/actions/runs/12/attempts/1'].display_title='other',
+  f=>f.routes['/actions/runs/12/attempts/1'].run_attempt=2,
+  f=>f.routes['/actions/runs/12/attempts/1/jobs?per_page=100'].total_count=2,
+  f=>f.routes['/actions/runs/12/attempts/1/jobs?per_page=100'].jobs[0].steps[0].status='completed',
+  f=>delete f.routes['/actions/runs/12/attempts/1'].created_at,
+  f=>{const r=f.routes['/actions/runs/12/attempts/1'],j=f.routes['/actions/runs/12/attempts/1/jobs?per_page=100'].jobs[0];delete r.created_at;delete r.run_started_at;delete j.started_at;delete j.steps[0].started_at;},
+ ]){const f=await preclaimFixture(t);mutate(f);await assert.rejects(preclaim(f));}
+ for(const respond of [()=>new Response('{"id":1,"id":2}'),()=>new Response('x'.repeat(1024**2+1)),()=>new Response(null,{status:403}),()=>new Response(null,{status:302,headers:{location:'https://example.test'}}),()=>new Response('{}',{headers:{link:'<other>; rel="next"'}})]){
+  const f=await preclaimFixture(t);await assert.rejects(verifyPreclaimNative({env:f.env,fetcher:async()=>respond()}));
+ }
+});
+test('prospective preclaim rejects repeat branch/environment/run identity or event drift; legacy mode remains distinct',async t=>{
+ for(const change of [
+  f=>f.routes['/branches/main'].commit.sha='b'.repeat(40),
+  f=>f.routes['/environments/staging'].id++,
+  f=>f.routes['/environments/staging'].protection_rules=[],
+  f=>f.routes['/actions/runs/12/attempts/1/jobs?per_page=100'].jobs[0].id++,
+  f=>f.routes['/actions/runs/12/attempts/1/jobs?per_page=100'].jobs[0].steps[0].started_at='2026-12-30T00:00:04Z',
+  f=>{f.env.TALLYMAN_STAGING_GATE_HOLD='held-v1';},
+ ]){const f=await preclaimFixture(t);let n=0;const fetcher=async(...args)=>{const r=await f.fetcher(...args);if(++n===7)change(f);return r;};await assert.rejects(verifyPreclaimNative({env:f.env,fetcher}));}
+ const f=await preclaimFixture(t);await assert.rejects(verifyPreclaimNative({env:f.env,fetcher:async(...args)=>{const r=await f.fetcher(...args);if(args[0].endsWith('/branches/main')){f.event.inputs={arbitrary:'other'};await f.write();}return r;}}));
+ const gate=await fixture(t,'epoch-claim');await assert.rejects(preclaim(gate));assert.equal(gate.calls.length,0);
+});

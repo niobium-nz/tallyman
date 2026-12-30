@@ -2,6 +2,7 @@
 // metadata association only. No writer, default transport, owner or gate authority.
 import {createHash} from 'node:crypto';
 import {isDeepStrictEqual as same} from 'node:util';
+import {PRECLAIM_NATIVE_CONTRACT as future} from './preclaim-native-contract.mjs';
 import {isVerifiedRetainedEpochEvidence} from './retained-phase-evidence.mjs';
 import {projectNativeStepTiming,checkReportedStepInterval} from './retained-native-timing.mjs';
 import {isVerifiedRetainedCustody} from './original-custody-rehydrate.mjs';
@@ -122,14 +123,12 @@ export function readRetainedPreclaimRecord(proof,name){
 
 // Prospective contract only. No workflow is created by this source.
 const PUBLIC='https://api.github.com/repos/niobium-nz/tallyman';
-const future=Object.freeze({path:'.github/workflows/staging-gate-preclaim.yml',name:'Protected staging gate preclaim',
- title:'Tallyman staging gate preclaim',job:'preclaim',step:'Retain exact unclaimed staging gate preclaim evidence'});
 const exact=(v,k)=>v&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).length===k.length&&k.every(x=>Object.hasOwn(v,x));
 async function nativePreclaim(get,c){
  const repo=await get(''),main=await get('/branches/main');
  const sameRepo=r=>r?.id===c.repositoryId&&r.full_name==='niobium-nz/tallyman';
  fail(sameRepo(repo)&&repo.default_branch==='main'&&main?.name==='main'&&main.protected===true&&main.commit?.sha===c.commit);
- const workflow=await get('/actions/workflows/staging-gate-preclaim.yml');
+ const workflow=await get('/actions/workflows/'+future.path.split('/').at(-1));
  fail(id(workflow?.id)&&workflow.path===future.path&&workflow.name===future.name&&workflow.state==='active');
  const run=await get('/actions/runs/'+c.runId+'/attempts/1');
  fail(run?.id===Number(c.runId)&&run.workflow_id===workflow.id&&run.path===future.path&&run.event==='workflow_dispatch'&&run.head_branch==='main'&&
