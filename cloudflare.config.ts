@@ -17,7 +17,7 @@ export default defineConfig(({ mode }) => {
       APPLICATION_VERSION: bindings.text('development'),
     },
     assets: { notFoundHandling: 'single-page-application', runWorkerFirst: true },
-    triggers: [triggers.queue({ name: 'tallyman-local-jobs', maxBatchSize: 1, maxConcurrency: 2, maxRetries: 3, retryDelay: 60 })],
+    triggers: [triggers.queue({ name: 'tallyman-local-jobs', maxBatchSize: 1, maxBatchTimeout: 1, maxConcurrency: 2, maxRetries: 3, retryDelay: 60 })],
     workersDev: false, previewUrls: false,
   },
   };
