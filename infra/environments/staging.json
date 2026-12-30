@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "environment": "staging",
+  "hostname": "staging.tallyman.niobium.co.nz",
+  "workerName": "tallyman-staging",
+  "ownership": {
+    "marker": "tallyman:v1:staging",
+    "workerCreated": true
+  },
+  "database": {
+    "name": "tallyman-staging",
+    "id": "6cffa97e-9748-47e0-a64c-ce168ada7d13"
+  },
+  "queue": {
+    "name": "tallyman-staging-jobs",
+    "id": "f43025e0ea06400c98e55aad21d90e91"
+  },
+  "access": {
+    "applicationId": "9e7123fb-5c80-44b8-851f-b5289813a52b",
+    "policyId": "a291fe12-f79d-4a23-b9ec-7b4b26840452",
+    "servicePolicyId": null,
+    "audience": "48d3a31285e827a3f3c01af2e93c16de8f290244832ed879d778dca945d236d3",
+    "issuer": "https://patient-cloud-602f.cloudflareaccess.com"
+  },
+  "domain": {
+    "id": "a113b8d2fba1078f3d96bd5040f843e320c4930d"
+  }
+}
