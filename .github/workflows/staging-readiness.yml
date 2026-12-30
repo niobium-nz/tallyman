@@ -1,0 +1,44 @@
+name: Staging operations readiness
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: tallyman-cloudflare
+  cancel-in-progress: false
+
+jobs:
+  readiness:
+    if: github.repository == 'niobium-nz/tallyman' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    environment: staging
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f
+        with:
+          node-version-file: .node-version
+      - name: Verify main-only staging environment and exact current main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_ENVIRONMENT: staging
+          TARGET_OPERATION: staging-readiness
+        run: node scripts/release/protection.mjs
+      # Fixed read-only checks only. No dependency install, artifact transfer,
+      # durable private evidence, provider credentials or production actions.
+      - name: Read staging operational readiness
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TALLYMAN_ACCESS_EMAILS: ${{ secrets.TALLYMAN_ACCESS_EMAILS }}
+          ACCESS_SERVICE_TOKEN_ID: ${{ secrets.ACCESS_SERVICE_TOKEN_ID }}
+          ACCESS_SERVICE_TOKEN_SECRET: ${{ secrets.ACCESS_SERVICE_TOKEN_SECRET }}
+        run: node scripts/gates/readiness.mjs readiness

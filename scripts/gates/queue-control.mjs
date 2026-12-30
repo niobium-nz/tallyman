@@ -44,13 +44,15 @@ function validateConsumer(consumer, state) {
 }
 
 /** Private canonical snapshot. No backlog or in-flight work is inspected. */
-export async function inspectFixtureQueue({ api, accountId, state, deliveryPaused }) {
+export async function inspectFixtureQueue({ api, accountId, state, deliveryPaused, allowUnknownPause = false }) {
   const owned = ownedState(state, accountId);
-  check(deliveryPaused === undefined || typeof deliveryPaused === 'boolean', 'fixture_queue_invalid_pause');
+  check((deliveryPaused === undefined || typeof deliveryPaused === 'boolean') &&
+    typeof allowUnknownPause === 'boolean' && (!allowUnknownPause || deliveryPaused === undefined), 'fixture_queue_invalid_pause');
   const path = `/accounts/${accountId}/queues/${owned.queue.id}`;
   const queue = await api.get(path), consumers = await api.list(`${path}/consumers`);
   check(object(queue) && queue.queue_id === owned.queue.id && queue.queue_name === owned.queue.name &&
-    object(queue.settings) && typeof queue.settings.delivery_paused === 'boolean' &&
+    object(queue.settings) && (typeof queue.settings.delivery_paused === 'boolean' ||
+      (allowUnknownPause && !Object.hasOwn(queue.settings,'delivery_paused'))) &&
     queue.settings.delivery_delay === 0 && queue.settings.message_retention_period === 86400 &&
     Array.isArray(queue.producers) && queue.producers.length === 1 &&
     queue.producers[0]?.type === 'worker' && queue.producers[0].script === owned.workerName &&
@@ -71,7 +73,7 @@ export async function inspectFixtureQueue({ api, accountId, state, deliveryPause
   const stableConfig = canonical({ schemaVersion: 1,
     target: { accountId, environment: 'staging', workerName: owned.workerName, queueId: owned.queue.id },
     queue: queueConfig, consumers: consumers.map(configuration) });
-  return { stableConfig, currentPaused: queue.settings.delivery_paused };
+  return { stableConfig, currentPaused: typeof queue.settings.delivery_paused === 'boolean' ? queue.settings.delivery_paused : null };
 }
 
 /** One PATCH at most. Callbacks must exclusively persist private records before returning. */

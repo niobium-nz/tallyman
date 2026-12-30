@@ -223,3 +223,15 @@ test('verify equivalent consumer views without discarding raw snapshot or foreig
   await assert.rejects(inspectFixtureQueue(s.options), { code: 'fixture_queue_consumer_inventory_changed' });
   assert.equal(s.remote.patches.length, 0);
 });
+
+test('unknown delivery pause is allowed only in an explicit observational Queue inspection',async()=>{
+  const s=setup();delete s.remote.queue.settings.delivery_paused;
+  const observed=await inspectFixtureQueue({...s.options,allowUnknownPause:true});
+  assert.equal(observed.currentPaused,null);
+  await assert.rejects(inspectFixtureQueue(s.options));
+  await assert.rejects(setFixtureQueueDelivery({...s.options,paused:true,expected:observed.stableConfig}));
+  assert.equal(s.remote.patches.length,0);
+  await assert.rejects(inspectFixtureQueue({...s.options,allowUnknownPause:true,deliveryPaused:false}));
+  s.remote.queue.settings.delivery_paused=null;
+  await assert.rejects(inspectFixtureQueue({...s.options,allowUnknownPause:true}));
+});

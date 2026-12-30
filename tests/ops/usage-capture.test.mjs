@@ -285,3 +285,51 @@ test('even a successful optional GraphQL query is discarded if the verified Queu
   await assert.rejects(f.run({queueAnalytics:{token:'synthetic',fetcher}}),/capture_queue_identity_mismatch/);
   assert.equal(calls,1);
 });
+
+test('opt-in Worker fetch estimates map exact 2 existing keys; CPU remains unknown, privacy and warning preserved', async () => {
+  const f=fixture(); let calls=0;
+  const s={id:f.manifest.workerName,default_environment:{script:{id:f.manifest.workerName,tag:'synthetic-worker-tag',tags:[f.manifest.ownership.marker]}}};
+  const get=f.api.get;
+  f.api.get=async path=>path.endsWith('/workers/services/tallyman-staging') ? (f.calls.push(['GET',path]), structuredClone(s)) : get(path);
+  const fetcher=async(url,opts)=>{
+    calls++;assert.equal(url,'https://api.cloudflare.com/client/v4/graphql');assert.equal(opts.method,'POST');
+    const body=JSON.parse(opts.body);
+    assert.deepEqual(body.variables,{accountTag:'a'.repeat(32),workerName:f.manifest.workerName,scriptTag:s.default_environment.script.tag});
+    const row={datetimeMinute:bin,eventType:'fetch',httpResponseStatus:0};
+    return Response.json({errors:null,data:{viewer:{accounts:[{owned:[{dimensions:{...row,
+      scriptName:f.manifest.workerName,scriptTag:s.default_environment.script.tag,scriptVersion:'11111111-1111-4111-8111-111111111111'},
+      sum:{requests:10001},avg:{sampleInterval:2}}],accountTotals:[{dimensions:row,sum:{requests:11000},avg:{sampleInterval:2}}],
+      ownedUnknown:[],accountUnknown:[]}]}}});
+  };
+  const prior=await f.run();assert.equal(prior.metrics.dynamicRequests.reason,'not_collected');assert.equal(calls,0);
+  const result=await f.run({workerAnalytics:{token:'synthetic',fetcher}});
+  assert.equal(calls,1);assert.equal(result.metrics.dynamicRequests.value,10001);assert.equal(result.metrics.accountDynamicRequests.value,11000);
+  assert.equal(result.metrics.dynamicRequests.source,'cloudflare_graphql_workers');assert.equal(result.metrics.dynamicRequests.quality,'estimated');
+  assert.equal(result.metrics.accountDynamicRequests.coverage,'partial');assert.equal(result.metrics.cpuLimitTerminations.value,null);
+  assert.equal(result.metrics.dynamicRequests.windowStart,START);assert.equal(result.metrics.dynamicRequests.windowEnd,NOW);
+  assert.ok(assessUsage(result,undefined,NOW).some(a=>a.code==='worker_traffic_warning'));
+  assert.deepEqual(parseUsageObservation(result,NOW),result);
+  assert.doesNotMatch(JSON.stringify(result),/synthetic-worker-tag|aaaaaa/);
+  assert.equal(f.calls.filter(x=>x[1].includes('/workers/services/')).length,2);
+  const denied=await f.run({workerAnalytics:{token:'synthetic',fetcher:async()=>new Response('private',{status:403})}});
+  assert.equal(denied.metrics.dynamicRequests.reason,'permission_denied');
+  s.default_environment.script.tag='replacement-worker-tag';
+  // Initial and final tags differ; no private observation may be published.
+  const change=async()=>{s.default_environment.script.tag='another-replacement';return Response.json({errors:null,data:{viewer:{accounts:[]}}});};
+  await assert.rejects(f.run({workerAnalytics:{token:'synthetic',fetcher:change}}),/capture_worker_identity_changed/);
+});
+test('optional Worker metadata denial is unknown without GraphQL request; wrong identity fails closed',async()=>{
+  const f=fixture(),get=f.api.get;let calls=0;
+  const workerAnalytics={token:'synthetic',fetcher:async()=>{calls++;return Response.json({});}};
+  f.api.get=async path=>{if(path.includes('/workers/services/'))throw new InfraError('permission_denied','private',403);return get(path);};
+  const m=(await f.run({workerAnalytics})).metrics;assert.equal(m.dynamicRequests.reason,'permission_denied');assert.equal(m.accountDynamicRequests.reason,'permission_denied');assert.equal(calls,0);
+  f.api.get=async path=>path.includes('/workers/services/') ? {id:'unrelated-worker'} : get(path);
+  await assert.rejects(f.run({workerAnalytics}),/capture_worker_identity_mismatch/);assert.equal(calls,0);
+});
+test('explicit Worker flag accepts Queue opt-in independently and rejects arbitrary input',()=>{
+  const args=['capture','--environment','staging','--out','report'];
+  assert.equal(parseArguments([...args,'--worker-analytics'])['--worker-analytics'],true);
+  assert.equal(parseArguments([...args,'--worker-analytics','--queue-analytics'])['--queue-analytics'],true);
+  for (const suffix of [['--worker-analytics','--worker-analytics'],['--worker-query','arbitrary'],['--worker-tag','fake']])
+    assert.throws(()=>parseArguments([...args,...suffix]));
+});
