@@ -144,3 +144,54 @@ test('bounded inventory, duplicate JSON, denied reads, unsafe redirect, later as
  ]){const a=assetAdapter(f);a.override=make(a);await assert.rejects(associate(f,p,a));}
  const a=assetAdapter(f);let n=0;a.override=u=>{if(u===priv+'/branches/main'&&++n===4)f.main='c'.repeat(40);};await assert.rejects(associate(f,p,a));
 });
+test('documented asset count value drift alone is allowed, including both own downloads',async t=>{
+ const f=await fixture(t),p=await f.verify(),a=assetAdapter(f);
+ for(const item of [a.archive,...a.rows])item.download_count=0;
+ const incidental={...structuredClone(a.archive),id:777,name:'fictional-other',url:priv+'/releases/assets/777',download_count:4};a.rows.push(incidental);
+ let binary=0;
+ a.override=(u,o)=>{
+  const item=a.rows.find(x=>x.url===u);
+  if(item&&o.headers.Accept==='application/octet-stream'){binary++;item.download_count++;a.archive.download_count++;incidental.download_count++;}
+ };
+ const v=await associate(f,p,a);assert.ok(isVerifiedRetainedPreclaimTelemetry(v));assert.equal(binary,2);
+ assert.equal(a.rows[0].download_count,1);assert.equal(a.rows[1].download_count,1);assert.equal(a.archive.download_count,2);assert.equal(incidental.download_count,6);
+ // Absence is supported only when absence remains exact, even within a mixed inventory.
+ const mixed=assetAdapter(f);mixed.rows[0].download_count=Number.MAX_SAFE_INTEGER;
+ mixed.override=(u,o)=>{if(u===mixed.rows[0].url&&o.headers.Accept==='application/octet-stream')mixed.rows[0].download_count=0;};
+ assert.ok(isVerifiedRetainedPreclaimTelemetry(await associate(f,p,mixed)));
+});
+test('count must be a nonnegative safe integer with unchanged presence at both inventory fences',async t=>{
+ const f=await fixture(t),p=await f.verify();
+ for(const finalOnly of [false,true])for(const invalid of [null,'1',true,-1,1.5,Number.MAX_SAFE_INTEGER+1,'negative-zero']){
+  const a=assetAdapter(f);for(const row of [a.archive,...a.rows])row.download_count=0;
+  let reads=0,binary=0;
+  a.override=(u,o)=>{
+   if(o.headers.Accept==='application/octet-stream')binary++;
+   if(u!==a.inventory||(++reads!== (finalOnly?6:1)))return;
+   const rows=structuredClone([a.archive,...a.rows]);
+   rows[0].download_count=invalid==='negative-zero'?0:invalid;
+   let text=JSON.stringify(rows);if(invalid==='negative-zero')text=text.replace('"download_count":0','"download_count":-0');
+   return new Response(text);
+  };
+  await assert.rejects(associate(f,p,a));assert.equal(binary,finalOnly?2:0);
+ }
+ for(const initiallyPresent of [false,true]){
+  const a=assetAdapter(f);if(initiallyPresent)a.rows[0].download_count=1;
+  let reads=0;a.override=u=>{if(u===a.inventory&&++reads===6){const rows=structuredClone([a.archive,...a.rows]);if(initiallyPresent)delete rows[1].download_count;else rows[1].download_count=0;return Response.json(rows);}};
+  await assert.rejects(associate(f,p,a));
+ }
+});
+test('count drift does not mask any other asset metadata, membership or ordering drift',async t=>{
+ const f=await fixture(t),p=await f.verify();
+ for(const mutate of [
+  rows=>rows[0].id++,rows=>rows[1].name+='x',rows=>rows[1].size++,rows=>rows[1].digest='sha256:'+'a'.repeat(64),
+  rows=>rows[1].state='starter',rows=>rows[1].content_type='application/json',rows=>rows[1].uploader.login='other',
+  rows=>rows[0].url+='x',rows=>rows[1].browser_download_url='different',rows=>rows[1].created_at='different',rows=>rows[1].updated_at='different',
+  rows=>rows[1].undocumented_metadata.x=2,rows=>delete rows[1].undocumented_metadata,rows=>rows[1].uploader.download_count=2,
+  rows=>rows.pop(),rows=>rows.reverse(),
+ ]){
+  const a=assetAdapter(f);for(const row of [a.archive,...a.rows]){row.download_count=0;row.created_at='2025-01-01T00:00:00Z';row.updated_at=row.created_at;row.browser_download_url='fictional';row.undocumented_metadata={x:1};row.uploader.download_count=1;}
+  let reads=0;a.override=u=>{if(u===a.inventory&&++reads===6){const rows=structuredClone([a.archive,...a.rows]);for(const row of rows)row.download_count++;mutate(rows);return Response.json(rows);}};
+  await assert.rejects(associate(f,p,a));
+ }
+});

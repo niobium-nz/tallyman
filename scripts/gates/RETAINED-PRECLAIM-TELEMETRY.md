@@ -28,7 +28,16 @@ the pinned repository and exact original draft, inventory, asset and full
 download before/after, including its existing credential-stripped approved
 CDN policy. No new redirect route or default network exists. Exact bytes,
 size and SHA-256 are independently checked; current private main remains
-pinned and the complete bounded inventory must repeat unchanged. A distinct
+pinned and the complete bounded inventory must repeat unchanged except the value of
+GitHub's documented top-level release-asset `download_count`
+([release asset API](https://docs.github.com/en/rest/releases/assets?apiVersion=2022-11-28#list-release-assets)).
+Our binary reads may themselves alter that counter. When present at either
+inventory fence it must be a nonnegative safe integer (not negative zero);
+presence/absence must match per asset. Only that value may differ, including
+for other assets in the complete inventory. The documented example does not
+guarantee monotonic readback, so counter direction carries no authority.
+All other metadata, including unknown/nested fields, timestamps, membership
+and order must repeat exactly; no other value or presence is ignored. A distinct
 process-local brand and fixed-role getter return private defensive copies;
 no raw bytes appear in the proof object itself.
 

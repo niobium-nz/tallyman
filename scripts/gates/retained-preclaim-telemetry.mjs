@@ -10,6 +10,10 @@ const BASE='https://api.github.com/repos/niobium-nz/tallyman.evidence';
 const roles=Object.freeze(['firstRaw','secondRaw']);
 const fail=x=>{if(!x)gateError('retained_preclaim_telemetry_unverified');};
 const id=v=>Number.isSafeInteger(v)&&v>0;
+const count=v=>Number.isSafeInteger(v)&&v>=0&&!Object.is(v,-0);
+// GitHub's documented release-asset download_count is observational and our
+// reads can change it. Preserve presence and every other field verbatim.
+const inventoryWithoutCountValue=rows=>rows.map(row=>Object.hasOwn(row,'download_count')?{...row,download_count:0}:row);
 const hex=(v,n)=>typeof v==='string'&&v.length===n&&/^[a-f0-9]+$(?![\s\S])/.test(v);
 const hash=b=>createHash('sha256').update(b).digest('hex');
 const exact=(v,k)=>v&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).length===k.length&&k.every(x=>Object.hasOwn(v,x));
@@ -58,7 +62,7 @@ export async function associateRetainedPreclaimTelemetry({custody,preclaim,evide
   };
   const inventory=async()=>{
    await pinned();const rows=await get('/releases/'+anchor.releaseId+'/assets?per_page=100');
-   fail(Array.isArray(rows)&&rows.length<100&&rows.every(x=>id(x?.id)&&typeof x.name==='string')&&new Set(rows.map(x=>x.id)).size===rows.length&&new Set(rows.map(x=>x.name)).size===rows.length);
+   fail(Array.isArray(rows)&&rows.length<100&&rows.every(x=>id(x?.id)&&typeof x.name==='string'&&(!Object.hasOwn(x,'download_count')||count(x.download_count)))&&new Set(rows.map(x=>x.id)).size===rows.length&&new Set(rows.map(x=>x.name)).size===rows.length);
    await pinned();return rows;
   };
   const initial=await inventory(),store=createLargeEvidenceStore({token:evidenceToken,fetcher:evidenceFetch,expectedIdentity:identity}),records=new Map(),out=[];
@@ -78,7 +82,7 @@ export async function associateRetainedPreclaimTelemetry({custody,preclaim,evide
    fail(Buffer.isBuffer(bytes)&&bytes.length===receipt.size&&hash(bytes)===sha256);
    await pinned();records.set(role,{receipt,bytes:Buffer.from(bytes)});out.push({role,receipt:structuredClone(receipt)});
   }
-  fail(out[0].receipt.assetId!==out[1].receipt.assetId&&same(await inventory(),initial));
+  fail(out[0].receipt.assetId!==out[1].receipt.assetId&&same(inventoryWithoutCountValue(await inventory()),inventoryWithoutCountValue(initial)));
   const value=freeze({disposition:'retrospective_preclaim_two_raw_telemetry_bytes_only',targetDigest:custody.targetDigest,privateIdentity:structuredClone(identity),privateMain:preclaim.privateMain,
    custodyResultReceipt:structuredClone(custody.resultReceipt),preclaimResultReceipt:structuredClone(result),quiescenceReceipt:structuredClone(q.receipt),preclaimAssociation:current?'current_tip_storage':'historical_metadata',
    roles:out,otherRoleSlots:'unresolved_20',historicalAssetPresence:'not_evaluated',assetImmutability:'not_evaluated',rawSemantics:'not_evaluated',ownerReview:'not_evaluated',headroom:'not_qualified',quiescence:'not_evaluated',effectAuthority:false});
