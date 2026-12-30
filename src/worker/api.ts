@@ -5,6 +5,7 @@ import { validateContract } from '../shared/validation';
 import type { JobRow, ScanRow } from '../db/repository';
 import type { Env } from './env';
 import { apiError, json } from './http';
+import { budgetMonthAt } from './auckland-time';
 import { observesFetch, type FetchObservation } from './fetch-workload';
 
 /** Existing SELECT results are unchanged; only the staging fixture path collects returned metadata. */
@@ -156,8 +157,7 @@ async function grid(db: D1Database, scanId: string, query: URLSearchParams, cuto
 }
 async function status(db: D1Database, env: Env, now: number, observation?: FetchObservation): Promise<Response> {
   const seconds = Math.floor(now / 1000);
-  const monthParts = Object.fromEntries(new Intl.DateTimeFormat('en-NZ', { timeZone: 'Pacific/Auckland', year: 'numeric', month: '2-digit' }).formatToParts(new Date(now)).map(part => [part.type, part.value]));
-  const budgetMonth = `${monthParts.year}-${monthParts.month}`;
+  const budgetMonth = budgetMonthAt(now);
   const row = await firstRow<{ scans_paused: number; recovery_active: number; monthly_reserved: number; development_reserved: number; operation_alerts: number; heartbeat: number | null; unknown_jobs: number; unfinished: number; overdue: number; scheduled_businesses: number; stale_businesses: number; schema_guards: number }>(db.prepare(`SELECT c.scans_paused,
     (SELECT active FROM recovery_control WHERE id=1) AS recovery_active,
     COALESCE((SELECT SUM(reserved_microusd) FROM scans WHERE budget_month=?),0)+COALESCE((SELECT SUM(amount_microusd) FROM recovery_reservations WHERE kind='month' AND group_key=?),0) AS monthly_reserved,
@@ -193,9 +193,9 @@ export async function readApi(request: Request, env: Env, now = Date.now(), obse
   try {
     if (request.method !== 'GET') return apiError(404, 'not_found');
     const url = new URL(request.url);
+    if (url.pathname === '/api/v1/status') { parameters(url, []); return await status(env.DB, env, now, observation); }
     const cutoff = retentionCutoff(now);
     if (url.pathname === '/api/v1/businesses') { parameters(url, []); return await businesses(env.DB, cutoff, observation); }
-    if (url.pathname === '/api/v1/status') { parameters(url, []); return await status(env.DB, env, now, observation); }
     const businessRoute = /^\/api\/v1\/businesses\/([^/]+)\/(keywords|scans)$/u.exec(url.pathname);
     if (businessRoute) {
       const businessId = decodePath(businessRoute[1]!);

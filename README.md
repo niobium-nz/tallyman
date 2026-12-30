@@ -6,7 +6,7 @@ Private Google Maps geo-grid rank tracking, designed for low maintenance and Clo
 
 Start with [the architecture](docs/design/architecture.md), then review:
 
-Implementation agents: follow [roadmap #1](https://github.com/niobium-nz/tallyman/issues/1) and the [ordered ticket list](docs/design/implementation-plan.md#recommended-issue-order). Select the earliest open ticket whose dependencies are satisfied; complete MVP before the history/export ticket.
+Implementation agents: follow [roadmap #1](https://github.com/niobium-nz/tallyman/issues/1) and the [ordered ticket list](docs/design/implementation-plan.md#recommended-issue-order). Select the earliest open ticket whose dependencies are satisfied; complete MVP before the history/export ticket. Follow [agent guidance](AGENTS.md) and the [PR approval handoff](docs/pr-approval-handoff.md) for exact-head review, native CI, approval, merge and applicable release monitoring.
 
 | Document | What it resolves |
 | --- | --- |

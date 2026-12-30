@@ -148,3 +148,161 @@ test('canonical claim intent/result proposals bind exact candidate proof and rec
  for(const change of [{intent:{...proposal}},{rows:[]},{readbackRows:[{...intent.candidateRow,details_json:'{}'}]},{intentReadback:{...intentReadback,parent:'f'.repeat(40)}}])assert.throws(()=>proposeEpochClaimResultEnvelope({...resultArgs,...change}));
  assert.throws(()=>executeEpochClaimEnvelope(new Proxy({},{get(){assert.fail('unexpected actual read');}})),{code:'epoch_claim_actual_writer_unavailable'});
 });
+
+test('explicit held background acquisition shares strict verifier, fixed all-version event request and exact native cursor',async t=>{
+ const {acquireHeldBackgroundCandidate,proposeHeldBackgroundObservation}=await import('../../scripts/gates/held-background-observation.mjs'),f=await fixture(t);
+ const before=await heldPreclaimReadiness(f.args),after=await heldPreclaimReadiness(f.args),M=60000,beforeAt=1800000000000,afterAt=beforeAt+33*M;
+ const event={timestamp:beforeAt+1,$metadata:{id:'fictional-event',requestId:'fictional-request',type:'cf-worker-event'},$workers:{scriptName:target.workerName,scriptVersion:{id:before.source.versionId},eventType:'queue',outcome:'ok',cpuTimeMs:1,wallTimeMs:100}};
+ const log={timestamp:beforeAt+2,$metadata:{id:'fictional-log',requestId:'fictional-request',type:'cf-worker-log'},$workers:{scriptName:target.workerName,scriptVersion:{id:before.source.versionId},eventType:'queue'}};
+ const page=(events,count=2)=>({success:true,result:{run:{status:'COMPLETED',timeframe:{from:beforeAt,to:afterAt}},events:{count,events}}});
+ const base={custody:f.args.custody,before,after,beforeAt,afterAt,token:'fictional-token'};
+ let wall=afterAt+2*M,mono=0,calls=[];
+ const fetcher=async(url,init)=>{
+  assert.equal(url,'https://api.cloudflare.com/client/v4/accounts/'+target.accountId+'/workers/observability/telemetry/query');
+  assert.equal(init.method,'POST');assert.equal(init.redirect,'error');assert.equal(init.credentials,'omit');assert.equal(init.referrerPolicy,'no-referrer');assert.equal(init.headers.Authorization,'Bearer fictional-token');assert.ok(init.signal instanceof AbortSignal);
+  const body=JSON.parse(init.body);assert.equal(body.dry,true);assert.equal(body.view,'events');assert.equal(body.limit,2000);assert.deepEqual(body.timeframe,{from:beforeAt,to:afterAt});
+  assert.deepEqual(body.parameters,{filterCombination:'and',filters:[{key:'$workers.scriptName',operation:'eq',type:'string',value:target.workerName},{key:'$workers.eventType',operation:'in',type:'string',value:'scheduled,cron,queue'}]});
+  if(calls.length%2===0){assert.equal(Object.hasOwn(body,'offset'),false);}else{assert.equal(body.queryId,calls.at(-1).queryId);assert.equal(body.offset,'fictional-event');assert.equal(body.offsetDirection,'next');}
+  calls.push(body);wall+=125;mono+=125;
+  return Response.json(page(calls.length%2?[event]:[log]));
+ };
+ const args={...base,fetcher,wallNow:()=>wall,monotonicNow:()=>mono};
+ const first=await acquireHeldBackgroundCandidate(args);assert.equal(first.monotonicElapsedMs,250);assert.equal(first.clockProvenance,'supplied_bracket_only');assert.equal(first.effectAuthority,false);assert.equal(first.quiescenceVerified,false);assert.equal(first.actualIngestionFinality,'not_evaluated');assert.equal(first.physicalBacklog,'not_evaluated');
+ wall+=2*M;mono+=2*M;const second=await acquireHeldBackgroundCandidate(args);
+ assert.equal(calls.length,4);assert.notEqual(calls[0].queryId,calls[2].queryId);
+ const verified=proposeHeldBackgroundObservation({custody:base.custody,before,after,beforeAt,afterAt,firstRaw:first.rawBytes,secondRaw:second.rawBytes,now:wall}); // token must not be passed to pure verifier
+ assert.equal(verified.observedBackgroundInvocations,1);assert.equal(verified.quiescenceVerified,false);
+ assert.equal(verified.firstRawDigest,first.rawDigest);assert.equal(verified.secondRawDigest,second.rawDigest);
+});
+
+test('held background acquisition fails closed before request or next page on brand, target, native response, paging, size or clock faults',async t=>{
+ const {acquireHeldBackgroundCandidate}=await import('../../scripts/gates/held-background-observation.mjs'),f=await fixture(t);
+ const before=await heldPreclaimReadiness(f.args),after=await heldPreclaimReadiness(f.args),M=60000,beforeAt=1800000000000,afterAt=beforeAt+33*M;
+ let wall=afterAt+2*M,mono=10,calls=0,lastSignal;
+ const event=(i=0)=>({timestamp:beforeAt+1,$metadata:{id:'fictional-event-'+i,requestId:'fictional-request-'+i,type:'cf-worker-event'},$workers:{scriptName:target.workerName,scriptVersion:{id:before.source.versionId},eventType:'queue',outcome:'ok',cpuTimeMs:1,wallTimeMs:100}});
+ const page=(events=[],count=events.length)=>({success:true,result:{run:{status:'COMPLETED'},events:{count,events}}});
+ const base={custody:f.args.custody,before,after,beforeAt,afterAt,token:'fictional-token',wallNow:()=>wall,monotonicNow:()=>mono};
+ const reset=()=>{wall=afterAt+2*M;mono=10;calls=0;lastSignal=undefined;};
+ const invoke=async(respond,patch={})=>acquireHeldBackgroundCandidate({...base,fetcher:async(url,init)=>{calls++;lastSignal=init.signal;return respond(calls);},...patch});
+ for(const patch of [{before:{...before}},{after:before},{custody:{...base.custody}},{workerName:'other'},{accountId:'other'},{token:''},{fetcher:undefined},{monotonicNow:undefined},{beforeAt:beforeAt+M},{wallNow:()=>afterAt+2*M-1},{wallNow:()=>afterAt+10*M+1}]){
+  reset();await assert.rejects(()=>invoke(()=>assert.fail('unexpected read'),patch));assert.equal(calls,0);
+ }
+ for(const respond of [
+  ()=>{throw Error('fictional secret transport failure');},
+  ()=>new Response('fictional',{status:503}),
+  ()=>({status:200,redirected:true,body:new Response('{}').body}),
+  ()=>new Response('{'),
+  ()=>new Response(Uint8Array.from([255,254])),
+  ()=>new Response('x'.repeat(8*1024**2+1)),
+  ()=>Response.json(page([],1)),
+  ()=>Response.json(page([event()],0)),
+  ()=>{const p=page([event()],2);p.result.events.next_cursor='external';return Response.json(p);},
+  ()=>{const p=page([event()],2);p.result.events.series=[{data:[{errors:1,sampleInterval:1}]}];return Response.json(p);},
+  ()=>{const p=page([event()],2);p.result.statistics={abr_level:2};return Response.json(p);},
+  ()=>{const e=event();e.$workers.scriptVersion.id='older-version';return Response.json(page([e],2));},
+  ()=>{const e=event();e.$workers.scriptName='other';return Response.json(page([e],2));},
+  ()=>{const e=event();e.$workers.eventType='fetch';return Response.json(page([e],2));},
+  ()=>{const e=event();e.timestamp=beforeAt+30*M;return Response.json(page([e],2));},
+  ()=>{const e=event();e.$metadata.truncated=true;return Response.json(page([e],2));},
+  ()=>{wall--;return Response.json(page());},
+  ()=>{mono--;return Response.json(page());},
+  ()=>{wall+=3*M+1;mono+=3*M+1;return Response.json(page());},
+  ()=>{wall+=30001;mono+=30001;return Response.json(page());},
+  ()=>{wall+=1001;return Response.json(page());}
+ ]){
+  reset();await assert.rejects(()=>invoke(respond),{code:'held_background_candidate_unverified'});assert.equal(calls,1);assert.equal(lastSignal.aborted,true);
+ }
+ for(const respond of [n=>Response.json(page([event()],2)),n=>Response.json(page([event(n)],n===1?2:3)),n=>Response.json(page(n===1?[event()]:[],2))]){
+  reset();await assert.rejects(()=>invoke(respond));assert.equal(calls,2);assert.equal(lastSignal.aborted,true);
+ }
+ reset();await assert.rejects(()=>invoke(n=>Response.json(page([event(n)],6))));assert.equal(calls,5);assert.equal(lastSignal.aborted,true);
+ reset();const empty=await invoke(()=>Response.json(page()));assert.equal(calls,1);assert.equal(empty.quiescenceVerified,false);assert.equal(JSON.parse(empty.rawBytes).pages[0].result.events.count,0);
+});
+
+test('held background native response wire duplicate keys refuse before any following page, including escaped equivalent and nested identity',async t=>{
+ const {acquireHeldBackgroundCandidate}=await import('../../scripts/gates/held-background-observation.mjs'),f=await fixture(t);
+ const before=await heldPreclaimReadiness(f.args),after=await heldPreclaimReadiness(f.args),M=60000,beforeAt=1800000000000,afterAt=beforeAt+33*M;
+ const e={timestamp:beforeAt+1,$metadata:{id:'fictional-event',requestId:'fictional-request',type:'cf-worker-event'},$workers:{scriptName:target.workerName,scriptVersion:{id:before.source.versionId},eventType:'queue',outcome:'ok',cpuTimeMs:1,wallTimeMs:100}};
+ const body=JSON.stringify({success:true,result:{run:{status:'COMPLETED'},events:{count:2,events:[e]}}});
+ const args={custody:f.args.custody,before,after,beforeAt,afterAt,token:'fictional-token',wallNow:()=>afterAt+2*M,monotonicNow:()=>1};
+ for(const change of [
+  x=>x.replace('"count":2','"count":9,"count":2'),
+  x=>x.replace('"status":"COMPLETED"','"status":"FAILED","status":"COMPLETED"'),
+  x=>x.replace('"success":true','"success":false,"success":true'),
+  x=>x.replace('"success":true','"errors":[{"code":9}],"errors":[],"success":true'),
+  x=>x.replace('"requestId":"fictional-request"','"requestId":"contradiction","requestId":"fictional-request"'),
+  x=>x.replace('"count":2','"co\\u0075nt":9,"count":2'),
+  x=>x.replace('"requestId":"fictional-request"','"request\\u0049d":"contradiction","requestId":"fictional-request"'),
+  x=>x.replace('"scriptVersion":{','"scriptVersion":{"id":"other-version",'),
+  x=>x.replace('"outcome":"ok"','"outcome":"exception","outcome":"ok"')
+ ]){
+  let calls=0,signal;const raw=change(body);assert.notEqual(raw,body);
+  // Each contradictory response would otherwise parse as a first page
+  // compatible with the expected identity and request another cursor.
+  await assert.rejects(()=>acquireHeldBackgroundCandidate({...args,fetcher:async(u,o)=>{calls++;signal=o.signal;return new Response(raw);}}));
+  assert.equal(calls,1);assert.equal(signal.aborted,true);
+ }
+ const good=structuredClone(e);good.source={message:'fictional: "count": 2',messageAgain:'fictional: "count": 2',nested:{message:'same'},other:{message:'same'}};
+ const valid=JSON.stringify({success:true,result:{run:{status:'COMPLETED'},events:{count:1,events:[good]}}});
+ let calls=0;const got=await acquireHeldBackgroundCandidate({...args,fetcher:async()=>{calls++;return new Response(valid);}});
+ assert.equal(calls,1);assert.equal(got.quiescenceVerified,false);
+});
+
+async function coordinatorFixture(t){
+ const f=await fixture(t),M=60000,start=1800000000000;
+ let wall=start,mono=100,reads=0,nextReadDelay=0;const advance=n=>{wall+=n;mono+=n;};
+ const waits=[],queries=[],original=f.args.api.request;
+ f.args.api.request=async(...a)=>{const v=await original(...a);reads++;advance(10+nextReadDelay);nextReadDelay=0;return v;};
+ const page=(events=[])=>Response.json({success:true,result:{run:{status:'COMPLETED'},events:{count:events.length,events}}});
+ const args={...f.args,wallNow:()=>wall,monotonicNow:()=>mono,wait:async(n,signal)=>{assert.ok(signal instanceof AbortSignal);waits.push(n);advance(n);},
+  fetcher:async(url,init)=>{assert.equal(url,'https://api.cloudflare.com/client/v4/accounts/'+target.accountId+'/workers/observability/telemetry/query');assert.equal(init.headers.Authorization,'Bearer '+f.args.env.CLOUDFLARE_API_TOKEN);queries.push(JSON.parse(init.body));advance(125);return page();}};
+ return {f,args,M,start,waits,queries,advance,page,reads:()=>reads,delayNextRead:n=>{nextReadDelay=n;},rollback:()=>{wall--;},drift:()=>{mono+=1001;}};
+}
+test('held background coordinator derives two genuine read-completion windows, two exact acquisitions and final independent readback; no authority',async t=>{
+ const {coordinateHeldBackgroundCandidate,isHeldBackgroundCoordinatorCandidate,readHeldBackgroundCoordinatorCaptures}=await import('../../scripts/gates/held-background-coordinator.mjs'),x=await coordinatorFixture(t);
+ const v=await coordinateHeldBackgroundCandidate(x.args);
+ assert.ok(isHeldBackgroundCoordinatorCandidate(v));assert.equal(isHeldBackgroundCoordinatorCandidate({...v}),false);assert.equal(v.quiescenceVerified,false);assert.equal(v.effectAuthority,false);assert.equal(v.continuousHold,'not_evaluated');assert.equal(v.actualIngestionFinality,'not_evaluated');
+ assert.equal(v.beforeCompletedAt,x.start+120);assert.equal(v.afterCompletedAt,v.beforeCompletedAt+33*x.M+120);
+ assert.equal(v.finalCompletedAt,v.afterCompletedAt+4*x.M+250+120);assert.equal(v.monotonicElapsedMs,v.finalCompletedAt-x.start);assert.equal(v.beforeMonotonicElapsedMs,120);assert.equal(v.afterMonotonicElapsedMs,v.afterCompletedAt-x.start);assert.equal(v.firstAcquisitionElapsedMs,125);assert.equal(v.secondAcquisitionElapsedMs,125);
+ assert.deepEqual(x.waits,[33*x.M,2*x.M,2*x.M]);assert.equal(x.reads(),36);assert.equal(x.queries.length,2);
+ assert.deepEqual(x.queries[0].timeframe,{from:v.beforeCompletedAt,to:v.afterCompletedAt});assert.deepEqual(x.queries[1].timeframe,x.queries[0].timeframe);assert.notEqual(x.queries[0].queryId,x.queries[1].queryId);
+ assert.equal(v.observation.observedBackgroundInvocations,0);assert.equal(v.observation.quiescenceVerified,false);
+ const a=readHeldBackgroundCoordinatorCaptures(v);assert.equal(createHash('sha256').update(a.firstRaw).digest('hex'),v.observation.firstRawDigest);
+ a.firstRaw.fill(0);assert.equal(createHash('sha256').update(readHeldBackgroundCoordinatorCaptures(v).firstRaw).digest('hex'),v.observation.firstRawDigest);
+ assert.throws(()=>readHeldBackgroundCoordinatorCaptures({...v}));
+});
+test('held background coordinator refuses drift, early wait, changed controls/identity, failed/partial second capture and final readback drift without retry',async t=>{
+ const {coordinateHeldBackgroundCandidate}=await import('../../scripts/gates/held-background-coordinator.mjs');
+ for(const change of [
+  x=>{x.args.wait=async()=>{};},
+  x=>{x.args.wait=async n=>{x.advance(n);x.rollback();};},
+  x=>{x.args.wait=async n=>{x.advance(n);x.drift();};},
+  x=>{x.args.wait=async n=>x.advance(n+60001);},
+  x=>{x.args.wait=async n=>{x.advance(n);x.f.rows.months[0].cap_microusd--;};},
+  x=>{x.args.wait=async n=>{x.advance(n);x.f.routes['/actions/runs/103/attempts/1/jobs?per_page=100'].jobs[0].id++;};},
+  x=>{x.args.wait=async n=>{x.advance(n);x.f.args.env.CLOUDFLARE_ACCOUNT_ID='9'.repeat(32);};},
+  x=>{x.args.fetcher=undefined;},
+  x=>{x.args.custody={...x.args.custody};},
+  x=>{x.args.token='unrequested';}
+ ]){
+  const x=await coordinatorFixture(t);change(x);await assert.rejects(()=>coordinateHeldBackgroundCandidate(x.args));assert.equal(x.queries.length,0);
+ }
+ for(const mode of ['failed-second','partial-second','changed-events','oversize-second','final-drift','final-identity','final-too-late']){
+  const x=await coordinatorFixture(t),fetcher=x.args.fetcher;
+  x.args.fetcher=async(...a)=>{
+   const r=await fetcher(...a);if(x.queries.length!==2)return r;
+   if(mode==='failed-second')return new Response('failure',{status:503});
+   if(mode==='partial-second')return Response.json({success:true,result:{run:{status:'COMPLETED'},events:{count:1,events:[]}}});
+   if(mode==='oversize-second')return new Response('x'.repeat(8*1024**2+1));
+   if(mode==='changed-events'){
+    const v={timestamp:x.start+121,$metadata:{id:'fictional-event',requestId:'fictional-request',type:'cf-worker-event'},$workers:{scriptName:target.workerName,scriptVersion:{id:x.f.args.custody.source.versionId},eventType:'queue',outcome:'ok',cpuTimeMs:1,wallTimeMs:100}};
+    return x.page([v]);
+   }
+   if(mode==='final-drift')x.f.rows.months[0].cap_microusd--;
+   if(mode==='final-identity')x.f.routes['/branches/main'].commit.sha='f'.repeat(40);
+   if(mode==='final-too-late')x.delayNextRead(2*x.M+1);
+   return r;
+  };
+  await assert.rejects(()=>coordinateHeldBackgroundCandidate(x.args));assert.equal(x.queries.length,2);
+ }
+});
