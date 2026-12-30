@@ -27,3 +27,8 @@ separate reviewed prerequisites. Ordinary unclaimed/closed readiness and
 epoch guards are unmodified.
 
 The integrated candidate also requires explicit staging invocation logging metadata on both observations using the existing strict staging-only verifier; the fixed categorical logging projection does not prove actual invocation ingestion, completeness or authority. Production and ordinary readiness behavior remain unchanged.
+
+The separate [unclaimed preclaim control readback](UNCLAIMED-PRECLAIM-READBACK.md)
+uses only the common private strict facts, not the held controller brand or
+admission. Its native-only context and independently supplied read-only
+transport are distinct prospective prerequisites.

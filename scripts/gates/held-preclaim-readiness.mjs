@@ -3,7 +3,7 @@
 import {createHash} from 'node:crypto';
 import {isDeepStrictEqual as same} from 'node:util';
 import {isVerifiedRetainedCustody} from './original-custody-rehydrate.mjs';
-import {verifyGateController,isVerifiedGateController} from './controller-provenance.mjs';
+import {verifyGateController,isVerifiedGateController,verifyPreclaimNative,isVerifiedPreclaimNative,sameVerifiedPreclaimNative} from './controller-provenance.mjs';
 import {deriveEpochTargetDigest,EPOCH_ROWS_SQL,EPOCH_ROWS_PARAMS} from './epoch-guard.mjs';
 import {verifyInheritanceSource} from '../ops/worker-version.mjs';
 import {deploymentCredentials,inspectDeployment} from '../release/deploy.mjs';
@@ -18,7 +18,8 @@ const nat=v=>Number.isSafeInteger(v)&&v>=0&&!Object.is(v,-0);
 const zero=v=>Object.is(v,0);
 const hash=s=>createHash('sha256').update(s).digest('hex');
 const frozen=v=>{if(obj(v)||Array.isArray(v)){Object.values(v).forEach(frozen);Object.freeze(v);}return v;};
-const brands=new WeakSet();
+const brands=new WeakSet(),unclaimedBrands=new WeakSet();
+export const isVerifiedUnclaimedPreclaimReadback=v=>unclaimedBrands.has(v);
 export const isVerifiedHeldPreclaimReadiness=v=>brands.has(v);
 const SQL=Object.freeze({
  controls:`SELECT o.scans_paused,r.active AS recovery_active,p.enabled AS production_enabled,
@@ -109,6 +110,15 @@ export async function heldPreclaimReadiness({custody,env,api,ghFetch,load,...ext
  ![source.runId,custody.controller.runId].includes(controller.runId));
  const {accountId,ownerEmail}=deploymentCredentials(env),clientId=env.ACCESS_SERVICE_TOKEN_ID;
  check(typeof clientId==='string'&&clientId.length>0);
+ const {target:t,facts:first}=await readClosedFacts({custody,source,accountId,ownerEmail,clientId,api,load});
+ check(same(controller,await native()));unchangedEnv();
+ const result=frozen({disposition:'held_preclaim_readback_only',controller,target:structuredClone(t),targetDigest:custody.targetDigest,source,recordDigest:custody.recordDigest,custodyResultReceipt:structuredClone(custody.resultReceipt),...first,gateAdmission:false,effectAuthority:false});
+ brands.add(result);return result;
+}
+
+// Purely read-only private common observation implementation. Both wrappers
+// establish their own distinct native brands, without a caller-selected mode.
+async function readClosedFacts({custody,source,accountId,ownerEmail,clientId,api,load}){
  const {state,peer}=structuredClone(await load());
  validateManifest(state,'staging',peer);validateManifest(peer,'production',state);
  const t=custody.target;
@@ -139,7 +149,38 @@ export async function heldPreclaimReadiness({custody,env,api,ghFetch,load,...ext
   check(obj(raw)&&JSON.stringify(raw)===r.details_json&&raw.schemaVersion===1&&raw.environment==='staging'&&raw.state==='passed'&&raw.scansPaused===true&&raw.commit===source.commit&&raw.runId===source.runId&&raw.runAttempt===source.runAttempt&&raw.artifactDigest===source.artifactDigest&&raw.deployedVersion===source.versionId&&!Object.hasOwn(raw,'restoration')&&(!Object.hasOwn(raw,'bytesDigest')||raw.bytesDigest===source.bytesDigest)&&['empty','grid','selectors'].includes(raw.smokeCoverage));
   return {controls:c,counts:n,phases,months,rows,originalReleaseRaw:r.details_json,stableQueue,bindings:b,logging};
  };
- const first=await observe(),last=await observe();check(same(first,last)&&same(controller,await native()));unchangedEnv();
- const result=frozen({disposition:'held_preclaim_readback_only',controller,target:structuredClone(t),targetDigest:custody.targetDigest,source,recordDigest:custody.recordDigest,custodyResultReceipt:structuredClone(custody.resultReceipt),...first,gateAdmission:false,effectAuthority:false});
- brands.add(result);return result;
+ const first=await observe(),last=await observe();check(same(first,last));
+ return {target:t,facts:first};
+}
+
+// Prospective unclaimed control evidence only. The native context is the
+// genuinely independent native-only fence, never a filtered writer env. The
+// separately authorized adapter is explicit; this source creates no transport.
+export async function unclaimedPreclaimReadback({custody,nativeEnv,ghFetch,api,load,ownerClient,...extra}={}){
+ try{
+  check(Object.keys(extra).length===0&&isVerifiedRetainedCustody(custody)&&obj(nativeEnv)&&typeof ghFetch==='function'&&
+   api&&['get','list','request'].every(k=>typeof api[k]==='function')&&typeof load==='function'&&exact(ownerClient,['ownerEmail','clientId']));
+  const snapshot=Object.freeze({...nativeEnv}),identity=Object.freeze({...ownerClient}),methods={get:api.get,list:api.list,request:api.request};
+  const unchanged=()=>check(same({...nativeEnv},snapshot)&&same({...ownerClient},identity)&&Object.entries(methods).every(([k,v])=>api[k]===v));
+  const {ownerEmail,clientId}=identity;
+  // Nonsecret identity metadata only; no token, account override or secret
+  // accepted. Use the same owner-address shape as deploymentCredentials.
+  check(typeof ownerEmail==='string'&&ownerEmail.length<=254&&ownerEmail===ownerEmail.trim().toLowerCase()&&
+   /^[a-z0-9.!#$%&'+/=?^_`{|}~-]+@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(ownerEmail)&&
+   !ownerEmail.startsWith('.')&&!ownerEmail.includes('..')&&!ownerEmail.includes('.@')&&
+   typeof clientId==='string'&&/^[a-zA-Z0-9._-]{8,253}$/.test(clientId));
+  const fixedApi=Object.freeze({get:methods.get.bind(api),list:methods.list.bind(api),request:methods.request.bind(api)});
+  const native=()=>verifyPreclaimNative({env:snapshot,fetcher:ghFetch});
+  const controller=await native();unchanged();
+  const source={...custody.source,bytesDigest:custody.release.bytesDigest};
+  check(isVerifiedPreclaimNative(controller)&&controller.job==='preclaim'&&controller.phase===null&&controller.runAttempt==='1'&&controller.commit===source.commit&&
+   controller.repositoryId===custody.repositoryId&&![source.runId,custody.controller.runId].includes(controller.runId));
+  const {target:t,facts}=await readClosedFacts({custody,source,accountId:custody.target.accountId,ownerEmail,clientId,api:fixedApi,load});unchanged();
+  const final=await native();unchanged();check(sameVerifiedPreclaimNative(controller,final));
+  const result=frozen({disposition:'unclaimed_preclaim_control_readback_only',controller,target:structuredClone(t),targetDigest:custody.targetDigest,source,
+   recordDigest:custody.recordDigest,custodyResultReceipt:structuredClone(custody.resultReceipt),...facts,
+   holdDelivery:'unclaimed_snapshot_only',continuousHold:'not_evaluated',physicalBacklog:'not_evaluated',actualAcquisitionTiming:'not_evaluated',
+   ownerReview:'not_evaluated',headroom:'not_qualified',quiescence:'not_evaluated',gateAdmission:false,effectAuthority:false});
+  unclaimedBrands.add(result);return result;
+ }catch{gateError('unclaimed_preclaim_readback_unverified');}
 }

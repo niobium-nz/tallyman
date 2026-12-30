@@ -178,8 +178,14 @@ export async function verifyPreclaimNative({env,fetcher,...extra}={}){
  check(projected&&same(first,second)&&same(projected,preclaimNative.get(second)),'gate_controller_preclaim_drift');
  const result=Object.freeze({...second,disposition:'current_preclaim_reported_metadata_only',effectAuthority:false,
   holdDelivery:'unclaimed_snapshot_only',markerRows:'not_evaluated',ownerReview:'not_evaluated',headroom:'not_qualified',quiescence:'not_evaluated'});
- preclaimBrands.set(result,projected.timing);return result;
+ preclaimBrands.set(result,projected);return result;
 }
 export function readPreclaimReportedStart(value){
- check(preclaimBrands.has(value),'gate_controller_reported_start_unverified');return preclaimBrands.get(value);
+ check(preclaimBrands.has(value),'gate_controller_reported_start_unverified');return preclaimBrands.get(value).timing;
+}
+
+// Private metadata equality without exposing the environment projection.
+// Two genuine independently obtained brands only; neither grants authority.
+export function sameVerifiedPreclaimNative(first,last){
+ return first!==last&&preclaimBrands.has(first)&&preclaimBrands.has(last)&&same(first,last)&&same(preclaimBrands.get(first),preclaimBrands.get(last));
 }
