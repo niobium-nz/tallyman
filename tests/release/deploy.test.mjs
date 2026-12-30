@@ -3,19 +3,29 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { deployRelease, inspectDeployment, deploymentCredentials } from '../../scripts/release/deploy.mjs';
+import { deployRelease, inspectDeployment, deploymentCredentials, inspectUploadOrigin } from '../../scripts/release/deploy.mjs';
 import { runCf } from '../../scripts/release/cli.mjs';
 import { ReleaseError, readJSON } from '../../scripts/release/common.mjs';
 import { fixture, applyMigrations, manifest, context } from './helpers.mjs';
 
-async function setup(t, { fresh = false, failAt, active = [0], recovery = false } = {}) {
+async function setup(t, { fresh = false, failAt, active = [0], recovery = false, environment = "staging" } = {}) {
   const f = await fixture(t, { realMigrations: true }), database = new DatabaseSync(':memory:'), events = [];
+  if (environment === 'production') [f.state, f.peer] = [f.peer, f.state];
   t.after(() => database.close());
   database.exec('PRAGMA foreign_keys=ON');
   if (!fresh) { await applyMigrations(database, f.migrationsDir); database.exec('UPDATE operational_control SET scans_paused=0'); }
   if (recovery) database.exec('UPDATE recovery_control SET active=1');
+  const origin = { source: 'wrangler', tag: 'private-tag' };
   const api = {
-    async get(path) { assert.ok(path.endsWith('/time_travel/bookmark')); events.push('bookmark'); return { bookmark: 'private-bookmark' }; },
+    async get(path) {
+      if (path.includes('/workers/services/')) {
+        assert.equal(path, `/accounts/${'0'.repeat(32)}/workers/services/${f.state.workerName}`);
+        events.push('origin');
+        return { id: f.state.workerName, default_environment: { script: { id: f.state.workerName,
+          tag: origin.tag, last_deployed_from: origin.source } } };
+      }
+      assert.ok(path.endsWith('/time_travel/bookmark')); events.push('bookmark'); return { bookmark: 'private-bookmark' };
+    },
     async write(method, path, body) {
       assert.equal(method, 'POST'); assert.ok(path.endsWith('/query'));
       events.push(body.sql.startsWith('UPDATE operational_control') ? 'pause' : 'query');
@@ -36,7 +46,7 @@ async function setup(t, { fresh = false, failAt, active = [0], recovery = false 
   };
   const smoke = async () => { events.push('smoke'); if (failAt === 'smoke') throw new ReleaseError('simulated_smoke_failure'); return { coverage: 'empty' }; };
   return { ...f, api, cli, inspect, smoke, wait: async () => events.push('wait'), now: () => 1800000000,
-    accountId: '0'.repeat(32), clientId: 'synthetic-client', clientSecret: 'synthetic-secret', ownerEmail: 'synthetic@example.com', database, events };
+    origin, accountId: '0'.repeat(32), clientId: 'synthetic-client', clientSecret: 'synthetic-secret', ownerEmail: 'synthetic@example.com', database, events };
 }
 test('existing database pauses before migration and retains private rollback evidence', async t => {
   const s = await setup(t, { active: [1, 0] }), receipt = await deployRelease(s);
@@ -59,12 +69,102 @@ test('fresh D1 applies migrations behind hard-off Worker and keeps default pause
 });
 for (const failAt of ['d1', 'deploy', 'smoke']) test(`${failAt} failure remains paused without replay or restore`, async t => {
   const s = await setup(t, { failAt });
-  await assert.rejects(deployRelease(s), /simulated/);
+  await assert.rejects(deployRelease(s), { code: failAt === 'd1' ? 'cloudflare_migration_cli_failed' : failAt === 'deploy' ? 'cloudflare_upload_cli_failed' : 'simulated_smoke_failure' });
   assert.equal(s.database.prepare('SELECT scans_paused FROM operational_control').get().scans_paused, 1);
   assert.equal(s.events.filter(event => event === 'd1').length, 1);
   assert.equal(s.events.filter(event => event === 'deploy').length, failAt === 'd1' ? 0 : 1);
-  assert.equal((await readJSON(s.privateFile)).state, 'failed');
+  const record = await readJSON(s.privateFile);
+  assert.equal(record.state, 'failed');
+  assert.equal(record.lastAttemptedPhase, failAt === 'd1' ? 'migration' : 'upload');
 });
+for (const environment of ['staging', 'production']) for (const fresh of [true, false])
+  test(`API-origin ${environment} ${fresh ? 'fresh' : 'existing'} refuses before D1 access or mutation`, async t => {
+    const s = await setup(t, { fresh, environment });
+    s.origin.source = 'api';
+    await assert.rejects(deployRelease(s), { code: 'worker_upload_native_confirmation_required' });
+    assert.deepEqual(s.events, ['inspect', 'origin']);
+    if (!fresh) {
+      assert.equal(s.database.prepare('SELECT scans_paused FROM operational_control').get().scans_paused, 0);
+      assert.equal(s.database.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE event_type='release_record'").get().n, 0);
+    }
+    await assert.rejects(readJSON(s.privateFile), { code: 'unreadable_release_input' });
+  });
+
+test('upload origin requires exact service/script identity, tag and explicit metadata', async () => {
+  const state = manifest('staging'), accountId = '0'.repeat(32);
+  const valid = { id: state.workerName, default_environment: { script: { id: state.workerName,
+    tag: 'private-tag', last_deployed_from: 'wrangler' } } };
+  for (const alter of [
+    v => { delete v.id; }, v => { v.id = 'wrong-service'; },
+    v => { delete v.default_environment; }, v => { delete v.default_environment.script.id; },
+    v => { v.default_environment.script.id = 'wrong-script'; },
+    v => { delete v.default_environment.script.tag; }, v => { v.default_environment.script.tag = ''; },
+    v => { delete v.default_environment.script.last_deployed_from; },
+    v => { v.default_environment.script.last_deployed_from = null; },
+  ]) {
+    const value = structuredClone(valid); alter(value);
+    await assert.rejects(inspectUploadOrigin({ get: async () => value }, accountId, state), { code: 'worker_upload_origin_unverified' });
+  }
+  await assert.rejects(inspectUploadOrigin({ get: async () => { throw new Error('private API metadata'); } }, accountId, state),
+    { code: 'worker_upload_origin_unverified' });
+  assert.deepEqual(await inspectUploadOrigin({ get: async path => {
+    assert.equal(path, `/accounts/${accountId}/workers/services/${state.workerName}`); return valid;
+  } }, accountId, state), { tag: 'private-tag', origin: 'wrangler' });
+});
+
+for (const boundary of [2, 3]) for (const [change, code] of [
+  [{ source: 'api' }, 'worker_upload_native_confirmation_required'],
+  [{ source: 'dash' }, 'worker_upload_origin_changed'],
+  [{ tag: 'different-tag' }, 'worker_upload_origin_changed'],
+  [{ source: undefined }, 'worker_upload_origin_unverified'],
+]) test(`changed upload origin at boundary ${boundary} fails closed: ${code}`, async t => {
+  const s = await setup(t); let reads = 0; const get = s.api.get;
+  s.api.get = async path => {
+    if (path.includes('/workers/services/') && ++reads === boundary) Object.assign(s.origin, change);
+    return get(path);
+  };
+  await assert.rejects(deployRelease(s), { code });
+  assert.equal(s.events.includes('deploy'), false);
+  assert.equal(s.events.filter(value => value === 'd1').length, boundary === 2 ? 0 : 1);
+  assert.equal(s.database.prepare('SELECT scans_paused FROM operational_control').get().scans_paused, 1);
+  const record = await readJSON(s.privateFile);
+  assert.equal(record.state, 'failed');
+  assert.equal(record.lastAttemptedPhase, boundary === 2 ? null : 'migration');
+});
+
+test('version drift before migration refuses with existing pause but no CLI attempt', async t => {
+  const s = await setup(t); const inspect = s.inspect; let reads = 0;
+  s.inspect = async (...args) => {
+    const result = await inspect(...args);
+    if (++reads > 1) result.version = 'version-different';
+    return result;
+  };
+  await assert.rejects(deployRelease(s), { code: 'worker_upload_origin_changed' });
+  assert.equal(s.events.includes('d1'), false); assert.equal(s.events.includes('deploy'), false);
+  assert.equal(s.database.prepare('SELECT scans_paused FROM operational_control').get().scans_paused, 1);
+  assert.equal((await readJSON(s.privateFile)).lastAttemptedPhase, null);
+});
+for (const [command, phase] of [['d1', 'migration'], ['deploy', 'upload']])
+  for (const suffix of ['timeout', 'output_limit'])
+    test(`${phase} ${suffix} is categorized without printing remote details or replaying`, async t => {
+      const s = await setup(t); const cli = s.cli;
+      s.cli = async args => {
+        if (args[0] === command) {
+          s.events.push(command);
+          throw new ReleaseError(`cloudflare_cli_${suffix}`);
+        }
+        return cli(args);
+      };
+      await assert.rejects(deployRelease(s), { code: `cloudflare_${phase}_cli_${suffix}` });
+      assert.equal(s.events.filter(e => e === command).length, 1);
+      const record = await readJSON(s.privateFile);
+      assert.equal(record.lastAttemptedPhase, phase); assert.equal(record.state, 'failed');
+      const row = s.database.prepare("SELECT details_json FROM audit_events WHERE event_type='release_record'").get();
+      assert.equal(JSON.parse(row.details_json).lastAttemptedPhase, phase);
+      assert.equal(JSON.parse(row.details_json).state, 'failed');
+      assert.equal(s.database.prepare('SELECT scans_paused FROM operational_control').get().scans_paused, 1);
+    });
+
 test('unsettled provider requests stop before migration with bounded waits', async t => {
   const s = await setup(t, { active: [1] });
   await assert.rejects(deployRelease(s), { code: 'provider_request_still_active' });
@@ -239,6 +339,14 @@ test('restoration input is closed, staging-only and tied to the canonical origin
   assert.deepEqual(s.mutations, []); assert.equal(restorationRow(s), undefined);
 });
 
+test('API-origin restoration refuses before claiming or modifying its release journal', async t => {
+  const s = await restorationSetup(t), original = sourceRow(s), before = ledger(s);
+  s.origin.source = 'api';
+  await assert.rejects(deployRelease(s), { code: 'worker_upload_native_confirmation_required' });
+  assert.deepEqual(s.mutations, []); assert.equal(restorationRow(s), undefined);
+  assert.deepEqual(sourceRow(s), original); assert.equal(ledger(s), before);
+});
+
 test('restoration claim checks pause, phases, empty schedules, disabled businesses and no unfinished jobs atomically', async t => {
   for (const alter of [
     db => db.exec('UPDATE operational_control SET scans_paused=0'),
@@ -257,7 +365,7 @@ test('restoration claim checks pause, phases, empty schedules, disabled business
 
 for (const failAt of ['deploy', 'smoke']) test(`restoration ${failAt} failure records only its own failed attempt and never retries`, async t => {
   const s = await restorationSetup(t, { failAt }), original = sourceRow(s), before = ledger(s);
-  await assert.rejects(deployRelease(s), /simulated/);
+  await assert.rejects(deployRelease(s), { code: failAt === 'deploy' ? 'cloudflare_upload_cli_failed' : 'simulated_smoke_failure' });
   assert.equal(JSON.parse(restorationRow(s)).state, 'failed'); assert.deepEqual(sourceRow(s), original); assert.equal(ledger(s), before);
   assert.equal(s.events.filter(event => event === 'deploy').length, 1); assert.equal(s.events.includes('d1'), false); assert.equal(s.events.includes('bookmark'), false);
   assert.equal(s.database.prepare('SELECT scans_paused FROM operational_control').get().scans_paused, 1);

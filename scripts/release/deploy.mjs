@@ -3,7 +3,7 @@ import { join, resolve } from 'node:path';
 import { CloudflareAPI } from '../infra/cloudflare.mjs';
 import { coversExactHostname } from '../infra/access-host.mjs';
 import { freePlanStatus } from '../infra/free-plans.mjs';
-import { check, isMain, readJSON, reportError, trustedContext, writeJSON } from './common.mjs';
+import { check, isMain, readJSON, ReleaseError, reportError, trustedContext, writeJSON } from './common.mjs';
 import { CF_VERSION, loadManifests, prepareArtifact, verifyArtifact, verifyStageReceipt } from './artifact.mjs';
 import { runCf } from './cli.mjs';
 import { smokeReadOnly } from './smoke.mjs';
@@ -81,6 +81,30 @@ export async function inspectDeployment(api, accountId, state, peer, { after = f
     hardOff: textBinding(settings, 'SCANS_ENABLED') === 'false', version: await currentVersion(api, workerPath) };
 }
 
+/** Mirror only cf@1.4.0's unconditional API-origin confirmation predicate.
+ * Other native upload guards still run; this does not authorize an upload. */
+export async function inspectUploadOrigin(api, accountId, state) {
+  let service;
+  try { service = await api.get(`/accounts/${accountId}/workers/services/${state.workerName}`); }
+  catch { throw new ReleaseError('worker_upload_origin_unverified'); }
+  const script = service?.default_environment?.script;
+  check(service?.id === state.workerName && script?.id === state.workerName &&
+    typeof script.tag === 'string' && script.tag.length > 0 && script.tag.length <= 128 &&
+    typeof script.last_deployed_from === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(script.last_deployed_from),
+  'worker_upload_origin_unverified');
+  check(script.last_deployed_from !== 'api', 'worker_upload_native_confirmation_required');
+  return { tag: script.tag, origin: script.last_deployed_from };
+}
+
+async function runDeploymentCli(cli, phase, args) {
+  try { await cli(args); }
+  catch (error) {
+    const suffix = error instanceof ReleaseError && error.code === 'cloudflare_cli_timeout' ? 'timeout' :
+      error instanceof ReleaseError && error.code === 'cloudflare_cli_output_limit' ? 'output_limit' : 'failed';
+    throw new ReleaseError(`cloudflare_${phase}_cli_${suffix}`);
+  }
+}
+
 /** Injection points are for offline tests. CLI mode always installs the real adapters. */
 export async function deployRelease({ state, peer, release, artifactDir, outputDir, context, lockfile, accountId, api,
   cli = runCf, smoke = smokeReadOnly, wait = sleep, now = () => Math.floor(Date.now() / 1000), privateFile,
@@ -112,6 +136,15 @@ export async function deployRelease({ state, peer, release, artifactDir, outputD
   }
   const query = (sql, params) => d1Query(api, accountId, state.database.id, sql, params);
   const snapshot = await inspect(api, accountId, state, peer, { clientId, ownerEmail });
+  // This native confirmation cannot be answered by a noninteractive release.
+  // Refuse before even querying D1, let alone pausing or writing a release record.
+  const origin = await inspectUploadOrigin(api, accountId, state);
+  const recheckUpload = async () => {
+    const observed = await inspect(api, accountId, state, peer, { clientId, ownerEmail });
+    const current = await inspectUploadOrigin(api, accountId, state);
+    check(observed.version === snapshot.version && current.tag === origin.tag && current.origin === origin.origin,
+      'worker_upload_origin_changed');
+  };
   const tables = await query("SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('operational_control','audit_events','jobs','recovery_control')");
   const has = name => tables.some(table => table.name === name);
   check(has('operational_control') || snapshot.hardOff, 'bootstrap_not_hard_off');
@@ -130,7 +163,7 @@ export async function deployRelease({ state, peer, release, artifactDir, outputD
   const record = { schemaVersion: 1, environment: state.environment, commit: release.commit,
     artifactDigest: release.artifactDigest, runId: context.runId, runAttempt: context.runAttempt,
     previousVersion: snapshot.version, bookmark: null, outstanding: null, deployedVersion: null,
-    state: 'preparing', scansPaused: snapshot.hardOff, rollback: 'manual schema-compatible Worker rollback only; never automatic D1 restore',
+    lastAttemptedPhase: null, state: 'preparing', scansPaused: snapshot.hardOff, rollback: 'manual schema-compatible Worker rollback only; never automatic D1 restore',
     ...(restore ? { bytesDigest: release.bytesDigest, restoration: restore } : {}) };
   const journalId = restore ? `${restore.originalReleaseId}-restore-${restore.id}` : `release-${context.runId}-${context.runAttempt}-${state.environment}`;
   let priorRecord;
@@ -193,16 +226,18 @@ export async function deployRelease({ state, peer, release, artifactDir, outputD
     const prepared = await prepareArtifact({ artifactDir, outputDir, context, lockfile, state });
     if (restore) check(prepared.artifactDigest === record.artifactDigest && prepared.bytesDigest === record.bytesDigest,
       'staging_restoration_artifact_changed');
-    await inspect(api, accountId, state, peer, { clientId, ownerEmail });
+    await recheckUpload();
     if (!restore) {
-      await cli(['d1', 'migrations', 'apply', state.database.id, '--dir', resolve(artifactDir, 'migrations'), '--mode', 'fixture']);
+      record.lastAttemptedPhase = 'migration';
+      await runDeploymentCli(cli, 'migration', ['d1', 'migrations', 'apply', state.database.id, '--dir', resolve(artifactDir, 'migrations'), '--mode', 'fixture']);
       canPause = true; auditAvailable = true;
       await pause();
     }
     record.state = restore ? 'prepared' : 'migrated'; await persist();
-    await inspect(api, accountId, state, peer, { clientId, ownerEmail });
+    await recheckUpload();
     // Keep the tested fixture build context. Target bindings are metadata only.
-    await cli(['deploy', '--prebuilt', '--provision=false', '--mode', 'fixture']);
+    record.lastAttemptedPhase = 'upload';
+    await runDeploymentCli(cli, 'upload', ['deploy', '--prebuilt', '--provision=false', '--mode', 'fixture']);
     const deployed = await inspect(api, accountId, state, peer, { after: true, commit: release.commit, clientId, ownerEmail });
     check(JSON.stringify(deployed.secretNames) === JSON.stringify(snapshot.secretNames), 'secret_binding_set_changed');
     record.deployedVersion = deployed.version; record.state = 'deployed'; await persist();

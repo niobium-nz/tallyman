@@ -49,6 +49,8 @@ export async function setupFixtureStart(t, stage = 'pilot') {
     async get(path) {
       remote.onRead?.(path);
       if (path.endsWith('/subscriptions')) return [{ state: 'Provisioned', price: 0, rate_plan: { id: 'teams_free' } }];
+      if (path.endsWith(`/workers/services/${f.state.workerName}`)) return { id: f.state.workerName,
+        default_environment: { script: { id: f.state.workerName, tag: 'synthetic-tag', last_deployed_from: remote.uploadOrigin ?? 'wrangler' } } };
       if (path.endsWith('/settings')) return structuredClone(remote.settings);
       if (path.endsWith('/versions?per_page=1')) return { items: [{ id: remote.latestVersion ?? remote.version }] };
       if (path.includes('/versions/')) return { id: remote.version, resources: { bindings: structuredClone(remote.versionBindings ?? remote.settings.bindings) } };

@@ -9,7 +9,7 @@ import { CloudflareAPI } from '../infra/cloudflare.mjs';
 import { RemoteOperations } from '../ops/control.mjs';
 import { verifyInheritanceSource } from '../ops/worker-version.mjs';
 import { CF_VERSION, loadManifests, verifyArtifact } from '../release/artifact.mjs';
-import { deployRelease, deploymentCredentials, inspectDeployment } from '../release/deploy.mjs';
+import { deployRelease, deploymentCredentials, inspectDeployment, inspectUploadOrigin } from '../release/deploy.mjs';
 import { runCf } from '../release/cli.mjs';
 import { validateRequest } from './prepare-fixtures.mjs';
 import { resolveFixtureRelease } from './release-record.mjs';
@@ -133,6 +133,7 @@ export async function restoreArtifact({ activationFile, stopFile, artifactDir, h
   const target = { api, accountId: credentials.accountId, state, peer, ownerEmail: credentials.ownerEmail, clientId,
     operator, commit: release.commit, now };
   const before = await inspectPaused(target), schema = await expectedSchema(artifactDir, release);
+  await inspectUploadOrigin(api, credentials.accountId, state);
   const databaseBefore = await databaseSnapshot(operator, schema, release, recordId);
   const output = resolve(outputDir);
   await privatePath(join(output, 'intent.json'), { createParent: true });
