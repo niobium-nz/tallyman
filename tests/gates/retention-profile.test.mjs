@@ -20,7 +20,7 @@ async function setup(t) {
     scansPaused: true, workerHardOff: true };
   const release = { schemaVersion: 1, environment: 'staging', state: 'passed', scansPaused: true, ...request.release, deployedVersion: SOURCE };
   db.prepare("INSERT INTO audit_events VALUES('release-12345-1-staging','release_record','release',?,?)").run(NOW, JSON.stringify(release));
-  const remote = { now: NOW, version: SOURCE, patches: 0, batches: 0, intent: null, result: null, cron: [], subscriptions: [],
+  const remote = { now: NOW, version: SOURCE, patches: 0, batches: 0, intent: null, result: null, cron: [], subscriptions: [{ state: 'Provisioned', price: 0, rate_plan: { id: 'teams_free' } }],
     bindings: [{ name: 'DB', type: 'd1', id: state.database.id }, { name: 'JOBS', type: 'queue', queue_name: state.queue.name },
       { name: 'ASSETS', type: 'assets' }, ...Object.entries({ ENVIRONMENT: 'staging', PROVIDER_MODE: 'fixture', LOCAL_IDENTITY: 'false',
         SCANS_ENABLED: 'false', APPLICATION_VERSION: request.release.commit, ACCESS_ISSUER: state.access.issuer,
@@ -132,7 +132,7 @@ for (const [name, change] of [
   ['incomplete manifest', f => { f.state.domain.id = null; }],
   ['wrong source version', f => { f.remote.version = '00000000-0000-4000-8000-000000000009'; }],
   ['inactive latest upload', f => { f.remote.latestVersion = '00000000-0000-4000-8000-000000000009'; }],
-  ['paid plan', f => { f.remote.subscriptions = [{ state: 'active', rate_plan: { id: 'workers_paid' }, price: 5 }]; }],
+  ['paid plan', f => { f.remote.subscriptions = [{ state: 'Paid', rate_plan: { id: 'workers_paid' }, price: 5 }]; }],
   ['Queue resumed', f => { f.remote.queue.settings.delivery_paused = false; }],
   ['Cron present', f => { f.remote.cron = [{ cron: '45 * * * *' }]; }],
   ['provider binding', f => { f.remote.bindings.push({ name: 'dataforseo_secret', type: 'secret_text' }); }],

@@ -35,7 +35,7 @@ async function setup(t, stage = 'pilot') {
     TALLYMAN_ACCESS_EMAILS: 'synthetic@example.com', ACCESS_SERVICE_TOKEN_ID: 'synthetic-client' };
   const api = {
     async get(path) {
-      if (path.endsWith('/subscriptions')) return [];
+      if (path.endsWith('/subscriptions')) return [{ state: 'Provisioned', price: 0, rate_plan: { id: 'teams_free' } }];
       if (path.endsWith('/settings')) { state.onSettings?.(); return structuredClone(state.settings); }
       if (path.endsWith('/subdomain')) return { enabled: false, previews_enabled: false };
       if (path.endsWith('/schedules')) return { schedules: state.cron };

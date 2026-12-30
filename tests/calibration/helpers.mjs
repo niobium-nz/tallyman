@@ -25,7 +25,7 @@ export async function setupCalibrationPreflight(t, { realMigrations = false } = 
     ...Object.entries({ ENVIRONMENT: 'production', PROVIDER_MODE: 'live', LOCAL_IDENTITY: 'false', SCANS_ENABLED: 'false',
       APPLICATION_VERSION: f.context.commit, ACCESS_ISSUER: state.access.issuer, ACCESS_AUDIENCE: state.access.audience })
       .map(([name, text]) => ({ name, type: 'plain_text', text }))];
-  const remote = { now: NOW, source, version: VERSION, latest: VERSION, bindings, schedules: [], queries: 0, reads: 0, subscriptions: [],
+  const remote = { now: NOW, source, version: VERSION, latest: VERSION, bindings, schedules: [], queries: 0, reads: 0, subscriptions: [{ state: 'Provisioned', price: 0, rate_plan: { id: 'teams_free' } }],
     queue: { queue_id: state.queue.id, queue_name: state.queue.name,
       settings: { delivery_paused: false, delivery_delay: 0, message_retention_period: 86400 },
       producers: [{ type: 'worker', script: state.workerName }], producers_total_count: 1, consumers_total_count: 1 },

@@ -27,7 +27,7 @@ test('target checks original or explicitly journaled version with exact bindings
   assert.equal(f.remote.queries, 1);
 });
 for (const [name, mutate] of [
-  ['paid plan', f => { f.remote.subscriptions = [{ state: 'active', rate_plan: { public_name: 'Workers Paid' }, price: 5 }]; }],
+  ['paid plan', f => { f.remote.subscriptions = [{ state: 'Paid', rate_plan: { id: 'workers_paid', public_name: 'Workers Paid' }, price: 5 }]; }],
   ['wrong version', f => { f.remote.version = f.remote.latest = '00000000-0000-4000-8000-000000000099'; }],
   ['inactive latest upload', f => { f.remote.latest = '00000000-0000-4000-8000-000000000099'; }],
   ['live binding changed to fixture', f => { f.remote.bindings.find(b => b.name === 'PROVIDER_MODE').text = 'fixture'; }],

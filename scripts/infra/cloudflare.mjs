@@ -63,7 +63,19 @@ export class CloudflareAPI {
     }
     return envelope;
   }
-  async get(path) { return (await this.request('GET', path)).result; }
+  async get(path) {
+    const envelope = await this.request('GET', path);
+    if (path.endsWith('/subscriptions') && Object.hasOwn(envelope, 'result_info')) {
+      // List Subscriptions declares no pagination inputs. Never authorize from
+      // a truncated page, or guess that an omitted page contains no paid tier.
+      const info = envelope.result_info, n = Array.isArray(envelope.result) ? envelope.result.length : -1;
+      if (!info || n < 0 || info.total_count !== n || (info.page !== undefined && info.page !== 1) ||
+        (info.count !== undefined && info.count !== n) ||
+        (info.total_pages !== undefined && info.total_pages !== 1 && !(info.total_pages === 0 && n === 0)))
+        fail('free_plan_unverified', 'The subscription inventory does not establish a complete result.');
+    }
+    return envelope.result;
+  }
   async optional(path) {
     try { return await this.get(path); } catch (error) { if (error.status === 404) return null; throw error; }
   }

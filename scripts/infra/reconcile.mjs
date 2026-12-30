@@ -1,4 +1,5 @@
 import { fail } from './cloudflare.mjs';
+import { freePlanStatus } from './free-plans.mjs';
 
 export const ENVIRONMENTS = Object.freeze({
   staging: { hostname: 'staging.tallyman.niobium.co.nz', workerName: 'tallyman-staging' },
@@ -70,13 +71,10 @@ export async function inspect(api, config, state, peer) {
   const a = `/accounts/${config.accountId}`;
   const zone = await api.get(`/zones/${config.zoneId}`);
   check(zone.name === 'niobium.co.nz' && zone.account?.id === config.accountId && zone.status === 'active', 'zone_conflict', 'The selected active zone must belong to the selected account and match the committed hostnames.');
-  const subscriptions = await api.get(`${a}/subscriptions`);
-  check(Array.isArray(subscriptions), 'plan_unknown', 'The account subscription response is unavailable.');
-  const active = subscriptions.filter(s => !['cancelled', 'expired'].includes(s.state));
-  const workers = active.filter(s => /worker/i.test(`${s.rate_plan?.id ?? ''} ${s.rate_plan?.public_name ?? ''}`));
-  check(workers.every(s => /free/i.test(`${s.rate_plan?.id ?? ''} ${s.rate_plan?.public_name ?? ''}`) && Number(s.price ?? 0) === 0), 'paid_plan', 'Workers must remain on Free. This tool cannot change a paid subscription.');
-  const teams = active.filter(s => /teams|zero.?trust|access/i.test(`${s.rate_plan?.id ?? ''} ${s.rate_plan?.public_name ?? ''}`));
-  check(teams.every(s => s.rate_plan?.id === 'teams_free' && Number(s.price ?? 0) === 0), 'paid_plan', 'Access must use the Free subscription. This tool cannot change a paid subscription.');
+  const plan = freePlanStatus(await api.get(`${a}/subscriptions`));
+  check(plan === 'verified', plan, plan === 'access_enrollment_required'
+    ? 'An existing Free Access subscription is required. Verify the owner-managed onboarding before retrying; no billing changes are made.'
+    : 'An unambiguous current Free Workers and Access plan could not be verified; no billing changes are made.');
   const databases = await api.list(`${a}/d1/database`);
   const queues = await api.list(`${a}/queues`);
   const scripts = await api.list(`${a}/workers/scripts`);
@@ -152,7 +150,7 @@ export async function inspect(api, config, state, peer) {
     const alreadySeated = users.some(u => u.email?.toLowerCase() === config.email && u.access_seat === true);
     check(users.every(u => typeof u.access_seat === 'boolean') && usedSeats + (alreadySeated ? 0 : 1) <= 50, 'capacity', 'Access seat availability is unknown or the Free allowance is full.');
   }
-  return { freeAccess: teams.length > 0, organization, otp, database, queue, consumer: consumers[0], worker, subdomain, domain, app,
+  return { organization, otp, database, queue, consumer: consumers[0], worker, subdomain, domain, app,
     policy: policies.find(p => p.id === state.access.policyId), servicePolicy: policies.find(p => p.id === state.access.servicePolicyId), serviceToken };
 }
 
@@ -173,7 +171,6 @@ function desiredServicePolicy(state, tokenId) {
 export function changes(snapshot, state, config) {
   const actions = [];
   const add = (condition, action) => { if (condition) actions.push(action); };
-  add(!snapshot.freeAccess, 'enroll Free Access');
   add(!snapshot.organization, 'create Access organization');
   add(!snapshot.otp, 'enable email one-time PIN authentication');
   add(!snapshot.app, 'create whole-host Access application');
@@ -215,7 +212,6 @@ export async function reconcile({ api, config, state, peer, mode, save = async (
   if (mode === 'plan') return report;
   const a = `/accounts/${config.accountId}`;
   const checkpoint = async () => { validateManifest(state, state.environment, peer); await save(structuredClone(state)); };
-  if (!snapshot.freeAccess) await api.write('POST', `${a}/subscriptions`, { rate_plan: { id: 'teams_free' } });
   // Creating the org is account-wide. Reuse an existing org without modifying its settings.
   if (!snapshot.organization) snapshot.organization = await api.optional(`${a}/access/organizations`) ?? await api.write('POST', `${a}/access/organizations`, { name: 'Tallyman' });
   state.access.issuer = `https://${snapshot.organization.auth_domain}`;

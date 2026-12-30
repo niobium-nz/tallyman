@@ -1,6 +1,7 @@
 import { mkdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { CloudflareAPI } from '../infra/cloudflare.mjs';
+import { freePlanStatus } from '../infra/free-plans.mjs';
 import { check, isMain, readJSON, reportError, trustedContext, writeJSON } from './common.mjs';
 import { CF_VERSION, loadManifests, prepareArtifact, verifyArtifact, verifyStageReceipt } from './artifact.mjs';
 import { runCf } from './cli.mjs';
@@ -35,11 +36,8 @@ async function currentVersion(api, workerPath) {
 }
 export async function inspectDeployment(api, accountId, state, peer, { after = false, commit, clientId, ownerEmail, nowMs = Date.now() } = {}) {
   const account = `/accounts/${accountId}`, workerPath = `${account}/workers/scripts/${state.workerName}`;
-  const subscriptions = await api.get(`${account}/subscriptions`);
-  check(Array.isArray(subscriptions), 'free_plan_unverified');
-  const relevant = subscriptions.filter(item => !['cancelled', 'expired'].includes(item.state) &&
-    /workers|teams|zero.?trust|access/i.test(`${item.rate_plan?.id ?? ''} ${item.rate_plan?.public_name ?? ''}`));
-  check(relevant.every(item => /free/i.test(`${item.rate_plan?.id ?? ''} ${item.rate_plan?.public_name ?? ''}`) && Number(item.price ?? 0) === 0), 'paid_plan');
+  const plan = freePlanStatus(await api.get(`${account}/subscriptions`));
+  check(plan === 'verified', plan);
   const domain = (await api.list(`${account}/workers/domains`)).find(item => item.id === state.domain.id);
   check(domain?.hostname === state.hostname && domain.service === state.workerName, 'domain_binding_mismatch');
   const app = await api.get(`${account}/access/apps/${state.access.applicationId}`);
