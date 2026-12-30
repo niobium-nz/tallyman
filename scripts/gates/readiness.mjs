@@ -33,6 +33,10 @@ class ReadinessError extends Error {
 function check(condition, stage) { if (!condition) throw new ReadinessError(stage); }
 const failureStages = ['source','configuration','deployment','queue_inventory','database_inventory',
   'database_controls','release_record','release_artifacts','authenticated_status','usage','final_readback'];
+// Only the local readiness error type and fixed phase names are reportable.
+export function readinessFailureStage(error) {
+  return error instanceof ReadinessError && failureStages.includes(error.stage) ? error.stage : 'internal';
+}
 async function phase(stage, work) {
   try { return await work(); }
   catch { throw new ReadinessError(stage); }
@@ -90,8 +94,9 @@ function diagnosticRows(e){
     if(Object.hasOwn(v,'result_info'))complete(v.result_info,n);
     if(Object.hasOwn(v,'meta')){
       const m=v.meta;
-      complete(m,n,['served_by','served_by_region','served_by_primary','timings','duration','changes','last_row_id','changed_db','size_after','rows_read','rows_written','total_attempts']);
-      check(['changes','rows_written'].every(k=>!Object.hasOwn(m,k)||zero(m[k]))&&(!Object.hasOwn(m,'changed_db')||m.changed_db===false),'database_inventory');
+      complete(m,n,['served_by','served_by_region','served_by_colo','served_by_primary','timings','duration','changes','last_row_id','changed_db','size_after','rows_read','rows_written','total_attempts']);
+      check(['changes','rows_written'].every(k=>!Object.hasOwn(m,k)||zero(m[k]))&&(!Object.hasOwn(m,'changed_db')||m.changed_db===false)&&
+        (!Object.hasOwn(m,'served_by_colo')||typeof m.served_by_colo==='string'&&/^[A-Z]{3}$/.test(m.served_by_colo)&&m.served_by_colo.length===3),'database_inventory');
     }
   }
   return r.results;
@@ -408,7 +413,7 @@ export async function main(argv=process.argv.slice(2),env=process.env) {
 if(isMain(import.meta)) main().then(result=>console.log(JSON.stringify(result))).catch(error=>{
   // Whitelist stages chosen by this source. Never print API errors, SQL, IDs,
   // credentials, private data, names or stack traces.
-  const stage=error instanceof ReadinessError && failureStages.includes(error.stage)?error.stage:'internal';
+  const stage=readinessFailureStage(error);
   console.error(JSON.stringify({ok:false,operation:'staging_readiness',activationReady:false,failedStage:stage}));
   process.exitCode=1;
 });

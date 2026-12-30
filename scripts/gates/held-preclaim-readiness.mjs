@@ -51,10 +51,11 @@ const flags=['success','errors','messages','error','truncated'];
 const page=['count','total_count','page','total_pages'];
 function info(v,n){check(permitted(v,[...flags,...page]));complete(v,n);}
 function meta(v,n){
- check(permitted(v,[...flags,...page,'served_by','served_by_region','served_by_primary','timings','duration','changes','last_row_id','changed_db','size_after','rows_read','rows_written','total_attempts']));
+ check(permitted(v,[...flags,...page,'served_by','served_by_region','served_by_colo','served_by_primary','timings','duration','changes','last_row_id','changed_db','size_after','rows_read','rows_written','total_attempts']));
  complete(v,n);
  check(['rows_written','changes'].every(k=>!Object.hasOwn(v,k)||zero(v[k]))&&(!Object.hasOwn(v,'changed_db')||v.changed_db===false)&&
- ['rows_read','size_after','last_row_id','total_attempts'].every(k=>!Object.hasOwn(v,k)||nat(v[k])));
+ ['rows_read','size_after','last_row_id','total_attempts'].every(k=>!Object.hasOwn(v,k)||nat(v[k]))&&
+ (!Object.hasOwn(v,'served_by_colo')||typeof v.served_by_colo==='string'&&/^[A-Z]{3}$/.test(v.served_by_colo)&&v.served_by_colo.length===3));
 }
 function readRows(e){
  check(permitted(e,[...flags,...page,'result','result_info','meta']));

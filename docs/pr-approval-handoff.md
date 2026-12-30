@@ -111,6 +111,19 @@ required review, or a genuine platform denial.
    otherwise `niobium-nz` as the first candidate. These are candidates,
    not assumed roles. Verify actual current independent eligibility in
    Tallyman using allowed native evidence and normal review permissions.
+   As the normal initial self-role check, the candidate approver verifies its
+   own authenticated GitHub identity and reads the exact Tallyman repository
+   metadata under that same authorized identity. The current self-permissions
+   response must explicitly show `permissions.push === true` or
+   `permissions.admin === true`, with the author remaining distinct. This is
+   a current self-role witness, not proof of an accepted approval. Assignment,
+   a previous review or another account's permissions are not substitutes.
+   If that initial self-role read is denied, absent, ambiguous or lacks the
+   required permission, stop and retain the hold; do not retry through another
+   account or a collaborator-admin lookup. Never use this check as an
+   alternative route after another eligibility lookup has been denied.
+   The separate native approval must still be bound to the exact current head
+   and independently accepted by the protected branch's decision.
 4. **Separate approver.** If valid formal approval is missing, explicitly
    start a separate `pr_approver` agent/session (a suitable delegated Dot or
    Arch may act only if genuinely independent and eligible). Supply the PR

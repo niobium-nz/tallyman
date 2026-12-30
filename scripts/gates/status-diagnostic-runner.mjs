@@ -6,14 +6,19 @@ import { performance } from 'node:perf_hooks';
 import { CloudflareAPI } from '../infra/cloudflare.mjs';
 import { loadManifests } from '../release/artifact.mjs';
 import { verifyProtection, stagingStatusDiagnosticContext } from '../release/protection.mjs';
-import { isMain, check } from '../release/common.mjs';
+import { isMain, check, ReleaseError } from '../release/common.mjs';
 import { verifyStatusDiagnosticNative } from './status-diagnostic-native.mjs';
-import { diagnosticReadiness } from './readiness.mjs';
+import { diagnosticReadiness, readinessFailureStage } from './readiness.mjs';
 
 const root=fileURLToPath(new URL('../..',import.meta.url));
 const operation='staging-status-diagnostic';
-const readOnlyFailure=()=>Object.freeze({ok:false,operation:'staging_status_diagnostic',activationReady:false,
-  quotaHeadroom:'not_qualified',deployedAcceptance:'not_evaluated',failure:'diagnostic_unavailable'});
+export function statusDiagnosticFailure(error){
+  // Only a fixed local phase, never the error's message, code, stack, or
+  // native payload. ReleaseError denotes the preflight/argument checks here.
+  const failedStage=error instanceof ReleaseError?'native_preflight':readinessFailureStage(error);
+  return Object.freeze({ok:false,operation:'staging_status_diagnostic',activationReady:false,
+    quotaHeadroom:'not_qualified',deployedAcceptance:'not_evaluated',failure:'diagnostic_unavailable',failedStage});
+}
 
 export async function statusDiagnosticPreflight(env,ghFetch,verb='preflight'){
   stagingStatusDiagnosticContext(env);
@@ -41,5 +46,5 @@ if(isMain(import.meta)){
         wall:Date.now,monotonic:()=>performance.now()});
     }
     console.log(JSON.stringify(await runStatusDiagnostic(argv,env,args)));
-  }catch{console.error(JSON.stringify(readOnlyFailure()));process.exitCode=1;}
+  }catch(error){console.error(JSON.stringify(statusDiagnosticFailure(error)));process.exitCode=1;}
 }
