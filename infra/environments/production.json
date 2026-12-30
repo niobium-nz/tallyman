@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "environment": "production",
+  "hostname": "tallyman.niobium.co.nz",
+  "workerName": "tallyman-production",
+  "ownership": {
+    "marker": "tallyman:v1:production",
+    "workerCreated": true
+  },
+  "database": {
+    "name": "tallyman-production",
+    "id": "e76e3a41-65c2-49a2-a169-dc2a66e3f2d1"
+  },
+  "queue": {
+    "name": "tallyman-production-jobs",
+    "id": "b1d98f9160b841fbb3ba995bc8a3d727"
+  },
+  "access": {
+    "applicationId": "b295f365-857c-43c2-a059-390ef0e1eae3",
+    "policyId": "cebf3695-9abb-440d-b658-d002e841e1d7",
+    "servicePolicyId": null,
+    "audience": "0db457dbced849534aa280e1a21535b78d214bb0f30430e5cef18a3a7111d47a",
+    "issuer": "https://patient-cloud-602f.cloudflareaccess.com"
+  },
+  "domain": {
+    "id": "0202026c433554913835924414826521a1219f51"
+  }
+}
