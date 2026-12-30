@@ -16,7 +16,7 @@ function fixture() {
   const manifest = emptyManifest('staging'), peer = emptyManifest('production');
   for (const state of [manifest, peer]) {
     state.ownership.workerCreated = true; state.database.id = state.environment === 'staging' ? '11111111-1111-4111-8111-111111111111' : '22222222-2222-4222-8222-222222222222';
-    state.queue.id = state.environment + '-queue-id';
+    state.queue.id = (state.environment === 'staging' ? 'b' : 'c').repeat(32);
   }
   const bindings = [
     { name: 'ENVIRONMENT', type: 'plain_text', text: manifest.environment },
@@ -73,7 +73,7 @@ function fixture() {
       return { result: structuredClone(logged) };
     },
   };
-  const run = () => captureUsage({ api, accountId: 'a'.repeat(32), manifest, peer, now: () => clock });
+  const run = (overrides = {}) => captureUsage({ api, accountId: 'a'.repeat(32), manifest, peer, now: () => clock, ...overrides });
   return { run, api, manifest, peer, bindings, queue, databaseRows, envelope, insights, logged, breakdown, calls, advance: n => { clock += n; } };
 }
 
@@ -237,4 +237,51 @@ test('CLI needs explicit target and output; private output is importer-compatibl
   await assert.rejects(outputPath(link));
   await chmod(dir, 0o755); await assert.rejects(outputPath(join(dir, 'new.json')));
   await assert.rejects(outputPath('./private-usage.json'));
+});
+
+test('opt-in Queue estimates preserve the current usage schema, unknown Worker/CPU counters and explicit stop threshold', async () => {
+  const f=fixture(); let requests=0;
+  const fetcher=async (url, opts)=>{
+    requests++; assert.equal(url,'https://api.cloudflare.com/client/v4/graphql');
+    assert.equal(opts.method,'POST');
+    const vars=JSON.parse(opts.body).variables;
+    assert.equal(vars.queueId,f.manifest.queue.id);
+    return Response.json({errors:null,data:{viewer:{accounts:[{
+      owned:[{dimensions:{datetimeMinute:bin,queueId:f.manifest.queue.id},sum:{billableOperations:7501.5}}],
+      accountTotals:[{dimensions:{datetimeMinute:bin},sum:{billableOperations:7600}}],
+    }]}}});
+  };
+  const previous=await f.run();
+  assert.equal(previous.metrics.queueOperations.reason,'not_collected'); assert.equal(requests,0);
+  const result=await f.run({queueAnalytics:{token:'synthetic',fetcher}});
+  assert.equal(requests,1); assert.equal(result.metrics.queueOperations.value,7501.5);
+  assert.equal(result.metrics.accountQueueOperations.value,7600);
+  assert.equal(result.metrics.queueOperations.quality,'estimated'); assert.equal(result.metrics.accountQueueOperations.coverage,'partial');
+  assert.equal(result.metrics.queueOperations.windowStart,START);
+  for(const k of ['dynamicRequests','accountDynamicRequests','cpuLimitTerminations'])
+    assert.equal(result.metrics[k].value,null);
+  assert.ok(assessUsage(result,undefined,NOW).some(a=>a.code==='queue_usage_stop'));
+  assert.deepEqual(parseUsageObservation(result,NOW),result);
+  const denied=await f.run({queueAnalytics:{token:'synthetic',fetcher:async()=>new Response('private',{status:403})}});
+  assert.equal(denied.metrics.queueOperations.reason,'permission_denied');
+  assert.equal(denied.metrics.databaseBytes.value,previous.metrics.databaseBytes.value);
+});
+test('only the optional flag enables Queue analytics and cannot supply a host, token, query or second flag',()=>{
+  const args=['capture','--environment','staging','--out','report'];
+  assert.equal(parseArguments([...args,'--queue-analytics'])['--queue-analytics'],true);
+  for(const suffix of [['--queue-analytics','--queue-analytics'],['--queue-query','arbitrary'],['--token','arbitrary'],['--host','arbitrary']])
+    assert.throws(()=>parseArguments([...args,...suffix]));
+});
+
+test('even a successful optional GraphQL query is discarded if the verified Queue identity changes during capture',async()=>{
+  const f=fixture(); let calls=0;
+  const fetcher=async()=>{
+    calls++; f.queue.queue_id='replacement-queue-id';
+    return Response.json({errors:null,data:{viewer:{accounts:[{
+      owned:[{dimensions:{datetimeMinute:bin,queueId:f.manifest.queue.id},sum:{billableOperations:7500}}],
+      accountTotals:[{dimensions:{datetimeMinute:bin},sum:{billableOperations:7600}}],
+    }]}}});
+  };
+  await assert.rejects(f.run({queueAnalytics:{token:'synthetic',fetcher}}),/capture_queue_identity_mismatch/);
+  assert.equal(calls,1);
 });
