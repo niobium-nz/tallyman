@@ -1,3 +1,4 @@
+import { ownedConsumer, comparableConsumer } from '../infra/queue-consumer.mjs';
 // Owned staging Queue metadata only. Delivery pause does not establish quiescence.
 import { join, resolve } from 'node:path';
 import { lstat } from 'node:fs/promises';
@@ -13,7 +14,6 @@ import { gateError, privatePath, writePrivateJSON } from './private-files.mjs';
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const check = (value, code) => { if (!value) gateError(code); };
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
-const identifier = value => typeof value === 'string' && /^[A-Za-z0-9-]{8,128}$/.test(value);
 const SETTINGS = Object.freeze({ batch_size: 1, max_concurrency: 2, max_retries: 3, max_wait_time_ms: 1000, retry_delay: 60 });
 function canonical(value, depth = 0) {
   check(depth <= 12, 'fixture_queue_invalid_metadata');
@@ -39,9 +39,7 @@ function ownedState(state, accountId) {
   return owned;
 }
 function validateConsumer(consumer, state) {
-  check(object(consumer) && consumer.type === 'worker' && consumer.script_name === state.workerName &&
-    identifier(consumer.consumer_id) && (consumer.queue_name === undefined || consumer.queue_name === state.queue.name) &&
-    (consumer.dead_letter_queue === undefined || consumer.dead_letter_queue === '') && object(consumer.settings) &&
+  check(ownedConsumer(consumer, state) && object(consumer.settings) &&
     Object.entries(SETTINGS).every(([key, value]) => consumer.settings[key] === value), 'fixture_queue_consumer_mismatch');
 }
 
@@ -67,7 +65,7 @@ export async function inspectFixtureQueue({ api, accountId, state, deliveryPause
   if (queue.consumers !== undefined) {
     check(Array.isArray(queue.consumers) && queue.consumers.length === 1, 'fixture_queue_consumer_mismatch');
     validateConsumer(queue.consumers[0], owned);
-    check(same(configuration(queue.consumers[0]), configuration(consumers[0])), 'fixture_queue_consumer_inventory_changed');
+    check(same(comparableConsumer(queue.consumers[0], owned), comparableConsumer(consumers[0], owned)), 'fixture_queue_consumer_inventory_changed');
     queueConfig.consumers = queue.consumers.map(configuration);
   }
   const stableConfig = canonical({ schemaVersion: 1,

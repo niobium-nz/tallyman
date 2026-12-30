@@ -205,3 +205,21 @@ test('only explicit staging pause apply arguments are accepted; no resume CLI', 
     assert.throws(() => argumentsFor(invalid));
   }
 });
+
+test('verify equivalent consumer views without discarding raw snapshot or foreign fields', async () => {
+  const s = setup(), row = s.remote.consumers[0];
+  row.queue_id = s.state.queue.id; row.queue_name = s.state.queue.name;
+  const embedded = { ...structuredClone(row), script: s.state.workerName };
+  delete embedded.script_name; delete embedded.queue_id; delete embedded.queue_name; delete embedded.dead_letter_queue;
+  s.remote.queue.consumers = [embedded];
+  const snap = await inspectFixtureQueue(s.options);
+  assert.equal(snap.stableConfig.consumers[0].queue_id, s.state.queue.id);
+  assert.equal(snap.stableConfig.queue.consumers[0].script, s.state.workerName);
+  embedded.script_name = 'foreign-worker';
+  await assert.rejects(inspectFixtureQueue(s.options), { code: 'fixture_queue_consumer_mismatch' }); delete embedded.script_name;
+  embedded.queue_id = 'foreign-queue';
+  await assert.rejects(inspectFixtureQueue(s.options), { code: 'fixture_queue_consumer_mismatch' }); delete embedded.queue_id;
+  embedded.unknown_policy = 'different';
+  await assert.rejects(inspectFixtureQueue(s.options), { code: 'fixture_queue_consumer_inventory_changed' });
+  assert.equal(s.remote.patches.length, 0);
+});
