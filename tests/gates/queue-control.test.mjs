@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, readFile, lstat, chmod, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
+import { createInitialQueuePauseJournal } from '../../scripts/gates/initial-pause-journal.mjs';
+import { fictionalVerifiedProof } from './fictional-verified-proof.mjs';
 import { manifest } from '../release/helpers.mjs';
 import { inspectFixtureQueue, setFixtureQueueDelivery, pauseFixtureQueue, argumentsFor } from '../../scripts/gates/queue-control.mjs';
 
@@ -69,7 +72,10 @@ async function cliSetup(t) {
   for (const state of [s.state, manifest('production')]) await writeFile(join(manifestDir, `${state.environment}.json`), JSON.stringify(state));
   const outputDir = join(directory, 'private');
   return { ...s, directory, cli: { outputDir, manifestDir, api: s.api, env: { CLOUDFLARE_ACCOUNT_ID: s.accountId,
-    CLOUDFLARE_API_TOKEN: 'synthetic-token', TALLYMAN_ACCESS_EMAILS: 'synthetic@example.com' } } };
+    CLOUDFLARE_API_TOKEN: 'synthetic-token', TALLYMAN_ACCESS_EMAILS: 'synthetic@example.com',
+    GITHUB_ACTIONS:'true',GITHUB_REPOSITORY:'niobium-nz/tallyman',GITHUB_REF:'refs/heads/main',
+    GITHUB_EVENT_NAME:'workflow_dispatch',GITHUB_WORKFLOW_REF:'niobium-nz/tallyman/.github/workflows/initial-pause.yml@refs/heads/main',
+    GITHUB_JOB:'initial-pause',GITHUB_SHA:'a'.repeat(40),GITHUB_RUN_ID:'1',GITHUB_RUN_ATTEMPT:'1' } } };
 }
 
 test('pause and resume preserve all configuration, writing intent before exactly one PATCH each', async () => {
@@ -241,8 +247,39 @@ test('unknown delivery pause is allowed only in an explicit observational Queue 
   await assert.rejects(inspectFixtureQueue({...s.options,allowUnknownPause:true}));
 });
 
+const fixtureVerifiedProof=await fictionalVerifiedProof({repositoryId:11,ownerId:12,sourceCommit:'a'.repeat(40)});
+function fictionalInitialJournal(s, options = {}) {
+  const ROOT='https://api.github.com/repos/niobium-nz/tallyman.evidence';
+  const saved=s.remote.evidence??=new Map();
+  const evidenceIdentity={repositoryId:11,ownerId:12};
+  const repo={id:11,name:'tallyman.evidence',full_name:'niobium-nz/tallyman.evidence',owner:{login:'niobium-nz',type:'User',id:12},
+    private:true,visibility:'private',fork:false,archived:false,disabled:false,default_branch:'main'};
+  const metadata=(path,bytes)=>({type:'file',path,name:path.split('/').at(-1),size:bytes.length,
+    sha:createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex')});
+  const fetcher=async(url,opts)=>{
+    assert.ok(url===ROOT || url.startsWith(ROOT+'/contents/gate-evidence/v1/cohort-'));
+    assert.equal(opts.headers.Authorization,'Bearer fictional'); assert.equal(opts.redirect,'error');
+    if(url===ROOT)return Response.json(repo);
+    const [path,ref]=url.slice((ROOT+'/contents/').length).split('?ref=');
+    if(opts.method==='PUT'){
+      if(options.failIntent && path.endsWith('/intent.json'))return new Response(null,{status:502});
+      if(options.failResult && path.endsWith('/result.json'))return new Response(null,{status:502});
+      if(saved.has(path))return new Response(null,{status:422});
+      const body=JSON.parse(opts.body);assert.equal(Object.hasOwn(body,'sha'),false);
+      const bytes=Buffer.from(body.content,'base64'),commit=(saved.size+1).toString(16).padStart(40,'0');
+      saved.set(path,{bytes,commit});
+      return Response.json({content:metadata(path,bytes),commit:{sha:commit}},{status:201});
+    }
+    const current=saved.get(path);
+    if(!current || !['main',current.commit].includes(ref))return new Response(null,{status:404});
+    return Response.json({...metadata(path,current.bytes),encoding:'base64',content:current.bytes.toString('base64')});
+  };
+  return createInitialQueuePauseJournal({state:s.state,accountId:s.accountId,
+    source:{commit:'a'.repeat(40),runId:'1',runAttempt:'1',artifactDigest:'b'.repeat(64),versionId:s.remote.version},
+    verifiedProof:fixtureVerifiedProof,token:'fictional',fetcher,verifyBeforeEffect:options.verifyBeforeEffect??(async()=>{})});
+}
 test('explicit staging pause initializes only omitted metadata, records null and requires independently verified true', async t => {
-  const s = await cliSetup(t); delete s.remote.queue.settings.delivery_paused;
+  const s = await cliSetup(t); delete s.remote.queue.settings.delivery_paused; s.cli.initialJournal = fictionalInitialJournal(s);
   const initial = await inspectFixtureQueue({ ...s.options, allowUnknownPause: true });
   assert.equal(initial.currentPaused, null);
   s.remote.beforePatch = async () => {
@@ -276,12 +313,12 @@ for (const value of [null, 'false', 0, undefined]) test(`initial pause refuses e
 });
 for (const field of ['enabled_businesses','schedules','unfinished_jobs','unfinished_scans','unreviewed_recovery','production_enabled'])
   test(`initial pause refuses non-idle ${field}`, async t => {
-    const s = await cliSetup(t); delete s.remote.queue.settings.delivery_paused; s.remote.idle[0][field] = 1;
+    const s = await cliSetup(t); delete s.remote.queue.settings.delivery_paused; s.cli.initialJournal = fictionalInitialJournal(s); s.remote.idle[0][field] = 1;
     await assert.rejects(pauseFixtureQueue(s.cli), { code: 'fixture_queue_initial_pause_not_idle' });
     assert.equal(s.remote.patches.length, 0);
   });
 for (const changed of [true,false]) test(`initial pause refuses explicit ${changed} after private intent`, async t => {
-  const s = await cliSetup(t); delete s.remote.queue.settings.delivery_paused;
+  const s = await cliSetup(t); delete s.remote.queue.settings.delivery_paused; s.cli.initialJournal = fictionalInitialJournal(s);
   let count=0;
   s.remote.onRead = path => { if(path===s.path && ++count===3) s.remote.queue.settings.delivery_paused=changed; };
   await assert.rejects(pauseFixtureQueue(s.cli), { code: 'fixture_queue_pause_mismatch' });
@@ -289,7 +326,7 @@ for (const changed of [true,false]) test(`initial pause refuses explicit ${chang
   assert.equal(JSON.parse(await readFile(join(s.cli.outputDir,'intent.json'),'utf8')).beforePaused,null);
 });
 for (const failure of ['omitted','false','configuration','ambiguous','idle','worker']) test(`initial pause ${failure} readback never reports or retries success`, async t => {
-  const s = await cliSetup(t); delete s.remote.queue.settings.delivery_paused;
+  const s = await cliSetup(t); delete s.remote.queue.settings.delivery_paused; s.cli.initialJournal = fictionalInitialJournal(s);
   if (failure==='ambiguous') s.remote.ambiguous=true;
   s.remote.afterPatch=()=>{
     if(failure==='omitted') delete s.remote.queue.settings.delivery_paused;
@@ -308,7 +345,7 @@ for (const failure of ['omitted','false','configuration','ambiguous','idle','wor
 });
 test('omitted pause cannot start without private output or with unsafe Worker prelude', async t => {
   for (const failure of ['public','enabled','recovery','cron']) {
-    const s=await cliSetup(t); delete s.remote.queue.settings.delivery_paused;
+    const s=await cliSetup(t); delete s.remote.queue.settings.delivery_paused; s.cli.initialJournal = fictionalInitialJournal(s);
     if(failure==='public') await mkdir(s.cli.outputDir,{mode:0o755});
     if(failure==='enabled') s.remote.bindings.find(b=>b.name==='SCANS_ENABLED').text='true';
     if(failure==='recovery') s.remote.controls[0].active=1;
@@ -319,11 +356,87 @@ test('omitted pause cannot start without private output or with unsafe Worker pr
   }
 });
 test('omitted pause fails if exclusive result cannot be persisted, never overwrites or replays', async t => {
-  const s=await cliSetup(t);delete s.remote.queue.settings.delivery_paused;
+  const s=await cliSetup(t);delete s.remote.queue.settings.delivery_paused; s.cli.initialJournal = fictionalInitialJournal(s);
   s.remote.afterPatch=async()=>writeFile(join(s.cli.outputDir,'result.json'),'fiction-existing',{flag:'wx',mode:0o600});
   await assert.rejects(pauseFixtureQueue(s.cli),{code:'EEXIST'});
   assert.equal(await readFile(join(s.cli.outputDir,'result.json'),'utf8'),'fiction-existing');
   assert.equal(JSON.parse(await readFile(join(s.cli.outputDir,'intent.json'),'utf8')).beforePaused,null);
   await assert.rejects(pauseFixtureQueue(s.cli),{code:'fixture_queue_output_exists'});
   assert.equal(s.remote.patches.length,1);
+});
+
+test('actual durable journal write/readback and hook complete before sole PATCH, result retained', async t => {
+  const s=await cliSetup(t); delete s.remote.queue.settings.delivery_paused;
+  let checked=false;
+  s.cli.initialJournal=fictionalInitialJournal(s,{verifyBeforeEffect:async ({intentReceipt})=>{
+    assert.equal(s.remote.evidence.size,1);assert.ok(intentReceipt.commit);checked=true;
+  }});
+  s.remote.beforePatch=()=>{
+    assert.equal(checked,true);assert.equal(s.remote.evidence.size,1);
+    assert.equal(JSON.parse([...s.remote.evidence.values()][0].bytes).record.beforePaused,null);
+  };
+  assert.deepEqual(await pauseFixtureQueue(s.cli),{paused:true,quiescenceVerified:false});
+  assert.equal(s.remote.evidence.size,2);assert.equal(s.remote.patches.length,1);
+});
+test('initial durable intent failure stops before any PATCH', async t => {
+  const s=await cliSetup(t);delete s.remote.queue.settings.delivery_paused;
+  s.cli.initialJournal=fictionalInitialJournal(s,{failIntent:true});
+  await assert.rejects(pauseFixtureQueue(s.cli)); assert.equal(s.remote.patches.length,0);
+  assert.equal(JSON.parse(await readFile(join(s.cli.outputDir,'intent.json'),'utf8')).state,'intent');
+});
+test('durable result failure after one PATCH never writes local success or retries', async t => {
+  const s=await cliSetup(t);delete s.remote.queue.settings.delivery_paused;
+  s.cli.initialJournal=fictionalInitialJournal(s,{failResult:true});
+  await assert.rejects(pauseFixtureQueue(s.cli));assert.equal(s.remote.patches.length,1);
+  await assert.rejects(readFile(join(s.cli.outputDir,'result.json')),{code:'ENOENT'});
+  assert.equal(JSON.parse(await readFile(join(s.cli.outputDir,'intent.json'),'utf8')).state,'intent');
+});
+test('durable initializer cannot select known delivery or generic pause', async t => {
+  const s=await cliSetup(t);s.cli.initialJournal=fictionalInitialJournal(s);
+  await assert.rejects(pauseFixtureQueue(s.cli),{code:'fixture_queue_initial_journal_invalid'});
+  assert.equal(s.remote.patches.length,0);
+});
+test('fake or wrapped journal cannot authorize omitted state; real journal methods are frozen', async t=>{
+  const s=await cliSetup(t);delete s.remote.queue.settings.delivery_paused;
+  const real=fictionalInitialJournal(s);
+  assert.throws(()=>{real.recordIntent=async()=>{};},TypeError);
+  for(const journal of [{recordIntent:async()=>{},recordResult:async()=>{}},{...real},new Proxy(real,{})]){
+    s.cli.initialJournal=journal;
+    await assert.rejects(pauseFixtureQueue(s.cli),{code:'fixture_queue_initial_journal_required'});
+  }
+  assert.equal(s.remote.patches.length,0);
+  assert.equal(s.remote.evidence.size,0);
+});
+test('omitted metadata remains blocked without a durable initial journal', async t => {
+  const s=await cliSetup(t); delete s.remote.queue.settings.delivery_paused;
+  await assert.rejects(pauseFixtureQueue(s.cli),{code:'fixture_queue_initial_journal_required'});
+  assert.equal(s.remote.patches.length,0);
+  await assert.rejects(lstat(join(s.cli.outputDir,'intent.json')),{code:'ENOENT'});
+});
+test('fixed remote intent blocks omitted-state replay from a different directory after ambiguous effect',async t=>{
+  const s=await cliSetup(t);delete s.remote.queue.settings.delivery_paused;
+  s.remote.ambiguous=true;s.cli.initialJournal=fictionalInitialJournal(s);
+  await assert.rejects(pauseFixtureQueue(s.cli));
+  assert.equal(s.remote.patches.length,1);assert.equal(s.remote.evidence.size,1);
+  // A second report may still omit the boolean; that does not erase the intent.
+  delete s.remote.queue.settings.delivery_paused;s.remote.ambiguous=false;
+  s.cli.outputDir=join(s.directory,'different-private');s.cli.initialJournal=fictionalInitialJournal(s);
+  await assert.rejects(pauseFixtureQueue(s.cli),{code:'evidence_already_exists'});
+  assert.equal(s.remote.patches.length,1);assert.equal(s.remote.evidence.size,1);
+});
+test('trusted pre-effect hook refusal retains durable intent and blocks queue write',async t=>{
+  const s=await cliSetup(t);delete s.remote.queue.settings.delivery_paused;
+  s.cli.initialJournal=fictionalInitialJournal(s,{verifyBeforeEffect:async()=>{throw new Error('fictional head drift');}});
+  await assert.rejects(pauseFixtureQueue(s.cli),/fictional head drift/);
+  assert.equal(s.remote.patches.length,0);assert.equal(s.remote.evidence.size,1);
+});
+
+test('a real journal cannot authorize wrong or stale protected source context',async t=>{
+  for(const mutation of [{GITHUB_RUN_ATTEMPT:'2'},{GITHUB_SHA:'c'.repeat(40)},
+    {GITHUB_EVENT_NAME:'schedule'},{GITHUB_JOB:'other'}]){
+    const s=await cliSetup(t);delete s.remote.queue.settings.delivery_paused;
+    s.cli.initialJournal=fictionalInitialJournal(s);Object.assign(s.cli.env,mutation);
+    await assert.rejects(pauseFixtureQueue(s.cli));
+    assert.equal(s.remote.patches.length,0);assert.equal(s.remote.evidence.size,0);
+  }
 });

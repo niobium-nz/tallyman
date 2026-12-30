@@ -2,12 +2,17 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { emptyManifest } from '../../scripts/infra/reconcile.mjs';
 import { expectedSchema } from '../../scripts/gates/restore-artifact.mjs';
-import { readiness,main } from '../../scripts/gates/readiness.mjs';
+import { readiness,initialPauseReadiness,main } from '../../scripts/gates/readiness.mjs';
 import { fileURLToPath } from 'node:url';
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
+import { runInitialPause } from '../../scripts/gates/initial-pause-runner.mjs';
 const ROOT=fileURLToPath(new URL('../..',import.meta.url));
 const NOW=Date.parse('2026-12-30T06:00:00Z')/1000, START=NOW-21600;
 const COMMIT='a'.repeat(40), ACCOUNT='a'.repeat(32), TOKEN='synthetic-cloud-token', GH='synthetic-github-token';
-const VERSION='synthetic-private-version-id', RID='123456', ATTEMPT='1';
+const VERSION='00000000-0000-4000-8000-000000000001', RID='123456', ATTEMPT='1';
 const OWNER='private-owner@example.test', CLIENT='private-client-id', SECRET='private-client-secret';
 const env={
   GITHUB_ACTIONS:'true',GITHUB_REPOSITORY:'niobium-nz/tallyman',GITHUB_REF:'refs/heads/main',
@@ -46,13 +51,14 @@ async function fixture() {
   const rows={schema,migrations:migrations.map(name=>({name})),controls:[controls],releaseId:'release-'+RID+'-'+ATTEMPT+'-staging'};
   const status={service:'paused',scansEnabled:false,applicationVersion:COMMIT,schemaVersion:'3',
     checkedAt:new Date(NOW*1000).toISOString(),unknownJobs:0,unfinishedScans:0,staleBusinesses:0,privateField:'private-body-ignored'};
-  const gh={ main:{name:'main',commit:{sha:COMMIT}},environment:{name:'staging',deployment_branch_policy:{custom_branch_policies:true}},
+  const gh={ main:{name:'main',commit:{sha:COMMIT}},environment:{name:'staging',deployment_branch_policy:{custom_branch_policies:true,protected_branches:false}},
     branches:{total_count:1,branch_policies:[{name:'main',type:'branch'}]},
     workflow:{id:17,name:'Release',path:'.github/workflows/release.yml',state:'active'},
     run:{id:Number(RID),run_attempt:Number(ATTEMPT),workflow_id:17,name:'Release',path:'.github/workflows/release.yml',
       status:'completed',conclusion:'success',head_branch:'main',head_sha:COMMIT,event:'push',
-      repository:{full_name:'niobium-nz/tallyman'},head_repository:{full_name:'niobium-nz/tallyman'}},
-    artifacts:{total_count:3,artifacts:['release','staging','production'].map((k,i)=>({id:i+10,name:`tallyman-${k}-${COMMIT}-1`,expired:false}))}};
+      repository:{id:71,full_name:'niobium-nz/tallyman'},head_repository:{id:71,full_name:'niobium-nz/tallyman'}},
+    jobs:{total_count:3,jobs:['build','staging','production'].map((name,index)=>({id:index+10,name,run_id:Number(RID),run_attempt:Number(ATTEMPT),head_sha:COMMIT,status:'completed',conclusion:'success'}))},
+    artifacts:{total_count:3,artifacts:['release','staging','production'].map((k,i)=>({id:i+10,name:`tallyman-${k}-${COMMIT}-1`,expired:false,workflow_run:{id:Number(RID),repository_id:71,head_repository_id:71,head_branch:'main',head_sha:COMMIT}}))}};
   const calls=[];let version=VERSION;
   const api={
     write(){assert.fail('readiness must never call write');},
@@ -111,6 +117,7 @@ async function fixture() {
     if(url.includes('deployment-branch-policies'))return Response.json(gh.branches);
     if(url.endsWith('actions/workflows/release.yml'))return Response.json(gh.workflow);
     if(url.endsWith('actions/runs/'+RID))return Response.json(gh.run);
+    if(url.includes('actions/runs/'+RID+'/attempts/'+ATTEMPT+'/jobs?'))return Response.json(gh.jobs);
     if(url.includes('actions/runs/'+RID+'/artifacts?'))return Response.json(gh.artifacts);
     assert.fail('unexpected GitHub request');
   };
@@ -125,7 +132,10 @@ async function fixture() {
   };
   const run=(overrides={})=>readiness({env,api,ghFetch,statusFetch,analyticsFetch,now:()=>NOW,
     load:async()=>({state,peer}),...overrides});
-  return {run,api,state,peer,bindings,queue,controls,record,rows,status,gh,calls,setVersion:v=>{version=v;}};
+  const initialEnv={...env,GITHUB_WORKFLOW_REF:'niobium-nz/tallyman/.github/workflows/initial-pause.yml@refs/heads/main',GITHUB_JOB:'initial-pause'};
+  const initial=(overrides={})=>initialPauseReadiness({env:initialEnv,api,ghFetch,statusFetch,now:()=>NOW,
+    load:async()=>({state,peer}),...overrides});
+  return {run,initial,initialEnv,api,ghFetch,statusFetch,state,peer,bindings,queue,controls,record,rows,status,gh,calls,setVersion:v=>{version=v;}};
 }
 
 test('readiness verifies actual paused release, migration/index inventory and authenticated status; no activation/evidence claim',async()=>{
@@ -215,4 +225,174 @@ test('workflow is fixed, main-only, serialized and does not expose secrets or ev
   assert.doesNotMatch(yaml,/pull_request:|push:|schedule:|inputs:|environment: production|DATAFORSEO|upload-artifact|download-artifact|npm ci/);
   assert.ok(yaml.indexOf('node scripts/release/protection.mjs')<yaml.indexOf('secrets.CLOUDFLARE_API_TOKEN'));
   assert.match(yaml,/run: node scripts\/gates\/readiness.mjs readiness/);
+});
+
+test('private initial readiness returns exact source and omitted Queue only under dedicated context, no analytics or public leakage',async()=>{
+  const f=await fixture();const snapshot=await f.initial();
+  assert.deepEqual(snapshot.source,{commit:COMMIT,runId:RID,runAttempt:ATTEMPT,artifactDigest:f.record.artifactDigest,versionId:VERSION});
+  assert.equal(snapshot.queue.target.queueId,f.state.queue.id);
+  assert.equal(f.calls.filter(c=>c[0]==='ANALYTICS').length,0);
+  assert.equal(f.calls.filter(c=>c[0]==='GITHUB'&&c[1].includes('/jobs?')).length,1);
+  await assert.rejects(f.initial({env}));
+  assert.doesNotMatch(JSON.stringify(await f.run()),new RegExp(f.record.artifactDigest));
+});
+test('initial readiness refuses known pause, unknown work/recovery, incomplete jobs and actual health alerts',async()=>{
+  for(const mutation of [
+    f=>{f.queue.settings.delivery_paused=false;},f=>{f.queue.settings.delivery_paused=true;},
+    f=>{f.controls.unknown_jobs=1;},f=>{f.controls.unreviewed_recovery_jobs=1;},
+    f=>{f.gh.jobs.jobs[2].conclusion='skipped';},f=>{f.gh.jobs.jobs[2].run_id=999;},
+    f=>{f.gh.jobs.jobs[2].head_sha='b'.repeat(40);},f=>{f.gh.jobs.jobs[2].run_attempt=2;},
+    f=>{f.gh.jobs.jobs[2].id=f.gh.jobs.jobs[0].id;},f=>{f.gh.artifacts.artifacts[0].workflow_run.id=999;},
+    f=>{f.gh.artifacts.artifacts[0].workflow_run.head_sha='b'.repeat(40);},f=>{f.status.staleBusinesses=1;},
+  ]){
+    const f=await fixture();mutation(f);await assert.rejects(f.initial());
+  }
+});
+
+// The end-to-end runner exercises real proof and journal constructors using
+// only synthetic Cloudflare and GitHub metadata/Contents adapters.
+async function runnerFixture(t) {
+  const f=await fixture(), dir=await mkdtemp(join(tmpdir(),'tallyman-pause-runner-fixture-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  for(const state of [f.state,f.peer])await writeFile(join(dir,state.environment+'.json'),JSON.stringify(state));
+  const pin={schemaVersion:1,repositoryId:17,ownerId:21,runId:'777',runAttempt:1,headSha:'e'.repeat(40),creationCommit:'f'.repeat(40),
+    blobSha:'6d7e17e121837643c4cfa9073dbe7c5cf2881e3c',sha256:'d0122ba06bbac876086812e3c99e5ba8272750111944fecf1d9f6bcdfa81334f',size:60};
+  const historical={
+    '.github/workflows/evidence-proof.yml':'42311aa68a8ee96947f61931325b4ce8ed0b94f1',
+    'scripts/gates/evidence-proof.mjs':'b283fac236d2b291996cc7df2605648d69b06fa2',
+    'scripts/gates/private-files.mjs':'f412b4552488a90b6f307d1a87b716bfac97e74c',
+    'scripts/release/common.mjs':'981182fa0490bd03eb6b7c900af9e6b8ed186fe4',
+    'scripts/gates/evidence-store.mjs':'704d7d28587cc0e8cc1536c4d5160a25319caef6',
+    'scripts/release/protection.mjs':'a80e5e449a9bdf6104f15dee3fce962e095d27b2',
+  };
+  const timestamp=new Date(NOW*1000-60000).toISOString(),
+    proofWorkflow={id:31,path:'.github/workflows/evidence-proof.yml',name:'Private evidence storage proof',state:'active'},
+    proofRun={id:777,workflow_id:31,path:proofWorkflow.path,event:'workflow_dispatch',status:'completed',conclusion:'success',
+      head_branch:'main',run_attempt:1,repository:{full_name:'niobium-nz/tallyman'},head_repository:{full_name:'niobium-nz/tallyman'},
+      head_sha:pin.headSha,updated_at:timestamp},
+    proofJobs={total_count:1,jobs:[{name:'evidence-proof',run_id:777,run_attempt:1,head_sha:pin.headSha,head_branch:'main',
+      status:'completed',conclusion:'success',completed_at:timestamp,steps:[{name:'Prove private evidence write and readback',status:'completed',conclusion:'success'}]}]};
+  const env={...f.initialEnv,TALLYMAN_GATE_EVIDENCE_TOKEN:'fiction-evidence',TALLYMAN_GATE_EVIDENCE_PROOF_PIN:JSON.stringify(pin)};
+  const root='https://api.github.com/repos/niobium-nz/tallyman.evidence';
+  const proofPath='gate-evidence/v1/proof-777/fictional-storage-proof.json', evidence=new Map([
+    [proofPath,{bytes:Buffer.from('{"schemaVersion":1,"fictional":true,"proof":"storage-only"}\n'),commit:pin.creationCommit}],
+  ]);
+  const evidenceRepo={id:17,name:'tallyman.evidence',full_name:'niobium-nz/tallyman.evidence',owner:{login:'niobium-nz',type:'User',id:21},
+    private:true,visibility:'private',fork:false,archived:false,disabled:false,default_branch:'main'};
+  const metadata=(path,bytes)=>({type:'file',path,name:path.split('/').at(-1),size:bytes.length,sha:createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex')});
+  const calls={patches:0,repoWrites:0,proofReads:0};
+  const evidenceFetch=async(url,opts)=>{
+    assert.equal(opts.headers.Authorization,'Bearer fiction-evidence');assert.equal(opts.redirect,'error');
+    if(url===root)return Response.json(evidenceRepo);
+    assert.ok(url.startsWith(root+'/contents/gate-evidence/v1/'));
+    const [path,ref]=url.slice((root+'/contents/').length).split('?ref=');
+    if(opts.method==='PUT'){
+      calls.repoWrites++;
+      if(evidence.has(path))return new Response(null,{status:422});
+      const body=JSON.parse(opts.body);assert.equal(Object.hasOwn(body,'sha'),false);
+      const bytes=Buffer.from(body.content,'base64'),commit=(evidence.size+1).toString(16).padStart(40,'0');
+      evidence.set(path,{bytes,commit});
+      return Response.json({content:metadata(path,bytes),commit:{sha:commit}},{status:201});
+    }
+    if(path===proofPath)calls.proofReads++;
+    const current=evidence.get(path);
+    if(!current||!['main',current.commit].includes(ref))return new Response(null,{status:404});
+    return Response.json({...metadata(path,current.bytes),encoding:'base64',content:current.bytes.toString('base64')});
+  };
+  const ghFetch=async(url,opts)=>{
+    assert.equal(opts.headers.Authorization,'Bearer '+GH);
+    if(url.endsWith('/actions/workflows/evidence-proof.yml'))return Response.json(proofWorkflow);
+    if(url.endsWith('/actions/runs/777'))return Response.json(proofRun);
+    if(url.endsWith('/actions/runs/777/attempts/1/jobs?per_page=100'))return Response.json(proofJobs);
+    if(url.includes('/contents/')){
+      const [path,ref]=url.split('/contents/')[1].split('?ref=');
+      assert.equal(ref,pin.headSha);assert.ok(historical[path]);
+      return Response.json({type:'file',path,sha:historical[path]});
+    }
+    return f.ghFetch(url,opts);
+  };
+  const get=f.api.get;
+  f.api.get=async path=>{
+    if(path.endsWith('/versions?per_page=1'))return {items:[{id:VERSION}]};
+    if(path.endsWith('/deployments?per_page=1'))return {deployments:[{versions:[{version_id:VERSION,percentage:100}]}]};
+    if(path.endsWith('/versions/'+VERSION))return {id:VERSION,resources:{bindings:structuredClone(f.bindings)}};
+    return get(path);
+  };
+  f.api.write=async(method,path,body)=>{
+    if(method==='POST'){
+      assert.equal(path,'/accounts/'+ACCOUNT+'/d1/database/'+f.state.database.id+'/query');
+      assert.match(body.sql,/^SELECT\s/);
+      if(body.sql.includes('AS unfinished_jobs'))return [{success:true,results:[{enabled_businesses:0,schedules:0,
+        unfinished_jobs:0,unfinished_scans:0,unreviewed_recovery:0,production_enabled:0}]}];
+      assert.match(body.sql,/SELECT o.scans_paused,r.active/);
+      return [{success:true,results:[{scans_paused:1,active:0}]}];
+    }
+    assert.equal(method,'PATCH');assert.equal(path,'/accounts/'+ACCOUNT+'/queues/'+f.state.queue.id);
+    assert.deepEqual(body,{settings:{delivery_paused:true}});
+    assert.equal([...evidence.keys()].filter(key=>key.endsWith('/initial-queue-pause/intent.json')).length,1);
+    assert.ok(calls.proofReads>=4);
+    calls.patches++;f.queue.settings.delivery_paused=true;return {};
+  };
+  const run=(overrides={})=>runInitialPause({env,api:f.api,ghFetch,evidenceFetch,statusFetch:f.statusFetch,now:()=>NOW*1000,
+    manifestDir:dir,...overrides});
+  return {...f,run,env,evidence,evidenceFetch,calls,proofRepo:evidenceRepo,proofPath,proofRun};
+}
+test('fixed runner verifies actual pinned proof and exact original release, one restrictive PATCH and durable result, generic output',async t=>{
+  const f=await runnerFixture(t);
+  const result=await f.run();
+  assert.deepEqual(result,{ok:true,operation:'initial_staging_queue_pause',queueDelivery:'paused',durableEvidence:'verified',
+    quiescence:'not_evaluated',headroom:'not_qualified',activationReady:false,deployedAcceptance:'not_evaluated'});
+  assert.equal(f.calls.patches,1);assert.equal(f.calls.repoWrites,2);assert.equal(f.evidence.size,3);
+  const records=[...f.evidence.values()].slice(1).map(item=>JSON.parse(item.bytes));
+  assert.equal(records[0].record.beforePaused,null);assert.equal(records[1].record.currentPaused,true);
+  assert.equal(records[0].record.quiescenceVerified,false);assert.equal(records[1].record.quiescenceVerified,false);
+  assert.doesNotMatch(JSON.stringify(result),/fiction|a{40}|b{32}|00000000/);
+});
+test('fixed runner refuses invalid proof, foreign repo and actual readiness drift before a Queue effect',async t=>{
+  for(const mutation of [
+    f=>{f.env.TALLYMAN_GATE_EVIDENCE_PROOF_PIN='invalid';},
+    f=>{f.proofRepo.id++;},f=>{f.proofRun.conclusion='failure';},
+    f=>{f.controls.unknown_jobs=1;},f=>{f.status.staleBusinesses=1;},
+    f=>{f.queue.settings.delivery_paused=false;},f=>{f.gh.jobs.jobs[2].conclusion='skipped';},
+  ]){
+    const f=await runnerFixture(t);mutation(f);await assert.rejects(f.run());
+    assert.equal(f.calls.patches,0);assert.equal(f.calls.repoWrites,0);
+  }
+});
+
+test('source drift after durable intent prevents PATCH and fixed remote slot blocks retry',async t=>{
+  const f=await runnerFixture(t);
+  const wrapper=async(url,opts)=>{
+    const response=await f.evidenceFetch(url,opts);
+    if(opts.method==='PUT'&&url.endsWith('/initial-queue-pause/intent.json'))f.gh.main.commit.sha='0'.repeat(40);
+    return response;
+  };
+  await assert.rejects(f.run({evidenceFetch:wrapper}));
+  assert.equal(f.calls.patches,0);assert.equal(f.calls.repoWrites,1);
+  f.gh.main.commit.sha=COMMIT;
+  await assert.rejects(f.run());
+  assert.equal(f.calls.patches,0);assert.equal(f.calls.repoWrites,1);
+});
+test('main drift after accepted PATCH does not prevent independently verified durable result',async t=>{
+  const f=await runnerFixture(t), write=f.api.write;
+  f.api.write=async(...args)=>{
+    const response=await write(...args);
+    if(args[0]==='PATCH')f.gh.main.commit.sha='0'.repeat(40);
+    return response;
+  };
+  const result=await f.run();
+  assert.equal(result.durableEvidence,'verified');
+  assert.equal(f.calls.patches,1);assert.equal(f.calls.repoWrites,2);
+});
+test('lost result write response leaves exact prior intent and no subsequent Queue replay',async t=>{
+  const f=await runnerFixture(t);
+  const wrapper=async(url,opts)=>{
+    if(opts.method==='PUT'&&url.endsWith('/initial-queue-pause/result.json'))return new Response(null,{status:502});
+    return f.evidenceFetch(url,opts);
+  };
+  await assert.rejects(f.run({evidenceFetch:wrapper}));
+  assert.equal(f.calls.patches,1);assert.equal(f.evidence.size,2);
+  delete f.queue.settings.delivery_paused;
+  await assert.rejects(f.run());
+  assert.equal(f.calls.patches,1);assert.equal(f.evidence.size,2);
 });

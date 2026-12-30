@@ -69,9 +69,11 @@ function checkedReceipt(receipt, path) {
 // redirects, download_url, raw.githubusercontent.com, release CDN or retries.
 // The result is a receipt only after independent readback at both returned
 // commit and current main. A timeout after PUT is ambiguous: stop, inspect.
-export function createEvidenceStore({ token, fetcher = fetch }) {
+export function createEvidenceStore({ token, fetcher = fetch, expectedIdentity }) {
   fail(typeof token === 'string' && token.length > 0, 'evidence_input_missing');
-  let identity, busy = false;
+  fail(expectedIdentity === undefined || (expectedIdentity && Object.keys(expectedIdentity).length === 2 &&
+    positiveId(expectedIdentity.repositoryId) && positiveId(expectedIdentity.ownerId)), 'evidence_identity_invalid');
+  let identity = expectedIdentity === undefined ? undefined : { ...expectedIdentity }, busy = false;
   async function exclusive(operation) {
     fail(!busy, 'evidence_operation_in_progress');
     busy = true;
@@ -99,7 +101,8 @@ export function createEvidenceStore({ token, fetcher = fetch }) {
       repo.fork === false && repo.archived === false && repo.disabled === false && repo.default_branch === BRANCH &&
       positiveId(repo.id) && positiveId(repo.owner.id), 'evidence_repository_invalid');
     const current = { repositoryId: repo.id, ownerId: repo.owner.id };
-    fail(!expectedIdentity || (expectedIdentity.repositoryId === current.repositoryId && expectedIdentity.ownerId === current.ownerId),
+    fail((!identity || (identity.repositoryId === current.repositoryId && identity.ownerId === current.ownerId)) &&
+      (!expectedIdentity || (expectedIdentity.repositoryId === current.repositoryId && expectedIdentity.ownerId === current.ownerId)),
       'evidence_repository_changed');
     identity = current;
     return current;
@@ -114,6 +117,16 @@ export function createEvidenceStore({ token, fetcher = fetch }) {
     return readContent(await readResponse(response), path, receipt);
   }
   return {
+    // Before an operation whose result path must not previously exist. This
+    // proves only the API's absent response, not an absent remote effect; it
+    // cannot authorize recovery, overwrite, or an ambiguous write retry.
+    async requireAbsent(scope, name) { return exclusive(async () => {
+      const path = evidencePath(scope, name);
+      const response = await pathRequest(path, BRANCH);
+      fail(response.status === 404, response.status === 200 ? 'evidence_already_exists' : 'evidence_absence_unverified');
+      await verifyRepository();
+      return true;
+    }); },
     async put(scope, name, bytes) { return exclusive(async () => {
       const path = evidencePath(scope, name);
       fail(Buffer.isBuffer(bytes) && bytes.length > 0 && bytes.length <= MAX_EVIDENCE_BYTES, 'evidence_size_invalid');

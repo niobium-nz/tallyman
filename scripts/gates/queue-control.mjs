@@ -10,6 +10,8 @@ import { deploymentCredentials } from '../release/deploy.mjs';
 import { RemoteOperations } from '../ops/control.mjs';
 import { verifyInheritanceSource } from '../ops/worker-version.mjs';
 import { gateError, privatePath, writePrivateJSON } from './private-files.mjs';
+import { isInitialQueuePauseJournal } from './initial-pause-journal.mjs';
+import { initialPauseContext } from '../release/protection.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const check = (value, code) => { if (!value) gateError(code); };
@@ -158,7 +160,12 @@ async function privateOutput(outputDir) {
 }
 
 /** Pause only. Fresh owner quiescence review must happen after this command. */
-export async function pauseFixtureQueue({ outputDir, manifestDir = join(root, 'infra/environments'), env = process.env, api }) {
+export async function pauseFixtureQueue({ outputDir, manifestDir = join(root, 'infra/environments'), env = process.env, api, initialJournal }) {
+  if (initialJournal !== undefined) {
+    check(isInitialQueuePauseJournal(initialJournal), 'fixture_queue_initial_journal_required');
+    const identity=initialPauseContext(env);
+    check(isInitialQueuePauseJournal(initialJournal, identity.commit), 'fixture_queue_initial_journal_source_mismatch');
+  }
   const { state } = await loadManifests(manifestDir, 'staging');
   const { accountId, token } = deploymentCredentials(env);
   const output = await privateOutput(outputDir);
@@ -167,6 +174,10 @@ export async function pauseFixtureQueue({ outputDir, manifestDir = join(root, 'i
   const before = await pausePreflight(operator, api);
   const queue = await inspectFixtureQueue({ api, accountId, state, allowUnknownPause: true });
   const initializeUnknown = queue.currentPaused === null;
+  // A future protected runner may supply only the exact one-time initial
+  // journal; it is not exposed by CLI or by the generic pause/resume path.
+  if (initializeUnknown) check(isInitialQueuePauseJournal(initialJournal), 'fixture_queue_initial_journal_required');
+  else check(initialJournal === undefined, 'fixture_queue_initial_journal_invalid');
   if (initializeUnknown) await initialPauseIdle(operator);
   const unchangedWorker = async () => {
     const current = await pausePreflight(operator, api);
@@ -175,12 +186,18 @@ export async function pauseFixtureQueue({ outputDir, manifestDir = join(root, 'i
   };
   await setFixtureQueueDeliveryInternal({ api, accountId, state, paused: true, expected: queue.stableConfig,
     recordIntent: async value => {
-      await writePrivateJSON(join(output, 'intent.json'), { ...value, workerVersion: before.version, quiescenceVerified: false });
+      const record = { ...value, workerVersion: before.version, quiescenceVerified: false };
+      await writePrivateJSON(join(output, 'intent.json'), record);
+      if (initialJournal) await initialJournal.recordIntent(record);
       await unchangedWorker();
     },
     recordResult: async value => {
       await unchangedWorker();
-      await writePrivateJSON(join(output, 'result.json'), { ...value, workerVersion: before.version, quiescenceVerified: false });
+      const record = { ...value, workerVersion: before.version, quiescenceVerified: false };
+      // After the effect, preserve the independent durable result before
+      // creating its local convenience copy. The remote record is authoritative.
+      if (initialJournal) await initialJournal.recordResult(record);
+      await writePrivateJSON(join(output, 'result.json'), record);
     } }, initializeUnknown);
   return { paused: true, quiescenceVerified: false };
 }
