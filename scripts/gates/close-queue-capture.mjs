@@ -15,7 +15,8 @@ import { queueCaptureBaselineDigest } from './queue-capture-baseline.mjs';
 import { resolveFixtureRelease } from './release-record.mjs';
 import { inspectFixtureQueue, setFixtureQueueDelivery } from './queue-control.mjs';
 import { parseLostHintArm, lostHintArmId, lostHintDropId, lostHintAckId } from '../../src/db/lost-hint.ts';
-import { gateError, privatePath, readPrivateJSON, writePrivateJSON } from './private-files.mjs';
+import { gateError, privatePath, readPrivateJSON } from './private-files.mjs';
+import { phaseJSONWriter } from './phase-evidence-writer.mjs';
 const root = fileURLToPath(new URL('../..', import.meta.url)), CRON = '*/15 * * * *';
 const check = (value, code = 'queue_close_mismatch') => { if (!value) gateError(code); };
 const integer = value => Number.isSafeInteger(value) && value > 0;
@@ -198,6 +199,7 @@ function confirmed(result, expected) {
 }
 /** D1 pause, owned Cron removal, then owned Queue pause. No Worker settings mutation. */
 export async function beginQueueCaptureClose(options) {
+  const writeEvidence = phaseJSONWriter({writer:options.phaseEvidenceWriter,phase:'oversized-close-begin',outputDir:options.outputDir});
   const armed = (await readPrivateJSON(options.armFile, 1048576)).value;
   const resume = (await readPrivateJSON(options.resumeFile, 262144)).value;
   check(exact(armed, ['schemaVersion','operation','state','createdAt','target','runId','stage','armId','arm','prepared','claims',
@@ -224,7 +226,7 @@ export async function beginQueueCaptureClose(options) {
     artifactDigest: prepared.artifactDigest, bytesDigest: prepared.bytesDigest, activatedVersion: activation.activatedVersion,
     until: activation.until, from: resume.createdAt * 1000, context: { prepared, claims, activation, resume, source },
     baselineDigest: before.snapshot.baselineDigest, baselineDeliveries: before.snapshot.baselineDeliveries, queueBefore: before.queue };
-  await writePrivateJSON(join(output, 'intent.json'), intent);
+  await writeEvidence(join(output, 'intent.json'), intent);
   const ready = await current(c, { crons: [CRON], deliveryPaused: false, intent });
   const beginRow = journal(c, 'beginIntent', intent, createdAt);
   const result = await c.operator.batch([ready.snapshot.guard, journalStatement(beginRow), {
@@ -233,25 +235,25 @@ export async function beginQueueCaptureClose(options) {
   }]);
   confirmed(result[1], beginRow);
   check(result.at(-1)?.results?.length === 1 && result.at(-1).results[0].scans_paused === 1, 'queue_close_pause_unconfirmed');
-  await writePrivateJSON(join(output, 'database-result.json'), { schemaVersion: 1, scansPaused: true, completedAt: c.now() });
+  await writeEvidence(join(output, 'database-result.json'), { schemaVersion: 1, scansPaused: true, completedAt: c.now() });
   await current(c, { crons: [CRON], paused: true, deliveryPaused: false, intent, journals: [beginRow] });
-  await writePrivateJSON(join(output, 'cron-intent.json'), { schemaVersion: 1, target: prepared.target,
+  await writeEvidence(join(output, 'cron-intent.json'), { schemaVersion: 1, target: prepared.target,
     before: [{ cron: CRON }], requested: [], createdAt: c.now() });
   await current(c, { crons: [CRON], paused: true, deliveryPaused: false, intent, journals: [beginRow] });
   await c.api.write('PUT', `${c.operator.worker}/schedules`, []);
   await current(c, { crons: [], paused: true, deliveryPaused: false, intent, journals: [beginRow] });
-  await writePrivateJSON(join(output, 'cron-result.json'), { schemaVersion: 1, schedules: [], completedAt: c.now() });
+  await writeEvidence(join(output, 'cron-result.json'), { schemaVersion: 1, schedules: [], completedAt: c.now() });
   let queuePausedAt;
   await setFixtureQueueDelivery({ api: c.api, accountId: c.accountId, state: c.state, paused: true,
     expected: before.queue.stableConfig,
     recordIntent: async value => {
       check(value.beforePaused === false && value.changed === true, 'queue_close_queue_already_paused');
-      await writePrivateJSON(join(output, 'queue-intent.json'), value);
+      await writeEvidence(join(output, 'queue-intent.json'), value);
       await current(c, { crons: [], paused: true, deliveryPaused: false, intent, journals: [beginRow] });
     },
     recordResult: async value => {
       await current(c, { crons: [], paused: true, deliveryPaused: true, intent, journals: [beginRow] });
-      queuePausedAt = c.now(); await writePrivateJSON(join(output, 'queue-result.json'), value);
+      queuePausedAt = c.now(); await writeEvidence(join(output, 'queue-result.json'), value);
     },
   });
   const final = await current(c, { crons: [], paused: true, deliveryPaused: true, intent, journals: [beginRow] });
@@ -261,11 +263,12 @@ export async function beginQueueCaptureClose(options) {
   const pausedRow = journal(c, 'paused', paused, completedAt);
   const saved = await c.operator.batch([final.snapshot.guard, journalStatement(pausedRow)]); confirmed(saved.at(-1), pausedRow);
   await current(c, { crons: [], paused: true, deliveryPaused: true, intent, journals: [beginRow, pausedRow] });
-  await writePrivateJSON(join(output, 'result.json'), paused);
+  await writeEvidence(join(output, 'result.json'), paused);
   return paused;
 }
 /** No waiting loop. The owner must observe prior invocations finished after the first phase. */
 export async function finishQueueCaptureClose(options) {
+  const writeEvidence = phaseJSONWriter({writer:options.phaseEvidenceWriter,phase:'oversized-close-finish',outputDir:options.outputDir});
   check(options.quiescenceVerified === true && integer(options.quiescenceObservedAt), 'queue_close_quiescence_required');
   const c = await loadQueueCaptureContext(options), { run, prepared, activation, resume } = c;
   const observedAt = options.quiescenceObservedAt;
@@ -276,7 +279,7 @@ export async function finishQueueCaptureClose(options) {
   check(before.snapshot.rows.audit.every(row => row.created_at <= observedAt) &&
     before.snapshot.rows.control[0].updated_at <= observedAt, 'queue_close_quiescence_contradicted');
   const output = await outputDirectory(options.outputDir, ['intent.json','result.json']);
-  await writePrivateJSON(join(output, 'intent.json'), { schemaVersion: 1, operation: 'finish_staging_queue_capture_close',
+  await writeEvidence(join(output, 'intent.json'), { schemaVersion: 1, operation: 'finish_staging_queue_capture_close',
     state: 'intent', createdAt: c.now(), run, quiescenceVerified: true, quiescenceObservedAt: observedAt });
   const ready = await current(c, { crons: [], paused: true, deliveryPaused: true, intent, journals });
   check(same(ready.snapshot.rows, before.snapshot.rows), 'queue_close_quiescence_contradicted');
@@ -292,7 +295,7 @@ export async function finishQueueCaptureClose(options) {
   const result = await c.operator.batch([ready.snapshot.guard, journalStatement(closedRow)]); confirmed(result.at(-1), closedRow);
   const after = await current(c, { crons: [], paused: true, deliveryPaused: true, intent, journals: [...journals, closedRow] });
   check(same(after.snapshot.rows, ready.snapshot.rows), 'queue_close_quiescence_contradicted');
-  await writePrivateJSON(join(output, 'result.json'), close);
+  await writeEvidence(join(output, 'result.json'), close);
   return close;
 }
 export function argumentsFor(argv) {

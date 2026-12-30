@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSync, readdirSync } from 'node:fs';
 import { buildRetentionFixture } from '../../scripts/gates/retention-fixture.mjs';
-import { validateRetentionRequest, validateRetentionPrepared, inspectRetentionJobs, retentionSourceCpuGuard }
+import { validateRetentionRequest, validateRetentionPrepared, inspectRetentionJobs, retentionSourceCpuGuard, captureRetentionPreservation, verifyRetentionCleaned }
   from '../../scripts/gates/retention-state.mjs';
 import { CPU_RECORD_ID } from '../../src/worker/usage.ts';
 
@@ -226,4 +226,99 @@ test('source guard refuses duplicate restoration association and guards a review
   const guard = retentionSourceCpuGuard({ source, cpuSnapshot: raw, prepared: f.prepared, now: NOW + 1 }); execute(f.db, [guard]);
   f.db.prepare("INSERT INTO audit_events VALUES('duplicate','release_record','release',?,?)").run(NOW, source.recordRaw);
   assert.throws(() => execute(f.db, [guard]), /malformed JSON/);
+});
+
+function strictReader(f){
+ return async(sql,params)=>{
+  assert.match(sql,/^(SELECT|WITH) /);assert.doesNotMatch(sql,/\b(INSERT|DELETE|UPDATE|DROP|ALTER|REPLACE)\b/i);
+  return {success:true,result:[{success:true,results:f.db.prepare(sql).all(...params)}]};
+ };
+}
+async function cleanedFixture({prior=false}={}){
+ const f=await setup(),source=sourceFor(f);terminalize(f);
+ if(prior){
+   const batch=await buildRetentionFixture({runId:'prior-fictional',sourceCommit:COMMIT,now:NOW+100});
+   execute(f.db,batch.statements);
+   const earlier={...f,batch};terminalize(earlier);
+   const paidId=batch.expected.scans[0].scanId;
+   f.db.prepare("UPDATE jobs SET paid_attempts=1,started_at=?,error_code='fictional' WHERE id=(SELECT id FROM jobs WHERE scan_id=? LIMIT 1)").run(NOW,paidId);
+   f.db.prepare("INSERT INTO recovery_evidence VALUES('fictional-recovery','fictional-prior-job','fictional-scan','request_started',?,NULL,'reviewed_unknown')").run(NOW);
+   f.db.prepare("INSERT INTO recovery_slots VALUES('fictional-prior-business','fictional-prior-slot','fictional-recovery')").run();
+ }
+
+ const terminalSnapshot=(await f.inspect('terminal')).snapshot,read=strictReader(f);
+ // Actual pre-operations retained data includes prior paid/recovery evidence
+ // outside the 50 unpaid retention jobs. Here use a fictional permanent
+ // recovery slot and evidence row; no provider call or actual data.
+ const preservationReceipt=await captureRetentionPreservation({read,prepared:f.prepared,batch:f.batch,terminalSnapshot,source,now:NOW+1000});
+ const run=overrides=>verifyRetentionCleaned({read,prepared:f.prepared,batch:f.batch,terminalSnapshot,preservationReceipt,source,now:NOW+2000,...overrides});
+ return {...f,source,terminalSnapshot,preservationReceipt,read,run};
+}
+function deleteCohort(f){
+ const params=[JSON.stringify(f.batch.scanIds)];
+ f.db.prepare('DELETE FROM jobs WHERE scan_id IN(SELECT value FROM json_each(?))').run(...params);
+ f.db.prepare('DELETE FROM scan_summaries WHERE scan_id IN(SELECT value FROM json_each(?))').run(...params);
+}
+test('cleaned-state verifies exact 50 unpaid jobs and summaries gone and all five retained scans/125000 held, strict read-only',async()=>{
+ const f=await cleanedFixture();deleteCohort(f);
+ const changes=f.db.prepare('SELECT total_changes() AS n').get().n;
+ const r=await f.run();assert.deepEqual(r,{state:'cleaned_verified',deletedCohortJobs:50,deletedCohortSummaries:50,retainedCohortScans:5,retainedReservationMicrousd:125000,quiescence:'not_evaluated',measurementGate:'not_evaluated'});
+ assert.equal(f.db.prepare('SELECT total_changes() AS n').get().n,changes);
+ assert.equal(f.db.prepare('SELECT SUM(reserved_microusd) n FROM scans').get().n,125000);
+});
+test('one remaining retention job or summary prevents cleanup acceptance',async()=>{
+ for(const table of ['jobs','scan_summaries']){
+  const f=await cleanedFixture();
+  const other=table==='jobs'?'scan_summaries':'jobs';f.db.exec('DELETE FROM '+other);
+  f.db.exec('DELETE FROM '+table+' WHERE rowid NOT IN (SELECT rowid FROM '+table+' LIMIT 1)');
+  await assert.rejects(f.run(),{code:'retention_cleaned_rows_remain'});
+ }
+});
+test('terminal retained snapshot cannot omit or fabricate expected canonical jobs, summaries or reservation',async()=>{
+ const f=await cleanedFixture();deleteCohort(f);
+ for(const change of [v=>v.jobs.pop(),v=>v.summaries.pop(),v=>v.scans[0].reserved_microusd=1,v=>v.jobs[0].paid_attempts=1]){
+  const terminalSnapshot=clone(f.terminalSnapshot);change(terminalSnapshot);await assert.rejects(f.run({terminalSnapshot}));
+ }
+});
+test('touched retained tombstones/ledger and source drift refuse exact cleaned assertion',async()=>{
+ for(const alter of [
+  f=>f.db.prepare("UPDATE scans SET finished_at=finished_at+1 WHERE id=?").run(f.batch.scanIds[0]),
+  f=>f.db.prepare("UPDATE businesses SET name='fictional altered' WHERE id=?").run(f.batch.businessIds[0]),
+  f=>f.db.prepare("UPDATE monthly_budgets SET cap_microusd=cap_microusd-1 WHERE month=?").run(f.batch.expected.budgetMonth),
+  f=>f.db.prepare("UPDATE audit_events SET details_json='{}' WHERE id=?").run(f.source.originalId),
+ ]){
+  const f=await cleanedFixture();deleteCohort(f);alter(f);await assert.rejects(f.run());
+ }
+});
+test('extra or recreated target row and new unrelated paid/recovery evidence are not ignored',async()=>{
+ const f=await cleanedFixture();deleteCohort(f);
+ const row=f.terminalSnapshot.summaries[0];f.db.prepare('INSERT INTO scan_summaries VALUES(?,?,?,?,?,?,?,?)').run(...Object.values(row));
+ await assert.rejects(f.run(),{code:'retention_cleaned_rows_remain'});
+ const g=await cleanedFixture();deleteCohort(g);
+ g.db.prepare("INSERT INTO recovery_slots VALUES(?,?,'fictional')").run('unrelated-business','unrelated-slot');
+ await assert.rejects(g.run(),{code:'retention_cleaned_preservation_changed'});
+});
+test('strict envelopes, missing/truncated result and changed repeat snapshots cannot be interpreted as zero',async()=>{
+ const f=await cleanedFixture();deleteCohort(f);
+ for(const envelope of [undefined,{success:false},{success:true,result:[{success:true}]},{success:true,result:[{success:true,results:[]}]},{success:true,result:[{success:true,results:[{snapshot:'{}'}]}]}]){
+  await assert.rejects(f.run({read:async()=>envelope}));
+ }
+ let n=0;const read=async(sql,params)=>{const value=await f.read(sql,params);if(++n===4){const snapshot=JSON.parse(value.result[0].results[0].snapshot);snapshot.recoverySlotsCount=1;value.result[0].results[0].snapshot=JSON.stringify(snapshot);}return value;};
+ await assert.rejects(f.run({read}));
+});
+
+test('original noncohort paid jobs, summaries and retained recovery evidence are preserved byte-exact',async()=>{
+ for(const alter of [
+  f=>f.db.prepare("UPDATE jobs SET error_code='changed' WHERE paid_attempts=1").run(),
+  f=>f.db.prepare("UPDATE recovery_evidence SET review_state='reviewed_known'").run(),
+  f=>f.db.prepare("DELETE FROM scan_summaries WHERE scan_id LIKE 'sr-prior-fictional-%'").run(),
+ ]){
+   const f=await cleanedFixture({prior:true});deleteCohort(f);assert.equal((await f.run()).state,'cleaned_verified');
+   alter(f);await assert.rejects(f.run(),{code:'retention_cleaned_preservation_changed'});
+ }
+});
+test('explicit truncated native envelope and unverified preservation-count mismatch refuse',async()=>{
+ const f=await cleanedFixture();deleteCohort(f);
+ await assert.rejects(f.run({read:async(sql,params)=>{const r=await f.read(sql,params);r.result[0].meta={truncated:true};return r;}}),{code:'retention_cleaned_read_unavailable'});
+ const preservationReceipt=clone(f.preservationReceipt);preservationReceipt.preservation.priorJobsCount=1;await assert.rejects(f.run({preservationReceipt}),{code:'retention_cleaned_preservation_invalid'});
 });

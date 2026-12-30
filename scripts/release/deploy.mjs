@@ -214,8 +214,9 @@ async function runDeploymentCli(cli, phase, args) {
 /** Injection points are for offline tests. CLI mode always installs the real adapters. */
 export async function deployRelease({ state, peer, release, artifactDir, outputDir, context, lockfile, accountId, api,
   cli = runCf, smoke = smokeReadOnly, wait = sleep, now = () => Math.floor(Date.now() / 1000), privateFile,
-  clientId, clientSecret, monitoringClientId, ownerEmail, inspect = inspectDeployment, restoration, verifyRestoration, stagingGateHold }) {
+  clientId, clientSecret, monitoringClientId, ownerEmail, inspect = inspectDeployment, restoration, verifyRestoration, stagingGateHold, durableRestorationRecord }) {
   if (state.environment === 'staging') requireStagingReleaseHold(stagingGateHold, { restoration: restoration !== undefined });
+  check(durableRestorationRecord===undefined||(state.environment==='staging'&&restoration!==undefined&&typeof durableRestorationRecord==='function'),'invalid_durable_restoration_record_callback');
   check(clientId?.trim() && clientSecret?.trim(), 'missing_access_smoke_credentials');
   let restore;
   if (restoration !== undefined) {
@@ -295,12 +296,23 @@ export async function deployRelease({ state, peer, release, artifactDir, outputD
     lastAttemptedPhase: null, state: 'preparing', scansPaused: snapshot.hardOff, rollback: 'manual schema-compatible Worker rollback only; never automatic D1 restore',
     ...(restore ? { bytesDigest: release.bytesDigest, restoration: restore } : {}) };
   const journalId = restore ? `${restore.originalReleaseId}-restore-${restore.id}` : `release-${context.runId}-${context.runAttempt}-${state.environment}`;
-  let priorRecord;
+  let priorRecord, durableRecordFailed=false;
+  // Only the explicit restoration caller supplies this independent append.
+  // Never retry a callback after an ambiguous private append, including on
+  // the failure path. The existing hard stop remains available.
+  const appendRestorationRecord=async()=>{
+    if(durableRestorationRecord===undefined)return;
+    check(!durableRecordFailed,'durable_restoration_record_failed');
+    check(['preparing','prepared','deployed','passed','failed'].includes(record.state),'durable_restoration_record_state_invalid');
+    try{await durableRestorationRecord(structuredClone(record));}
+    catch(error){durableRecordFailed=true;throw error;}
+  };
   if (restore) {
     check(snapshot.hardOff && ['operational_control', 'audit_events', 'jobs', 'recovery_control'].every(has), 'restoration_requires_paused_existing_database');
     const original = await query("SELECT details_json FROM audit_events WHERE id=? AND event_type='release_record' AND subject_id='release'", [restore.originalReleaseId]);
     check(original.length === 1 && original[0].details_json === restore.originalReleaseRecord, 'staging_restoration_source_changed');
     const details = JSON.stringify(record);
+    await appendRestorationRecord();
     // Claim outside the try block: a duplicate or ambiguous claim must not overwrite or retry the existing execution.
     const claimed = await query(`INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json)
       VALUES(?,'release_record','release',?,CASE WHEN
@@ -319,6 +331,9 @@ export async function deployRelease({ state, peer, release, artifactDir, outputD
   const persist = async () => {
     // File is mode 0600 and excluded from GitHub artifacts. D1 provides private
     // durability once its audit table exists; this is not an independent backup.
+    // A protected restoration append, if supplied, precedes both the mutable
+    // convenience file and the existing compare-and-swap journal update.
+    if(restore)await appendRestorationRecord();
     await writeJSON(privateFile, record);
     if (restore) {
       const details = JSON.stringify(record);

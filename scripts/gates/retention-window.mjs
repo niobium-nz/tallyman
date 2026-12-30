@@ -14,7 +14,8 @@ import { inspectFixtureQueue } from './queue-control.mjs';
 import { validateHeadroom } from './start.mjs';
 import { validateRetentionPrepared, inspectRetentionJobs, retentionSourceCpuGuard } from './retention-state.mjs';
 import { configureRetentionProfile } from './retention-profile.mjs';
-import { gateError, privatePath, readPrivateJSON, writePrivateJSON } from './private-files.mjs';
+import { gateError, privatePath, readPrivateJSON } from './private-files.mjs';
+import { phaseJSONWriter } from './phase-evidence-writer.mjs';
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const CRON = { maintenance: '*/15 * * * *', operations: '45 * * * *' }, HOUR = 3600;
 const check = (value, code) => { if (!value) gateError(code); };
@@ -200,6 +201,7 @@ const publicReceipt = (phase, state) => ({ ok: true, operation: 'staging_retenti
   scansPaused: true, workerHardOff: true, queuePaused: true, measurementGate: 'not_evaluated' });
 
 export async function startRetentionMaintenance(options) {
+  const writeEvidence = phaseJSONWriter({writer:options.phaseEvidenceWriter,phase:'retention-maintenance-start',outputDir:options.outputDir});
   const prepared = (await readPrivateJSON(options.preparedFile, 65536)).value, c = await context(options, prepared);
   const usage = await headroom(options, c);
   check(integer(options.until) && options.until > c.now() && options.until <= c.now() + 7 * 86400, 'retention_window_invalid_deadline');
@@ -209,13 +211,13 @@ export async function startRetentionMaintenance(options) {
   const pending = await inspectRetentionJobs({ operator: c.operator, prepared, batch: c.batch, phase: 'pending', now: c.now() });
   sourceGuard(c, before, true); await cronCapacity(c); await requireUnused(c, 'maintenance', 'intent');
   const intent = runRecord(c, 'maintenance', 'intent', null, before, { until: options.until, headroom: usage, quiescenceVerified: true, headroomReviewed: true });
-  await writePrivateJSON(join(output, 'intent.json'), intent);
+  await writeEvidence(join(output, 'intent.json'), intent);
   let cronAttempted = false;
   try {
     const profile = await configureRetentionProfile({ api: c.api, accountId: c.accountId, state: c.state, peer: c.peer, prepared,
       ownerEmail: c.ownerEmail, clientId: c.clientId, until: options.until, quiescenceVerified: true, now: c.now,
-      recordIntent: value => writePrivateJSON(join(output, 'profile-intent.json'), value),
-      recordResult: value => writePrivateJSON(join(output, 'profile-result.json'), value) });
+      recordIntent: value => writeEvidence(join(output, 'profile-intent.json'), value),
+      recordResult: value => writeEvidence(join(output, 'profile-result.json'), value) });
     const ready = await inspect(c, profile, null);
     check(same(proof(before.source), proof(ready.source)) && before.cpuSnapshot === ready.cpuSnapshot && same(before.queueSnapshot, ready.queueSnapshot), 'retention_window_snapshot_changed');
     validateHeadroom(usage, c.now() * 1000, 0); await cronCapacity(c);
@@ -228,12 +230,13 @@ export async function startRetentionMaintenance(options) {
     const result = { ...durableIntent, state: 'started', journalId: journalId(prepared, 'maintenance', 'started'),
       completedAt: c.now(), executionVersion: started.version, scansPaused: true, workerHardOff: true, queuePaused: true };
     await appendJournal(c, result, started, { prior: durableIntent });
-    await writePrivateJSON(join(output, 'result.json'), result);
+    await writeEvidence(join(output, 'result.json'), result);
     return publicReceipt('maintenance', 'started');
   } catch (error) { return failPaused(c, error, 'maintenance', cronAttempted); }
 }
 
 export async function finishRetentionMaintenance(options) {
+  const writeEvidence = phaseJSONWriter({writer:options.phaseEvidenceWriter,phase:'retention-maintenance-finish',outputDir:options.outputDir});
   const clock = options.now ?? (() => Math.floor(Date.now() / 1000));
   const maintenance = await readRun(options.maintenanceFile, clock(), ['started'], 'maintenance');
   const c = await context(options, maintenance.prepared, { artifact: false }), output = await outputDirectory(options.outputDir);
@@ -243,7 +246,7 @@ export async function finishRetentionMaintenance(options) {
   const terminal = await inspectRetentionJobs({ operator: c.operator, prepared: c.prepared, batch: c.batch, phase: 'terminal', now: c.now() });
   const intent = runRecord(c, 'maintenance', 'finish_intent', maintenance.profile, before, { parent: maintenance,
     terminalSnapshot: terminal.snapshot, quiescenceVerified: false, ownerReviewRequired: true });
-  await writePrivateJSON(join(output, 'intent.json'), intent);
+  await writeEvidence(join(output, 'intent.json'), intent);
   let removalAttempted = false;
   try {
     await appendJournal(c, intent, before, { jobs: terminal, prior: maintenance, review: false });
@@ -254,11 +257,12 @@ export async function finishRetentionMaintenance(options) {
     const result = { ...intent, state: 'finished', journalId: journalId(c.prepared, 'maintenance', 'finished'), completedAt: c.now(),
       executionVersion: after.version, scansPaused: true, workerHardOff: true, queuePaused: true };
     await appendJournal(c, result, after, { jobs: terminal, prior: intent, review: false });
-    await writePrivateJSON(join(output, 'result.json'), result);
+    await writeEvidence(join(output, 'result.json'), result);
     return { ...publicReceipt('maintenance', 'finished'), quiescenceVerified: false, ownerReviewRequired: true };
   } catch (error) { return failPaused(c, error, 'maintenance', !removalAttempted); }
 }
 export async function startRetentionOperations(options) {
+  const writeEvidence = phaseJSONWriter({writer:options.phaseEvidenceWriter,phase:'retention-operations-start',outputDir:options.outputDir});
   const clock = options.now ?? (() => Math.floor(Date.now() / 1000));
   const maintenance = await readRun(options.maintenanceFile, clock(), ['started'], 'maintenance');
   const finished = await readRun(options.finishedFile, clock(), ['finished'], 'maintenance');
@@ -276,7 +280,7 @@ export async function startRetentionOperations(options) {
   const output = await outputDirectory(options.outputDir);
   const intent = runRecord(c, 'operations', 'intent', profile, before, { parent: finished, headroom: usage,
     quiescenceVerified: true, headroomReviewed: true, captureFrom, captureToExclusive, expectedInvocations: 100 });
-  await writePrivateJSON(join(output, 'intent.json'), intent);
+  await writeEvidence(join(output, 'intent.json'), intent);
   let cronAttempted = false;
   try {
     validateHeadroom(usage, c.now() * 1000, 0); sameSnapshot(before, await inspect(c, profile, null)); await cronCapacity(c);
@@ -291,7 +295,7 @@ export async function startRetentionOperations(options) {
       scansPaused: true, workerHardOff: true, queuePaused: true };
     await appendJournal(c, result, after, { prior: intent });
     check(c.now() < captureFrom, 'retention_window_capture_boundary_elapsed');
-    await writePrivateJSON(join(output, 'result.json'), result);
+    await writeEvidence(join(output, 'result.json'), result);
     return publicReceipt('operations', 'started');
   } catch (error) { return failPaused(c, error, 'operations', cronAttempted); }
 }
@@ -324,13 +328,14 @@ async function inspectStopOwnership(c, run) {
     return { profile, prior, before, hasCron: schedules.length > 0 };
 }
 export async function stopRetentionWindow(options) {
+  const writeEvidence = phaseJSONWriter({writer:options.phaseEvidenceWriter,phase:'retention-stop',outputDir:options.outputDir});
   const clock = options.now ?? (() => Math.floor(Date.now() / 1000));
   const run = await readRun(options.runFile, clock(), ['intent', 'started', 'finish_intent', 'finished']);
   const c = await context(options, run.prepared, { artifact: false }), output = await outputDirectory(options.outputDir);
   // A stale receipt must never pause another run. Generic panic pause is a separate operator command.
   const owned = await inspectStopOwnership(c, run);
   const intent = { ...run, state: 'stop_intent', createdAt: c.now(), journalId: journalId(c.prepared, run.phase, 'stop_intent'), parent: run };
-  await writePrivateJSON(join(output, 'intent.json'), intent);
+  await writeEvidence(join(output, 'intent.json'), intent);
   let incomplete = false;
   try { await c.operator.pause('staging_retention_window_stop'); } catch { incomplete = true; }
   try {
@@ -347,7 +352,7 @@ export async function stopRetentionWindow(options) {
   const result = { ...intent, profile, state: 'stopped', journalId: journalId(c.prepared, run.phase, 'stopped'), completedAt: c.now(),
     executionVersion: after.version, scansPaused: true, workerHardOff: true, queuePaused: true, quiescenceVerified: false, ownerReviewRequired: true };
   await appendJournal(c, result, after, { prior, review: false });
-  await writePrivateJSON(join(output, 'result.json'), result);
+  await writeEvidence(join(output, 'result.json'), result);
   return { ...publicReceipt(run.phase, 'stopped'), quiescenceVerified: false, ownerReviewRequired: true };
 }
 

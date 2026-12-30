@@ -13,7 +13,8 @@ import { buildFixtureActivation } from './activation.mjs';
 import { configureFixtureProfile } from './profile.mjs';
 import { inspectFixtureQueue } from './queue-control.mjs';
 import { validateClaimPreparation, verifyClaimProfile } from './claimed-profile.mjs';
-import { gateError, privatePath, readPrivateJSON, writePrivateJSON } from './private-files.mjs';
+import { gateError, privatePath, readPrivateJSON } from './private-files.mjs';
+import { phaseJSONWriter } from './phase-evidence-writer.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const DISPATCH_CRON = '*/15 * * * *';
@@ -99,12 +100,13 @@ async function privateOutput(outputDir) {
 
 /** Trusted operator command. Injection points are for offline SQLite/API tests only. */
 export async function startFixtures({ preparedFile, claimsFile, artifactDir, headroomFile, until, outputDir, quiescenceVerified,
-  headroomReviewed, manifestDir = join(root, 'infra/environments'), lockfile = join(root, 'package-lock.json'),
+  headroomReviewed, phaseEvidenceWriter, manifestDir = join(root, 'infra/environments'), lockfile = join(root, 'package-lock.json'),
   env = process.env, api, now = () => Math.floor(Date.now() / 1000) }) {
   check(quiescenceVerified === true && headroomReviewed === true, 'activation_owner_review_required');
   check(typeof now === 'function' && !Object.keys(env).some(key => key.toUpperCase().startsWith('DATAFORSEO') && env[key] !== undefined),
     'activation_provider_credentials_forbidden');
   const prepared = (await readPrivateJSON(preparedFile, 65536)).value;
+  const writeEvidence = phaseJSONWriter({writer:phaseEvidenceWriter,phase:prepared?.request?.stage+'-start',outputDir});
   const claims = claimsFile === undefined ? null : validateClaimPreparation(
     (await readPrivateJSON(claimsFile, 262144)).value, prepared, until, now());
   const claimReceipt = claims?.claimReceipt;
@@ -142,14 +144,14 @@ export async function startFixtures({ preparedFile, claimsFile, artifactDir, hea
     artifactDigest: release.artifactDigest, bytesDigest: release.bytesDigest, until,
     quiescenceVerified: true, headroomReviewed: true, headroom, expected: initial.expected, measurementGate: 'not_evaluated',
     ...(claims ? { claimReceipt, profileReused: true, queueDeliveryPaused: true } : {}) };
-  await writePrivateJSON(join(output, 'intent.json'), intent);
+  await writeEvidence(join(output, 'intent.json'), intent);
   try {
     const reused = claims ? await verifyClaimProfile({ api, operator, prepared, claims }) : null;
     const profile = reused ? reused.profile : await configureFixtureProfile({ api, accountId, state, peer, prepared, ownerEmail, clientId, until,
       quiescenceVerified, now,
-      recordIntent: value => writePrivateJSON(join(output, 'profile-intent.json'), value),
-      recordResult: value => writePrivateJSON(join(output, 'profile-result.json'), value) });
-    if (claims) await writePrivateJSON(join(output, 'profile-result.json'), profile);
+      recordIntent: value => writeEvidence(join(output, 'profile-intent.json'), value),
+      recordResult: value => writeEvidence(join(output, 'profile-result.json'), value) });
+    if (claims) await writeEvidence(join(output, 'profile-result.json'), profile);
     await buildFixtureActivation({ prepared, claimReceipt, now: now(), until, cpuSnapshot });
     validateHeadroom(headroom, now() * 1000, initial.expected.jobs);
     await requirePaused(operator);
@@ -195,7 +197,7 @@ export async function startFixtures({ preparedFile, claimsFile, artifactDir, hea
     check(final.version === deployed.version && !final.hardOff, 'activation_version_drift');
     const completedAt = now();
     check(integer(completedAt) && completedAt >= activation.expected.activatedAt && completedAt < until, 'activation_deadline_elapsed');
-    await writePrivateJSON(join(output, 'result.json'), { ...intent, state: 'activated', completedAt, expected: activation.expected,
+    await writeEvidence(join(output, 'result.json'), { ...intent, state: 'activated', completedAt, expected: activation.expected,
       profile, activatedVersion: final.version, scansPaused: false, workerHardOff: false });
     return { ok: true, operation: 'start_staging_fixtures', scans: activation.expected.scanCount, jobs: activation.expected.jobs,
       scansPaused: false, workerHardOff: false, measurementGate: 'not_evaluated', ...(claims ? { queueDeliveryPaused: true } : {}) };

@@ -7,7 +7,8 @@ import { loadManifests } from '../release/artifact.mjs';
 import { deploymentCredentials } from '../release/deploy.mjs';
 import { RemoteOperations } from '../ops/control.mjs';
 import { verifyInheritanceSource } from '../ops/worker-version.mjs';
-import { gateError, privatePath, writePrivateJSON } from './private-files.mjs';
+import { gateError, privatePath } from './private-files.mjs';
+import { phaseJSONWriter } from './phase-evidence-writer.mjs';
 import { isInitialQueuePauseJournal } from './initial-pause-journal.mjs';
 import { inspectFixtureQueue, ownedState, canonical, same } from './queue-readonly.mjs';
 export { inspectFixtureQueue } from './queue-readonly.mjs';
@@ -98,7 +99,11 @@ async function privateOutput(outputDir) {
 }
 
 /** Pause only. Fresh owner quiescence review must happen after this command. */
-export async function pauseFixtureQueue({ outputDir, manifestDir = join(root, 'infra/environments'), env = process.env, api, initialJournal }) {
+export async function pauseFixtureQueue({ outputDir, manifestDir = join(root, 'infra/environments'), env = process.env, api, initialJournal, phaseEvidenceWriter }) {
+  // Separate post-pilot containment transport; initial omitted-state
+  // initialization retains its own exact one-time native journal.
+  check(initialJournal===undefined||phaseEvidenceWriter===undefined,'fixture_queue_phase_writer_conflict');
+  const writeEvidence=phaseJSONWriter({writer:phaseEvidenceWriter,phase:'pilot-queue-pause',outputDir});
   if (initialJournal !== undefined) {
     check(isInitialQueuePauseJournal(initialJournal), 'fixture_queue_initial_journal_required');
     const identity=initialPauseContext(env);
@@ -112,6 +117,7 @@ export async function pauseFixtureQueue({ outputDir, manifestDir = join(root, 'i
   const before = await pausePreflight(operator, api);
   const queue = await inspectFixtureQueue({ api, accountId, state, allowUnknownPause: true });
   const initializeUnknown = queue.currentPaused === null;
+  if(phaseEvidenceWriter!==undefined)check(queue.currentPaused===false,'fixture_queue_pause_mismatch');
   // A future protected runner may supply only the exact one-time initial
   // journal; it is not exposed by CLI or by the generic pause/resume path.
   if (initializeUnknown) check(isInitialQueuePauseJournal(initialJournal), 'fixture_queue_initial_journal_required');
@@ -125,7 +131,7 @@ export async function pauseFixtureQueue({ outputDir, manifestDir = join(root, 'i
   await setFixtureQueueDeliveryInternal({ api, accountId, state, paused: true, expected: queue.stableConfig,
     recordIntent: async value => {
       const record = { ...value, workerVersion: before.version, quiescenceVerified: false };
-      await writePrivateJSON(join(output, 'intent.json'), record);
+      await writeEvidence(join(output, 'intent.json'), record);
       if (initialJournal) await initialJournal.recordIntent(record);
       await unchangedWorker();
     },
@@ -135,7 +141,7 @@ export async function pauseFixtureQueue({ outputDir, manifestDir = join(root, 'i
       // After the effect, preserve the independent durable result before
       // creating its local convenience copy. The remote record is authoritative.
       if (initialJournal) await initialJournal.recordResult(record);
-      await writePrivateJSON(join(output, 'result.json'), record);
+      await writeEvidence(join(output, 'result.json'), record);
     } }, initializeUnknown);
   return { paused: true, quiescenceVerified: false };
 }

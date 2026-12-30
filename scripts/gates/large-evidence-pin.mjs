@@ -18,6 +18,9 @@ const FILES=Object.freeze({
   'scripts/release/common.mjs':'981182fa0490bd03eb6b7c900af9e6b8ed186fe4',
   'scripts/release/protection.mjs':'c0a64c3c14a5bbef597ca1802d2e7c7da11f2165'
 });
+// Only the explicitly reviewed record-kind extension is compatible with the
+// retained #28 proof; historical proof blobs remain exact and unchanged.
+const CURRENT_ASSET_ADAPTERS=Object.freeze([FILES['scripts/gates/evidence-assets.mjs'],'772e2f27d46682922a634bbad8d5bc940acc704a']);
 const verified=new WeakSet();
 export const isVerifiedLargeProof=v=>verified.has(v);
 const keys=['schemaVersion','repositoryId','ownerId','runId','runAttempt','headSha','releaseId','tag','targetCommit','assetId','name','size','sha256'];
@@ -69,11 +72,15 @@ export async function verifyPinnedLargeProof({pin,smallProof,ghToken,evidenceTok
     job.head_sha===p.headSha&&job.head_branch==='main'&&job.status==='completed'&&job.conclusion==='success'&&age(completed)&&completed<=ended&&
     steps.length===1&&steps[0].status==='completed'&&steps[0].conclusion==='success');
   for(const [path,expected] of Object.entries(FILES)){
-    // Historical and current reviewed code must both match #28's explicit
-    // baseline. A future legitimate change requires independent compatibility review.
-    for(const commit of new Set([p.headSha,sourceCommit])){
-      const blob=await read('/contents/'+path+'?ref='+commit);
-      fail(blob.type==='file'&&blob.path===path&&blob.sha===expected);
+    // The retained actual proof must still have the exact #28 historical
+    // blob. Current code may only use an explicitly reviewed successor of
+    // the asset adapter; no accept-any-current or new historical fallback.
+    const historical=await read('/contents/'+path+'?ref='+p.headSha);
+    fail(historical.type==='file'&&historical.path===path&&historical.sha===expected);
+    if(sourceCommit!==p.headSha){
+      const current=await read('/contents/'+path+'?ref='+sourceCommit);
+      const compatible=path==='scripts/gates/evidence-assets.mjs'?CURRENT_ASSET_ADAPTERS:[expected];
+      fail(current.type==='file'&&current.path===path&&compatible.includes(current.sha));
     }
   }
   const receipt={repositoryId:p.repositoryId,ownerId:p.ownerId,releaseId:p.releaseId,tag:p.tag,targetCommit:p.targetCommit,

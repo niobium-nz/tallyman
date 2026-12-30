@@ -228,6 +228,25 @@ test('cohort archive and telemetry names and bounds, telemetry digest required',
   assert.equal(saved.name, `telemetry-${digest(BYTES)}.bin`);
   assert.equal(f.posts().length, 2);
 });
+test('private non-telemetry record uses its own exact digest name and bounded size', async () => {
+  const scope = 'cohort-' + 'a'.repeat(32), f = fixture(), store = f.store(), release = await store.createRelease(scope);
+  assert.equal(LARGE_LIMITS.record, 8 * 1024 * 1024);
+  await assert.rejects(store.put(scope, 'record', '0'.repeat(64), release, BYTES), { code: 'asset_input_digest_mismatch' });
+  await assert.rejects(store.put(scope, 'record', null, release, BYTES), { code: 'asset_name_invalid' });
+  await assert.rejects(store.put(scope, 'record', digest(BYTES), release, Buffer.alloc(LARGE_LIMITS.record + 1)), { code: 'asset_size_invalid' });
+  assert.equal(f.posts().length, 1);
+  const receipt = await store.put(scope, 'record', digest(BYTES), release, BYTES);
+  assert.equal(receipt.name, `evidence-record-${digest(BYTES)}.bin`);
+  assert.deepEqual(await f.store().get(scope, 'record', digest(BYTES), receipt), BYTES);
+  await assert.rejects(f.store().get(scope, 'telemetry', digest(BYTES), receipt), { code: 'asset_receipt_invalid' });
+  await assert.rejects(f.store().get(scope, 'record', '0'.repeat(64), receipt), { code: 'asset_receipt_invalid' });
+  assert.equal(f.posts().length, 2);
+});
+test('isolated proof namespace cannot store a private record', async () => {
+  const f = fixture(), store = f.store(), release = await store.createRelease(SCOPE);
+  await assert.rejects(store.put(SCOPE, 'record', digest(BYTES), release, BYTES), { code: 'asset_name_invalid' });
+  assert.equal(f.posts().length, 1);
+});
 test('duplicate or incomplete asset inventory stops without upload, including starter assets', async () => {
   const f = fixture(), store = f.store(), receipt = await store.createRelease(SCOPE);
   f.assets.push({ id: 92, name: NAME, state: 'starter' });

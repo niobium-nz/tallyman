@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdtemp, mkdir, readFile, rm, writeFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { createPhaseEvidenceWriter } from '../../scripts/gates/phase-evidence-writer.mjs';
 import { tmpdir } from 'node:os';
 import { prepareFixtures, validateRequest, argumentsFor } from '../../scripts/gates/prepare-fixtures.mjs';
 import { buildFixtureBatch } from '../../scripts/gates/fixture.mjs';
@@ -216,4 +218,25 @@ test('preparation receipt preserves the batch timestamp across second boundaries
   assert.equal(audit.created_at, receipt.createdAt);
   assert.equal(audit.details_json, batch.statements[0].params.at(-1));
   assert.ok(receipt.completedAt > receipt.createdAt);
+});
+
+test('fixture preparation rejects a fabricated protected writer before its batch',async t=>{
+ const s=await setup(t);await assert.rejects(prepareFixtures({...s.options,phaseEvidenceWriter:{writeJSON:async()=>{throw Error('not authorized matrix');}}}),{code:'phase_evidence_writer_binding_invalid'});assert.equal(s.state.batchCalls,0);
+});
+test('protected writer seam durably records exact intent before the existing fictional D1 batch and result immediately after',async t=>{
+ const s=await setup(t),directory=s.options.outputDir;await mkdir(directory,{mode:0o700});
+ const digest=b=>createHash('sha256').update(b).digest('hex'),blob=b=>createHash('sha1').update('blob '+b.length+'\0').update(b).digest('hex');
+ const targetDigest='a'.repeat(64),scope='cohort-'+targetDigest.slice(0,32),repositoryId=60,ownerId=61,files=new Map();
+ const originalId=`release-${s.context.runId}-${s.context.runAttempt}-staging`,recordDigest=digest(s.db.prepare('SELECT details_json FROM audit_events WHERE id=?').get(originalId).details_json);
+ const context={targetDigest,epochClaimDigest:'b'.repeat(64),custodyResultDigest:'c'.repeat(64),
+  original:{...s.request.release,bytesDigest:s.release.bytesDigest,recordDigest},controller:{commit:s.context.commit,runId:'999999',runAttempt:'1',repositoryId:55},
+  predecessorReceiptDigest:'d'.repeat(64),phase:'pilot-prepare',repositoryId,ownerId};
+ const release={repositoryId,ownerId,tag:'tallyman-evidence-v1-'+scope,releaseId:91,targetCommit:'1'.repeat(40)};
+ const writer=await createPhaseEvidenceWriter({context,localRoot:directory,release,verifyContext:async()=>structuredClone(context),small:{
+  requireAbsent:async(sc,n)=>{assert.equal(sc,scope);assert.ok(!files.has(n));},put:async(sc,n,b)=>{assert.equal(sc,scope);assert.ok(!files.has(n));files.set(n,Buffer.from(b));return {repositoryId,ownerId,path:'gate-evidence/v1/'+scope+'/'+n,branch:'main',commit:'2'.repeat(40),blobSha:blob(b),sha256:digest(b),size:b.length};},
+  get:async(sc,n)=>{assert.equal(sc,scope);return Buffer.from(files.get(n));}},large:{put:async()=>assert.fail('unexpected large'),get:async()=>assert.fail('unexpected large')}});
+ await writer.begin();s.state.beforeBatch=()=>{assert.ok(files.has('phases/pilot-prepare/phase-intent.json')&&files.has('phases/pilot-prepare/intent.json')&&files.has('phases/pilot-prepare/slot-intent.json'));assert.ok(!files.has('phases/pilot-prepare/result.json'));};
+ const result=await prepareFixtures({...s.options,phaseEvidenceWriter:writer});assert.equal(result.jobs,245);assert.equal(s.state.batchCalls,1);
+ assert.ok(files.has('phases/pilot-prepare/result.json')&&files.has('phases/pilot-prepare/slot-result.json'));await writer.finish();
+ assert.deepEqual(files.get('phases/pilot-prepare/result.json'),await readFile(join(directory,'result.json')));
 });

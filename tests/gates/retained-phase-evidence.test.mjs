@@ -1,0 +1,181 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdir} from 'node:fs/promises';
+import {join} from 'node:path';
+import {retainedFixture,target,scope,pub,priv,up,cdn,repositoryId,ownerId,encode,sha,blob} from './fictional-retained-custody.mjs';
+import {verifyRetainedEpochEvidence,isVerifiedRetainedEpochEvidence,rehydratePhaseEvidence,isVerifiedRetainedPhase,readRetainedPhaseSlot,readRetainedQueueFacts} from '../../scripts/gates/retained-phase-evidence.mjs';
+import {proposeHeldEpochClaim} from '../../scripts/gates/held-epoch-contract.mjs';
+import {createPhaseEvidenceWriter,PHASE_EVIDENCE_LAYOUTS} from '../../scripts/gates/phase-evidence-writer.mjs';
+import {verifyFixedCapturePlan,captureProtectedScenario} from '../../scripts/gates/protected-capture.mjs';
+import {FIXTURE_PHASE_SEQUENCE,isVerifiedPhasePrefix,verifyPhasePrefix,rehydratePhasePrefix,proposeNextFixturePhase} from '../../scripts/gates/phase-sequence.mjs';
+const at=1800000000;
+async function setup(t,{large=false,phase='capture-queue-facts'}={}){
+ const initial=await retainedFixture(t),custody=await initial.verify();
+ const original={...custody.source,bytesDigest:custody.release.bytesDigest,recordDigest:custody.recordDigest};
+ const identity={repositoryId,ownerId},files=new Map(),assets=new Map(),calls=[];
+ const epochController={commit:original.commit,runId:'103',runAttempt:'1',repositoryId:custody.repositoryId};
+ const phaseController={commit:original.commit,runId:'104',runAttempt:'1',repositoryId:custody.repositoryId};
+ let parent=custody.resultReceipt.commit,seq=0;
+ const filePath=name=>'gate-evidence/v1/'+scope+'/'+name;
+ function put(name,bytes){
+  const path=filePath(name),commit=sha(Buffer.from('fictional-phase-commit-'+(++seq))).slice(0,40);
+  const receipt={path,branch:'main',size:bytes.length,sha256:sha(bytes),blobSha:blob(bytes),...identity,commit};
+  files.set(path,{receipt,bytes:Buffer.from(bytes),parent});parent=commit;return receipt;
+ }
+ function read(name){return files.get(filePath(name));}
+ function rewrite(name,value){const f=read(name),bytes=encode(value);f.bytes=bytes;f.receipt={...f.receipt,size:bytes.length,sha256:sha(bytes),blobSha:blob(bytes)};return f.receipt;}
+ const i={schemaVersion:1,state:'claim_intent',target,targetDigest:custody.targetDigest,original,custodyResultReceipt:custody.resultReceipt,controller:epochController,
+  ownerProofDigests:{headroom:'a'.repeat(64),quiescence:'b'.repeat(64),review:'c'.repeat(64)},createdAt:at};
+ const ir=put('epoch/claim-intent.json',encode(i));
+ const source={commit:original.commit,runId:original.runId,runAttempt:original.runAttempt,artifactDigest:original.artifactDigest,bytesDigest:original.bytesDigest,versionId:original.versionId};
+ const releaseRaw=JSON.stringify({schemaVersion:1,environment:'staging',state:'passed',scansPaused:true,commit:source.commit,runId:source.runId,runAttempt:source.runAttempt,artifactDigest:source.artifactDigest,deployedVersion:source.versionId,smokeCoverage:'empty'});
+ const claim=proposeHeldEpochClaim({hold:'held-v1',target,rows:[],source,originalReleaseRaw:releaseRaw,privateIntentDigest:ir.sha256,createdAt:at}).claim;
+ const claimDigest=sha(claim.details_json);
+ const er={schemaVersion:1,state:'claimed',controller:epochController,targetDigest:custody.targetDigest,original,custodyResultDigest:custody.resultReceipt.sha256,intentDigest:ir.sha256,intentReceipt:ir,claimDigest};
+ const epochReceipt=put('epoch/claim-result.json',encode(er));
+ const archive=custody.privateArchiveReceipt,release={repositoryId,ownerId,tag:archive.tag,releaseId:archive.releaseId,targetCommit:archive.targetCommit};
+ const binding={targetDigest:custody.targetDigest,epochClaimDigest:claimDigest,custodyResultDigest:custody.resultReceipt.sha256,original,controller:phaseController,predecessorReceiptDigest:epochReceipt.sha256,phase,repositoryId,ownerId};
+ const dir=join(initial.s.privateRoot,'phase-writer');await mkdir(dir,{mode:0o700});
+ const writer=await createPhaseEvidenceWriter({context:binding,localRoot:dir,release,verifyContext:async()=>structuredClone(binding),small:{
+  requireAbsent:async(s,n)=>{assert.equal(s,scope);assert.ok(!read(n));},put:async(s,n,b)=>{assert.equal(s,scope);return put(n,b);},get:async(s,n,r)=>{assert.equal(s,scope);assert.deepEqual(read(n).receipt,r);return Buffer.from(read(n).bytes);}},large:{
+  put:async(s,k,d,r,b)=>{assert.equal(s,scope);const asset={...r,assetId:997,name:(k==='record'?'evidence-record-':'telemetry-')+d+'.bin',size:b.length,sha256:d};assets.set(asset.assetId,{receipt:asset,bytes:Buffer.from(b)});return asset;},get:async(s,k,d,r)=>{assert.equal(s,scope);assert.deepEqual(assets.get(r.assetId).receipt,r);return Buffer.from(assets.get(r.assetId).bytes);}}});
+ const facts=large?Buffer.alloc(600000,42):Buffer.from('{"fictional":true}\n');await writer.begin();if(phase==='capture-queue-facts')await writer.writeRaw('facts',facts);else{assert.equal(phase,'pilot-prepare');await writer.writeJSON('intent',{fictional:true});await writer.writeJSON('result',{fictional:true});}await writer.finish();
+ const f={initial,custody,original,identity,files,assets,read,rewrite,calls,claim,epochController,phaseController,phase,binding,facts,main:parent,publicMain:original.commit};
+ const workflows={
+  'staging-gate-epoch-claim.yml':{id:90,path:'.github/workflows/staging-gate-epoch-claim.yml',name:'Protected staging gate epoch claim',state:'active',job:'epoch-claim',step:'Claim exact held staging gate epoch'},
+  'staging-gate-phase.yml':{id:91,path:'.github/workflows/staging-gate-phase.yml',name:'Protected staging gate phase',state:'active',job:'gate-phase',step:'Execute exact held staging gate phase'}};
+ const native=(c,w,name=phase)=>({run:{display_title:w.job==='epoch-claim'?'Tallyman staging gate epoch claim':'Tallyman staging gate phase: '+name,id:Number(c.runId),workflow_id:w.id,path:w.path,event:'workflow_dispatch',head_branch:'main',head_sha:c.commit,run_attempt:1,status:'completed',conclusion:'success',repository:{id:c.repositoryId,full_name:'niobium-nz/tallyman'},head_repository:{id:c.repositoryId,full_name:'niobium-nz/tallyman'}},job:{id:Number(c.runId)+1000,name:w.job,run_id:Number(c.runId),run_attempt:1,head_sha:c.commit,head_branch:'main',status:'completed',conclusion:'success',steps:[{name:w.step,status:'completed',conclusion:'success'}]}});
+ f.epochNative=native(epochController,workflows['staging-gate-epoch-claim.yml']);f.phaseNative=native(phaseController,workflows['staging-gate-phase.yml']);f.additionalNative=[];f.lastPhaseDigest=read('phases/'+phase+'/phase-result.json').receipt.sha256;
+ f.newWriter=async(name,outputRoot)=>{
+  const c={...phaseController,runId:String(105+f.additionalNative.length)},b={...binding,phase:name,controller:c,predecessorReceiptDigest:f.lastPhaseDigest};
+  const directory=outputRoot?join(outputRoot,'phase-evidence',name):join(initial.s.privateRoot,'phase-'+name);await mkdir(directory,{recursive:true,mode:0o700});
+  const w=await createPhaseEvidenceWriter({context:b,localRoot:directory,release,verifyContext:async()=>structuredClone(b),small:{
+    requireAbsent:async(s,n)=>{assert.equal(s,scope);assert.ok(!read(n));},put:async(s,n,bytes)=>{assert.equal(s,scope);const r=put(n,bytes);f.main=parent;return r;},get:async(s,n,r)=>{assert.equal(s,scope);assert.deepEqual(read(n).receipt,r);return Buffer.from(read(n).bytes);}},large:{
+    put:async(s,k,d,r,bytes)=>{const a={...r,assetId:997+assets.size,name:(k==='record'?'evidence-record-':'telemetry-')+d+'.bin',size:bytes.length,sha256:d};assets.set(a.assetId,{receipt:a,bytes:Buffer.from(bytes)});return a;},get:async(s,k,d,r)=>Buffer.from(assets.get(r.assetId).bytes)}});
+  const complete=async()=>{const result=await w.finish();f.lastPhaseDigest=result.sha256;f.additionalNative.push(native(c,workflows['staging-gate-phase.yml'],name));return result;};
+  return {w,b,directory,complete};
+ };
+ f.appendPhase=async(name,overrides={})=>{const {w,complete}=await f.newWriter(name);await w.begin();for(const slot of PHASE_EVIDENCE_LAYOUTS[name]){if(slot.optional&&!Object.hasOwn(overrides,slot.name))continue;const value=overrides[slot.name]??(slot.name.startsWith('deployment-')?{state:slot.name.slice(11)}:{fictional:name,slot:slot.name});if(slot.kind==='json')await w.writeJSON(slot.name,value);else await w.writeRaw(slot.name,Buffer.isBuffer(value)?value:Buffer.from(JSON.stringify(value)+'\n'));}await complete();};
+ const ghFetch=async(u,o)=>{
+  calls.push(u);assert.equal(o.method,'GET');assert.equal(o.headers.Authorization,'Bearer fictional-github');assert.equal(o.redirect,'error');
+  if(u===pub)return Response.json({id:custody.repositoryId,full_name:'niobium-nz/tallyman',default_branch:'main'});
+  if(u===pub+'/branches/main')return Response.json({name:'main',commit:{sha:f.publicMain}});
+  if(u.startsWith(pub+'/actions/workflows/')){const w=workflows[u.split('/').at(-1)];assert.ok(w);const {job,step,...row}=w;return Response.json(row);}
+  for(const n of [f.epochNative,f.phaseNative,...f.additionalNative]){if(u===pub+'/actions/runs/'+n.run.id)return Response.json(n.run);if(u===pub+'/actions/runs/'+n.run.id+'/attempts/1/jobs?per_page=100')return Response.json({total_count:1,jobs:[n.job]});}
+  assert.fail('unexpected public read');
+ };
+ const evidenceFetch=async(u,o)=>{
+  calls.push(u);assert.equal(o.method??'GET','GET');
+  if(u===cdn){assert.deepEqual(o.headers,{Accept:'application/octet-stream'});return new Response(assets.get(f.readAsset??997).bytes,{headers:{'content-type':'application/octet-stream'}});}
+  assert.equal(o.headers.Authorization,'Bearer fictional-evidence');const override=f.override?.(u,o);if(override!==undefined)return override;
+  if(u===priv)return Response.json(initial.p.repo);
+  if(u===priv+'/branches/main')return Response.json({name:'main',commit:{sha:f.main}});
+  if(u===priv+'/releases/'+release.releaseId)return Response.json({...initial.release});
+  const assetMetadata=entry=>({id:entry.receipt.assetId,name:entry.receipt.name,state:'uploaded',content_type:'application/octet-stream',size:entry.receipt.size,digest:'sha256:'+entry.receipt.sha256,url:priv+'/releases/assets/'+entry.receipt.assetId,uploader:initial.p.repo.owner});
+  if(u===priv+'/releases/'+release.releaseId+'/assets?per_page=100')return Response.json([...assets.values()].map(assetMetadata));
+  if(u.startsWith(priv+'/releases/assets/')){const id=Number(u.split('/').at(-1));f.readAsset=id;return o.headers.Accept==='application/octet-stream'?new Response(null,{status:302,headers:{Location:cdn}}):Response.json(assetMetadata(assets.get(id)));}
+  const url=new URL(u),suffix=url.pathname.slice(new URL(priv).pathname.length);
+  if(suffix==='/commits'){const e=files.get(url.searchParams.get('path'));assert.ok(e);return Response.json([{sha:e.receipt.commit}]);}
+  if(suffix.startsWith('/commits/')){const e=[...files.values()].find(e=>e.receipt.commit===suffix.split('/').at(-1));assert.ok(e);return Response.json({sha:e.receipt.commit,parents:[{sha:e.parent}],files:[{filename:e.receipt.path,status:'added',sha:e.receipt.blobSha}]});}
+  if(suffix.startsWith('/contents/')){const e=files.get(suffix.slice(10)),ref=url.searchParams.get('ref');assert.ok(e);if(ref===e.parent)return new Response(null,{status:404});assert.ok([e.receipt.commit,'main'].includes(ref));return Response.json({type:'file',name:e.receipt.path.split('/').at(-1),path:e.receipt.path,size:e.bytes.length,sha:e.receipt.blobSha,encoding:'base64',content:e.bytes.toString('base64')});}
+  assert.fail('unexpected private read');
+ };
+ const auth={ghToken:'fictional-github',evidenceToken:'fictional-evidence',ghFetch,evidenceFetch};
+ f.auth=auth;f.verifyEpoch=patch=>verifyRetainedEpochEvidence({custody,target,hold:'held-v1',rows:[claim],...auth,...patch});
+ f.verifyPhase=async patch=>rehydratePhaseEvidence({custody,epoch:await f.verifyEpoch(),phase,...auth,...patch});
+ return f;
+}
+test('genuine retained epoch plus native successful phase produces strictly branded exact raw facts copy',async t=>{
+ const f=await setup(t),e=await f.verifyEpoch();assert.ok(isVerifiedRetainedEpochEvidence(e)&&Object.isFrozen(e));assert.equal(isVerifiedRetainedEpochEvidence({...e}),false);
+ const p=await f.verifyPhase({epoch:e});assert.ok(isVerifiedRetainedPhase(p)&&Object.isFrozen(p));assert.equal(isVerifiedRetainedPhase({...p}),false);
+ const facts=readRetainedQueueFacts(p);assert.deepEqual(facts.bytes,f.facts);assert.equal(facts.sha256,sha(f.facts));facts.bytes[0]^=1;assert.deepEqual(readRetainedQueueFacts(p).bytes,f.facts);
+ assert.throws(()=>readRetainedQueueFacts({...p}));assert.throws(()=>readRetainedPhaseSlot(p,'arbitrary'));assert.ok(f.calls.every(u=>!u.includes('/actions/artifacts')));
+});
+test('exact same-custody record asset readback supports facts above Contents cap',async t=>{const f=await setup(t,{large:true}),p=await f.verifyPhase();assert.deepEqual(readRetainedQueueFacts(p).bytes,f.facts);assert.ok(f.calls.includes(cdn));});
+for(const [name,mutate] of [
+ ['failed epoch native',f=>f.epochNative.run.conclusion='failure'],['skipped epoch native',f=>f.epochNative.job.steps[0].conclusion='skipped'],
+ ['wrong epoch intent version',f=>{const i=JSON.parse(f.read('epoch/claim-intent.json').bytes);i.original.versionId='other-version';f.rewrite('epoch/claim-intent.json',i);}],
+ ['wrong epoch result linkage',f=>{const r=JSON.parse(f.read('epoch/claim-result.json').bytes);r.claimDigest='0'.repeat(64);f.rewrite('epoch/claim-result.json',r);}],
+ ['epoch result ambiguous history',f=>{f.override=u=>u.includes('/commits?')&&u.includes(encodeURIComponent('epoch/claim-result.json'))?Response.json([{sha:'1'.repeat(40)},{sha:'2'.repeat(40)}]):undefined;}],
+])test(name+' refuses',async t=>{const f=await setup(t);mutate(f);await assert.rejects(f.verifyEpoch());});
+for(const [name,mutate] of [
+ ['failed phase native',f=>f.phaseNative.run.conclusion='failure'],['skipped phase step',f=>f.phaseNative.job.steps[0].conclusion='skipped'],['wrong native attempt',f=>f.phaseNative.run.run_attempt=2],['wrong native dispatch phase',f=>f.phaseNative.run.display_title='Tallyman staging gate phase: pilot-prepare'],
+ ['wrong phase original source',f=>{const r=JSON.parse(f.read('phases/'+f.phase+'/phase-result.json').bytes);r.binding.original.versionId='different-version';f.rewrite('phases/'+f.phase+'/phase-result.json',r);}],
+ ['wrong predecessor',f=>{const r=JSON.parse(f.read('phases/'+f.phase+'/phase-result.json').bytes);r.binding.predecessorReceiptDigest='0'.repeat(64);f.rewrite('phases/'+f.phase+'/phase-result.json',r);}],
+ ['missing required slot',f=>{const r=JSON.parse(f.read('phases/'+f.phase+'/phase-result.json').bytes);r.outputs=[];f.rewrite('phases/'+f.phase+'/phase-result.json',r);}],
+ ['unrelated private commit between slot and result',f=>{f.read('phases/'+f.phase+'/phase-result.json').parent='0'.repeat(40);}],
+ ['wrong current raw bytes',f=>{const d=f.read('phases/'+f.phase+'/facts.bin');d.bytes=Buffer.from(d.bytes);d.bytes[0]^=1;}],
+ ['wrong data manifest digest',f=>{const m=JSON.parse(f.read('phases/'+f.phase+'/slot-facts.json').bytes);m.digest='0'.repeat(64);f.rewrite('phases/'+f.phase+'/slot-facts.json',m);}],
+ ['wrong current main',f=>{f.publicMain='0'.repeat(40);}],
+])test(name+' refuses',async t=>{const f=await setup(t);mutate(f);await assert.rejects(f.verifyPhase());});
+test('forged epoch or predecessor/custody and absent current claim rows reject',async t=>{const f=await setup(t),e=await f.verifyEpoch();await assert.rejects(f.verifyEpoch({rows:[]}));await assert.rejects(f.verifyEpoch({hold:'unclaimed-v1'}));await assert.rejects(f.verifyEpoch({custody:{...f.custody}}));await assert.rejects(f.verifyPhase({epoch:{...e}}));await assert.rejects(f.verifyPhase({epoch:e,predecessor:{...e}}));});
+test('corrupt raw large facts and conflicting original draft receipt fail closed',async t=>{
+ const f=await setup(t,{large:true});f.assets.get(997).bytes[0]^=1;await assert.rejects(f.verifyPhase());
+ const g=await setup(t,{large:true});g.initial.release.target_commitish='0'.repeat(40);await assert.rejects(g.verifyPhase());
+});
+test('phase result path with ambiguous history or extra commit file refuses',async t=>{
+ const f=await setup(t);f.override=u=>u.includes('/commits?')&&u.includes(encodeURIComponent('phases/'+f.phase+'/phase-result.json'))?Response.json([{sha:'1'.repeat(40)},{sha:'2'.repeat(40)}]):undefined;await assert.rejects(f.verifyPhase());
+ const g=await setup(t),r=g.read('phases/'+g.phase+'/phase-result.json');g.override=u=>u.includes('/commits/'+r.receipt.commit)?Response.json({sha:r.receipt.commit,parents:[{sha:r.parent}],files:[{filename:r.receipt.path,status:'added',sha:r.receipt.blobSha},{filename:'unexpected',status:'added',sha:'3'.repeat(40)}]}):undefined;await assert.rejects(g.verifyPhase());
+});
+
+
+test('fixed genuine empty and one-phase prefix gives the exact next binding, not authorization',async t=>{
+ const f=await setup(t,{phase:'pilot-prepare'}),epoch=await f.verifyEpoch();
+ const empty=verifyPhasePrefix({custody:f.custody,epoch,phases:[]});assert.equal(empty.next,'pilot-prepare');assert.ok(isVerifiedPhasePrefix(empty));
+ assert.deepEqual(proposeNextFixturePhase({prefix:empty,phase:'pilot-prepare',controller:f.phaseController}),f.binding);
+ const first=await f.verifyPhase({epoch}),one=verifyPhasePrefix({custody:f.custody,epoch,phases:[first]});
+ assert.equal(one.next,'pilot-resume');const next={...f.phaseController,runId:'105'};
+ const b=proposeNextFixturePhase({prefix:one,phase:'pilot-resume',controller:next});assert.equal(b.predecessorReceiptDigest,first.resultReceipt.sha256);assert.equal(b.phase,'pilot-resume');assert.deepEqual(b.controller,next);
+ const rehydrated=await rehydratePhasePrefix({custody:f.custody,epoch,next:'pilot-resume',...f.auth});assert.equal(rehydrated.next,'pilot-resume');assert.deepEqual(rehydrated.usedRunIds,one.usedRunIds);
+ assert.equal(one.disposition,'retained_prefix_only');assert.ok(Object.isFrozen(one.phases));assert.ok(Object.isFrozen(b.controller));
+});
+test('fixed phase prefix rejects skipped phase, forged phase and epoch, current run collision or wrong source',async t=>{
+ const f=await setup(t),epoch=await f.verifyEpoch(),facts=await f.verifyPhase({epoch});
+ assert.throws(()=>verifyPhasePrefix({custody:f.custody,epoch,phases:[facts]}));
+ assert.throws(()=>verifyPhasePrefix({custody:f.custody,epoch:{...epoch},phases:[]}));
+ const g=await setup(t,{phase:'pilot-prepare'}),e=await g.verifyEpoch(),p=await g.verifyPhase({epoch:e});
+ const prefix=verifyPhasePrefix({custody:g.custody,epoch:e,phases:[p]});
+ for(const phases of [[{...p}],[p,p],[facts]])assert.throws(()=>verifyPhasePrefix({custody:g.custody,epoch:e,phases}));
+ for(const controller of [g.phaseController,g.epochController,{...g.phaseController,runId:g.custody.controller.runId},{...g.phaseController,runId:g.original.runId},{...g.phaseController,runId:'105',commit:'0'.repeat(40)},{...g.phaseController,runId:'105',runAttempt:'2'}])assert.throws(()=>proposeNextFixturePhase({prefix,phase:'pilot-resume',controller}));
+ assert.throws(()=>proposeNextFixturePhase({prefix:{...prefix},phase:'pilot-resume',controller:{...g.phaseController,runId:'105'}}));
+ assert.throws(()=>proposeNextFixturePhase({prefix,phase:'pilot-start',controller:{...g.phaseController,runId:'105'}}));
+ await assert.rejects(rehydratePhasePrefix({custody:g.custody,epoch:e,next:'pilot-start',...g.auth}));
+});
+test('the ordered phase list is fixed and does not equate fixture evidence with closure/recovery',()=>{
+ assert.equal(FIXTURE_PHASE_SEQUENCE.length,32);assert.equal(new Set(FIXTURE_PHASE_SEQUENCE).size,32);
+ assert.ok(FIXTURE_PHASE_SEQUENCE.indexOf('pilot-resume')<FIXTURE_PHASE_SEQUENCE.indexOf('pilot-start'));
+ assert.equal(FIXTURE_PHASE_SEQUENCE[FIXTURE_PHASE_SEQUENCE.indexOf('capture-queue_over_limit')-1],'capture-queue-facts');
+ assert.ok(FIXTURE_PHASE_SEQUENCE.indexOf('retention-restore')<FIXTURE_PHASE_SEQUENCE.indexOf('capture-fetch_max_grid'));
+ assert.equal(FIXTURE_PHASE_SEQUENCE.at(-1),'capture-summary');assert.ok(!FIXTURE_PHASE_SEQUENCE.includes('epoch-close'));
+});
+test('private main change after genuine epoch read refuses otherwise valid phase history',async t=>{
+ const f=await setup(t,{phase:'pilot-prepare'}),epoch=await f.verifyEpoch();f.main='a'.repeat(40);
+ await assert.rejects(f.verifyPhase({epoch}),{code:'retained_phase_history_changed'});
+});
+
+
+test('native mock full fixed prefix binds retention window, rejects cropped plan, and captures once with real retained provenance',async t=>{
+ const f=await setup(t,{phase:'pilot-prepare'}),captureFrom=at+3600,to=captureFrom+100*3600,now=(to+60)*1000;
+ const run={schemaVersion:1,operation:'staging_retention_window',phase:'operations',state:'started',prepared:{target:{workerName:'tallyman-staging'},artifactDigest:f.original.artifactDigest,bytesDigest:f.original.bytesDigest},executionVersion:'fictional-retention-version',captureFrom,captureToExclusive:to,expectedInvocations:100,completedAt:captureFrom-60,scansPaused:true,workerHardOff:true,queuePaused:true};
+ const stopped={...run,state:'stopped',parent:run,completedAt:to+10};
+ for(const phase of FIXTURE_PHASE_SEQUENCE.slice(1,FIXTURE_PHASE_SEQUENCE.indexOf('capture-scheduled_operations'))){await f.appendPhase(phase,phase==='retention-operations-start'?{result:run}:phase==='retention-stop'?{result:stopped}:{});}
+ const epoch=await f.verifyEpoch(),prefix=await rehydratePhasePrefix({custody:f.custody,epoch,next:'capture-scheduled_operations',...f.auth});
+ const plan={id:'scheduled_operations',workerName:'tallyman-staging',versionId:run.executionVersion,from:captureFrom*1000,to:to*1000-1,expectedInvocations:100};
+ assert.equal(await verifyFixedCapturePlan({prefix,scenario:plan,now}),null);
+ await assert.rejects(verifyFixedCapturePlan({prefix,scenario:{...plan,from:plan.from+1},now}),{code:'protected_capture_plan_unverified'});
+ await assert.rejects(verifyFixedCapturePlan({prefix,scenario:{...plan,id:'fetch_max_grid'},now}),{code:'protected_capture_witness_required'});
+ const output=join(f.initial.s.privateRoot,'capture');await mkdir(join(output,'proofs'),{recursive:true,mode:0o700});
+ const {w,complete,directory}=await f.newWriter('capture-scheduled_operations',output);await w.begin();
+ const events=[];for(let i=0;i<100;i++){
+  const timestamp=captureFrom*1000+i*3600000,workers={scriptName:plan.workerName,scriptVersion:{id:plan.versionId},eventType:'cron'};
+  events.push({dataset:'cloudflare-workers',timestamp,$workers:{...workers,cpuTimeMs:0,wallTimeMs:12,outcome:'ok'},$metadata:{type:'cf-worker-event',id:'invoked-'+i,requestId:'request-'+i}});
+  events.push({dataset:'cloudflare-workers',timestamp,$workers:workers,$metadata:{type:'cf-worker-log',id:'log-'+i,requestId:'request-'+i,level:'log'},source:{event:'tallyman_scheduled_workload',schemaVersion:1,branch:'operations',completed:true,status:i<2?'worked':'idle',counts:{unpaidClaimsRecovered:0,paidClaimsUnknown:0,deadlineJobsCancelled:0,deadlinePaidUnknown:0,publishedJobs:0,deletedJobs:i<2?25:0,deletedSummaries:i<2?25:0,deletedAuditEvents:0}}});
+ }
+ let queries=0;await assert.rejects(captureProtectedScenario({prefix,scenario:plan,writer:w,outputDir:output,now:()=>now,env:{CLOUDFLARE_ACCOUNT_ID:'f'.repeat(32),CLOUDFLARE_API_TOKEN:'fictional'},fetcher:async()=>{queries++;}}),{code:'protected_capture_target_mismatch'});assert.equal(queries,0);
+ const supplied=structuredClone(plan),env={CLOUDFLARE_ACCOUNT_ID:target.accountId,CLOUDFLARE_API_TOKEN:'fictional'};
+ const capture=captureProtectedScenario({prefix,scenario:supplied,writer:w,outputDir:output,now:()=>now,env,fetcher:async(u,o)=>{queries++;assert.ok(u.includes('/accounts/'+target.accountId+'/'));assert.equal(o.headers.Authorization,'Bearer fictional');const req=JSON.parse(o.body);assert.deepEqual(req.timeframe,{from:plan.from,to:plan.to});return Response.json({success:true,result:{run:{status:'COMPLETED'},events:{count:events.length,events}}});}});
+ supplied.from++;env.CLOUDFLARE_ACCOUNT_ID='f'.repeat(32);env.CLOUDFLARE_API_TOKEN='changed-fictional';const result=await capture;
+ assert.equal(queries,1);assert.deepEqual(result,{scenario:'scheduled_operations',captureRecorded:true,acceptance:'not_evaluated'});await complete();
+ assert.ok(f.read('phases/capture-scheduled_operations/scenario-result.json'));const stored=JSON.parse(f.read('phases/capture-scheduled_operations/scenario-result.json').bytes);
+ assert.deepEqual(stored.partial.workload,{maximumInvocations:2,partialInvocations:0,idleInvocations:98});
+});

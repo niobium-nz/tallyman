@@ -15,7 +15,8 @@ import { inspectFixtureQueue, setFixtureQueueDelivery } from './queue-control.mj
 import { inspectRepairReady } from './repair-state.mjs';
 import { resolveFixtureRelease } from './release-record.mjs';
 import { validateHeadroom } from './start.mjs';
-import { gateError, privatePath, readPrivateJSON, writePrivateJSON } from './private-files.mjs';
+import { gateError, privatePath, readPrivateJSON } from './private-files.mjs';
+import { phaseJSONWriter } from './phase-evidence-writer.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const CRON = '*/15 * * * *';
@@ -152,6 +153,7 @@ export async function loadRepairContext({ activationFile, claimsFile, artifactDi
 
 /** Offline injection points only. Public callers must not print the returned private receipt. */
 export async function resumeFixtureDelivery(options) {
+  const writeEvidence = phaseJSONWriter({writer:options.phaseEvidenceWriter,phase:'oversized-resume',outputDir:options.outputDir});
   const context = await loadRepairContext(options);
   const { activation, claims, prepared, api, accountId, state, operator, now, source, createdAt, headroom, artifact } = context;
   requireRepairTime(context, MIN_REPAIR_RESUME_SECONDS);
@@ -170,7 +172,7 @@ export async function resumeFixtureDelivery(options) {
     artifactDigest: artifact.artifactDigest, bytesDigest: artifact.bytesDigest, activatedVersion: activation.activatedVersion,
     until: activation.until, journalId, proof: before.proof, queueSnapshot: queue, headroomReviewed: true, headroom,
     measurementGate: 'not_evaluated', quiescenceVerified: false };
-  await writePrivateJSON(join(output, 'intent.json'), intent);
+  await writeEvidence(join(output, 'intent.json'), intent);
   await inspectRepairWorker(context); await inspectRepairControls(context, cpu);
   validateHeadroom(headroom, now() * 1000, 100); requireRepairTime(context, MIN_REPAIR_RESUME_SECONDS);
   const ready = await inspectRepairReady({ operator, prepared, claims, activation, source, now: now() });
@@ -186,7 +188,7 @@ export async function resumeFixtureDelivery(options) {
   await setFixtureQueueDelivery({ api, accountId, state, paused: false, expected: queue.stableConfig,
     recordIntent: async value => {
       check(value.beforePaused === true && value.changed === true, 'resume_queue_already_enabled');
-      await writePrivateJSON(join(output, 'queue-intent.json'), value);
+      await writeEvidence(join(output, 'queue-intent.json'), value);
       await inspectRepairWorker(context); await inspectRepairControls(context, cpu);
       validateHeadroom(headroom, now() * 1000, 100); requireRepairTime(context, MIN_REPAIR_RESUME_SECONDS);
       const finalReady = await inspectRepairReady({ operator, prepared, claims, activation, source, now: now() });
@@ -196,13 +198,13 @@ export async function resumeFixtureDelivery(options) {
       // Consumers may advance immediately. Do not reassert pending job states after enabling delivery.
       await inspectRepairWorker(context); await inspectRepairControls(context, cpu);
       validateHeadroom(headroom, now() * 1000, 100); requireRepairTime(context);
-      await writePrivateJSON(join(output, 'queue-result.json'), value);
+      await writeEvidence(join(output, 'queue-result.json'), value);
     } });
   const completedAt = now();
   check(integer(completedAt) && completedAt >= createdAt, 'resume_clock_changed'); requireRepairTime(context);
   const receipt = { ...intent, state: 'resumed', completedAt, queuePaused: false,
     scansPaused: false, workerHardOff: false, recoveredJobs: 25 };
-  await writePrivateJSON(join(output, 'result.json'), receipt);
+  await writeEvidence(join(output, 'result.json'), receipt);
   return receipt;
 }
 

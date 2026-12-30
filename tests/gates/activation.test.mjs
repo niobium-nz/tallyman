@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSync, readdirSync } from 'node:fs';
 import { buildFixtureBatch } from '../../scripts/gates/fixture.mjs';
-import { buildFixtureActivation } from '../../scripts/gates/activation.mjs';
+import { createHash } from 'node:crypto';
+import { buildFixtureActivation, buildPilotQueueResumeAdmission, verifyPilotQueueResumeAdmission } from '../../scripts/gates/activation.mjs';
 
 const NOW = Date.parse('2027-01-06T12:00:00Z') / 1000, DAY = 86400;
 const COMMIT = 'a'.repeat(40), ARTIFACT = 'b'.repeat(64), BYTES = 'c'.repeat(64);
@@ -293,4 +294,128 @@ test('a failure in the final pause-clear statement rolls back both the marker an
   assert.equal(db.prepare('SELECT enabled FROM businesses').get().enabled, 0);
   assert.equal(db.prepare('SELECT scans_paused FROM operational_control').get().scans_paused, 1);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM audit_events WHERE id=?').get(batch.approvalId).n, 0);
+});
+
+const releaseRecordId='release-123-1-staging';
+const rawRelease=JSON.stringify({schemaVersion:1,environment:'staging',state:'passed',scansPaused:true,commit:COMMIT,runId:'123',runAttempt:'1',
+  artifactDigest:ARTIFACT,bytesDigest:BYTES,deployedVersion:'staging-version',smokeCoverage:'empty'});
+const recordHash=raw=>createHash('sha256').update(raw).digest('hex');
+function seedOriginal(db,raw=rawRelease){db.prepare("INSERT INTO audit_events VALUES(?,'release_record','release',?,?)").run(releaseRecordId,NOW-1,raw);}
+const selector=(prepared,overrides={})=>buildPilotQueueResumeAdmission({prepared,now:NOW,until:NOW+26*3600,cpuSnapshot:null,originalReleaseRaw:rawRelease,recordDigest:recordHash(rawRelease),...overrides});
+function evaluateSelector(db,statement,expected){
+  const before=snapshot(db);
+  assert.match(statement.sql,/^SELECT CASE WHEN/);
+  assert.doesNotMatch(statement.sql,/\b(?:INSERT|UPDATE|DELETE|REPLACE|PRAGMA|ATTACH|DROP)\b/i);
+  const rows=db.prepare(statement.sql).all(...statement.params);
+  assert.deepEqual(rows.map(r=>({...r})),[{admitted:expected?1:0}]);
+  if(expected)assert.equal(verifyPilotQueueResumeAdmission(rows),true);
+  else assert.throws(()=>verifyPilotQueueResumeAdmission(rows),{code:'pilot_resume_not_admitted'});
+  assert.equal(snapshot(db),before);
+}
+test('pilot resume selector admits only canonical untouched 245-job paused original release, no effect',async()=>{
+  const db=database(),prepared=await preparedFixture(db);seedOriginal(db);
+  const statement=await selector(prepared);
+  assert.ok(Object.isFrozen(statement)&&Object.isFrozen(statement.params)&&statement.params.length<=100);
+  evaluateSelector(db,statement,true);
+  db.exec("UPDATE monthly_budgets SET cap_microusd=612500; UPDATE spending_phases SET cumulative_cap_microusd=612500 WHERE id='development'");
+  evaluateSelector(db,statement,true);
+});
+test('pilot resume selector rejects absent/ambiguous/malformed readback, never coerces string or boolean',()=>{
+  for(const rows of [undefined,null,[],[{admitted:0}],[{admitted:1},{admitted:1}],[{admitted:'1'}],[{admitted:true}],[{admitted:1,extra:true}]])
+    assert.throws(()=>verifyPilotQueueResumeAdmission(rows),{code:'pilot_resume_not_admitted'});
+});
+test('pilot resume selector cannot accept oversized or tampered original source/record/digest',async()=>{
+  const db=database(),prepared=await preparedFixture(db);
+  const wrong=JSON.stringify({...JSON.parse(rawRelease),deployedVersion:'wrong-version'});
+  for(const overrides of [{originalReleaseRaw:wrong,recordDigest:recordHash(wrong)},{recordDigest:'0'.repeat(64)},
+    {originalReleaseRaw:' '+rawRelease,recordDigest:recordHash(' '+rawRelease)},{prepared:{...prepared,bytesDigest:'0'.repeat(64)}},
+    {prepared:{...prepared,request:{...prepared.request,release:{...prepared.request.release,commit:'0'.repeat(40)}}}},
+    {prepared:{...prepared,request:{...prepared.request,release:{...prepared.request.release,runAttempt:'2'}}}},
+    {prepared:{...prepared,request:{...prepared.request,release:{...prepared.request.release,versionId:'different-version'}}}},
+    {extra:true}])await assert.rejects(selector(prepared,overrides));
+  const other=database(),oversized=await preparedFixture(other,{stage:'oversized'});
+  await assert.rejects(selector(oversized),{code:'pilot_resume_not_pilot'});
+});
+test('pilot resume selector exact D1 original passed record bytes, not another release or reinstated record',async()=>{
+  for(const alter of [
+    db=>db.prepare('DELETE FROM audit_events WHERE id=?').run(releaseRecordId),
+    db=>db.prepare("UPDATE audit_events SET details_json=? WHERE id=?").run(rawRelease+' ',releaseRecordId),
+    db=>db.prepare("UPDATE audit_events SET event_type='other' WHERE id=?").run(releaseRecordId),
+    db=>db.prepare("UPDATE audit_events SET subject_id='other' WHERE id=?").run(releaseRecordId),
+  ]){
+    const db=database(),prepared=await preparedFixture(db);seedOriginal(db);const statement=await selector(prepared);
+    alter(db);evaluateSelector(db,statement,false);
+  }
+});
+test('pilot resume selector inherits activation control, prepared marker, touched jobs and budget refusals',async()=>{
+  for(const alter of [
+    db=>db.exec('UPDATE operational_control SET scans_paused=0'),
+    db=>db.exec('DELETE FROM operational_control'),
+    db=>db.exec('UPDATE recovery_control SET active=1'),
+    db=>db.exec(`UPDATE recovery_control SET blocked_before=${NOW}`),
+    db=>db.exec("UPDATE spending_phases SET enabled=0 WHERE id='development'"),
+    db=>db.exec("UPDATE spending_phases SET enabled=1 WHERE id='production'"),
+    db=>db.exec("UPDATE spending_phases SET cumulative_cap_microusd=612499 WHERE id='development'"),
+    db=>db.exec("UPDATE monthly_budgets SET cap_microusd=612499"),
+    (db,p)=>db.prepare("UPDATE audit_events SET details_json='{}' WHERE id=?").run(p.approvalId),
+    (db,p)=>db.prepare("INSERT INTO audit_events VALUES('other-prepared','staging_fixture_prepared',?,?,'{}')").run(p.approvalId,NOW),
+    db=>db.exec("UPDATE scans SET state='running'"),
+    db=>db.exec("UPDATE businesses SET enabled=1"),
+    db=>db.exec('DELETE FROM jobs WHERE id=(SELECT id FROM jobs LIMIT 1)'),
+    db=>db.exec("UPDATE jobs SET last_enqueued_at=1 WHERE id=(SELECT id FROM jobs LIMIT 1)"),
+    db=>db.exec("UPDATE jobs SET claim_token='touched' WHERE id=(SELECT id FROM jobs LIMIT 1)"),
+    db=>db.exec("UPDATE jobs SET observed_at=1 WHERE id=(SELECT id FROM jobs LIMIT 1)"),
+    db=>db.exec("UPDATE jobs SET provider_cost_microusd=0 WHERE id=(SELECT id FROM jobs LIMIT 1)"),
+  ]){
+    const db=database(),prepared=await preparedFixture(db);seedOriginal(db);const statement=await selector(prepared);
+    alter(db,prepared);evaluateSelector(db,statement,false);
+  }
+});
+test('wrong canonical job set refuses even with all counts and internally consistent job ID formula',async()=>{
+  const db=database(),prepared=await preparedFixture(db);seedOriginal(db);const statement=await selector(prepared);
+  // Fictional malicious/corrupt schema only: replace one keyword and all its
+  // jobs with a different identity while preserving counts and ID formula.
+  const id=db.prepare('SELECT id FROM keywords LIMIT 1').get().id;
+  db.exec('PRAGMA foreign_keys=OFF; DROP TRIGGER freeze_job_identity; DROP TRIGGER keyword_no_update');
+  db.prepare("UPDATE keywords SET id='substitute-keyword' WHERE id=?").run(id);
+  db.prepare("UPDATE jobs SET keyword_id='substitute-keyword',id=scan_id||':substitute-keyword:'||point_index WHERE keyword_id=?").run(id);
+  db.exec('PRAGMA foreign_keys=ON');
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM jobs').get().n,245);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM jobs WHERE id<>scan_id||':'||keyword_id||':'||point_index").get().n,0);
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
+  evaluateSelector(db,statement,false);
+});
+test('pilot resume selector refuses unrelated active scan/job, old unknown and any recovery residue',async()=>{
+  for(const state of ['pending','claimed','request_started','unknown','running-scan']){
+    const db=database(),old=await preparedFixture(db,{runId:'historical',stage:'oversized',createdAt:NOW-DAY,scheduledAt:NOW-DAY});
+    db.exec("UPDATE jobs SET state='cancelled'; UPDATE scans SET state='cancelled'");
+    const prepared=await preparedFixture(db);seedOriginal(db);const statement=await selector(prepared);
+    if(state==='running-scan')db.prepare("UPDATE scans SET state='running' WHERE id=?").run(old.scanIds[0]);
+    else db.prepare("UPDATE jobs SET state=?,paid_attempts=?,started_at=? WHERE id=(SELECT id FROM jobs WHERE scan_id=? LIMIT 1)")
+      .run(state,['request_started','unknown'].includes(state)?1:0,['request_started','unknown'].includes(state)?NOW-DAY:null,old.scanIds[0]);
+    evaluateSelector(db,statement,false);
+  }
+  for(const alter of [
+    db=>evidence(db,1,{startedAt:NOW-DAY}),
+    db=>db.exec("INSERT INTO recovery_reservations VALUES('lost','phase','development',1,1)"),
+    db=>db.exec("INSERT INTO recovery_slots VALUES('historical','old-slot','incident')"),
+  ]){
+    const db=database(),prepared=await preparedFixture(db);seedOriginal(db);const statement=await selector(prepared);alter(db);evaluateSelector(db,statement,false);
+  }
+});
+test('pilot resume selector binds CPU evidence exact bytes; null absence is not a CPU measurement',async()=>{
+  const db=database(),prepared=await preparedFixture(db);seedOriginal(db);
+  const raw=JSON.stringify(reviewedCpu());cpu(db,raw);
+  const statement=await selector(prepared,{cpuSnapshot:raw});evaluateSelector(db,statement,true);
+  db.exec("UPDATE audit_events SET event_type='other' WHERE id='cloudflare-usage-cpu-signal'");evaluateSelector(db,statement,false);
+  db.exec("UPDATE audit_events SET event_type='usage_cpu_signal' WHERE id='cloudflare-usage-cpu-signal'");
+  cpu(db,' '+raw);evaluateSelector(db,statement,false);
+  db.exec("DELETE FROM audit_events WHERE id='cloudflare-usage-cpu-signal'");evaluateSelector(db,statement,false);
+  evaluateSelector(db,await selector(prepared),true);
+  cpu(db,raw);evaluateSelector(db,await selector(prepared),false);
+});
+test('missing actual D1 schema is an error, never a synthesized zero/positive row',async()=>{
+  const db=new DatabaseSync(':memory:');opened.push(db);const existing=database(),prepared=await preparedFixture(existing),statement=await selector(prepared);
+  assert.throws(()=>db.prepare(statement.sql).all(...statement.params),/no such table/i);
+  assert.throws(()=>verifyPilotQueueResumeAdmission(undefined),{code:'pilot_resume_not_admitted'});
 });

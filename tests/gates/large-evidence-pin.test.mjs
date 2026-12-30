@@ -47,7 +47,7 @@ async function fixture(){
     if(url===pub+'/actions/workflows/evidence-assets-proof.yml')return Response.json(workflow);
     if(url===pub+'/actions/runs/89')return Response.json(run);
     if(url===pub+'/actions/runs/89/attempts/1/jobs?per_page=100')return Response.json({total_count:1,jobs:[job]});
-    const [path,ref]=url.split('/contents/')[1].split('?ref=');assert.ok([headSha,sourceCommit].includes(ref));return Response.json({type:'file',path,sha:f.blobs[path]});
+    const [path,ref]=url.split('/contents/')[1].split('?ref=');assert.ok([headSha,sourceCommit].includes(ref));return Response.json({type:'file',path,sha:(ref===sourceCommit?f.currentBlobs?.[path]:f.historicalBlobs?.[path])??f.blobs[path]});
   };
   f.verify=(patch={})=>verifyPinnedLargeProof({pin:JSON.stringify(pin),smallProof,ghToken:'fictional-github',evidenceToken:'fictional-evidence',fetcher,now,sourceCommit,...patch});
   return f;
@@ -77,3 +77,16 @@ for(const [name,change] of [
 ]){
   test(name+' refuses',async()=>{const f=await fixture();change(f);await assert.rejects(f.verify());});
 }
+
+const successor='772e2f27d46682922a634bbad8d5bc940acc704a';
+test('explicit reviewed current record adapter successor preserves exact historical proof',async()=>{
+  const f=await fixture();f.currentBlobs={'scripts/gates/evidence-assets.mjs':successor};
+  assert.ok(isVerifiedLargeProof(await f.verify()));
+});
+test('no arbitrary current adapter or historical-successor fallback',async()=>{
+  const f=await fixture();f.currentBlobs={'scripts/gates/evidence-assets.mjs':'e'.repeat(40)};
+  await assert.rejects(f.verify());
+  const g=await fixture();g.historicalBlobs={'scripts/gates/evidence-assets.mjs':successor};g.currentBlobs=g.historicalBlobs;
+  await assert.rejects(g.verify());
+  const h=await fixture();h.currentBlobs={'scripts/gates/evidence-store.mjs':successor};await assert.rejects(h.verify());
+});
