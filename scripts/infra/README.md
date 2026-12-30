@@ -104,3 +104,19 @@ Synthetic tests cover a clean bootstrap, separate environments, repeat-apply ide
 First merge and verify the optional-compatible code with the existing singleton machine policy and no monitoring input. Only after that release succeeds, the owner creates a separate service credential named `tallyman-production-monitor` without API privileges. The pair is stored privately in the `monitoring` environment only; its client ID alone is stored as `MONITORING_ACCESS_SERVICE_TOKEN_ID` in the production environment. No secret value or token resource/client ID enters the manifests or logs. Staging rejects a monitoring ID, and remains singleton.
 
 Serialize enrollment with all release and operator work. Run the protected production plan and require exactly one recorded machine-policy action, then the normal required-reviewer apply. Both verify the exact canonical current main and protected workflow context. Immediately before the sole PUT, repeat the exact preflight; after the PUT, independently verify the pair, unchanged remaining inventory and policy settings (only the include set and read-only policy update timestamps may differ), unchanged manifest, and managed DNS/TLS/anonymous readiness. The enrollment branch returns without entering generic reconciliation or recording any ownership checkpoint. The old primary selector must be exact and unchanged, and the managed policy must end with exactly two distinct direct service-token selectors, OR semantics, no other rules, unchanged decision/name/precedence and owner/app coverage. An unexpected policy, missing configured monitor in an existing pair, or other simultaneous infrastructure action stops. No token creation/rotation/delete occurs through infrastructure. Verify both applications and anonymous denial, owner policy and exact machine readback, then manually verify the fixed production health probe without activating its scheduled gate. No update to staging credentials, host, membership or provider controls.
+
+### Readback of the application policy mirror
+
+Cloudflare's application inventory can include a full mirror of the same two
+policies returned by the policies endpoint. The initial protected monitoring
+enrollment made its one intended machine-policy PUT; independent readback
+confirmed the exact original and monitor principals, unchanged owner policy and
+other resources. Its stricter readback reported failure because the application
+record mirrored the machine include list and updated timestamp. The corrected
+comparison verifies the exact two recorded IDs, full machine-selector semantics
+(or unchanged reference-only entries), and normalizes only the recorded
+machine entry's expected include and read-only timestamps. Preserve the mirror
+array shape/order, owner's entry and all other application/resource fields.
+Never repeat an already successful or ambiguous PUT to repair a local readback
+classification; use a read-only plan and exact actual state to qualify the
+already-enrolled pair.

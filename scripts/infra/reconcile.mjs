@@ -241,16 +241,52 @@ export async function reconcile({ api, config, state, peer, mode, save = async (
       machinePolicyMatches(before.servicePolicy, state, [ids[0]]) &&
       isDeepStrictEqual(changes(before, state, config), ['reconcile exact-token Service Auth policy']),
       'access_conflict', 'Monitoring enrollment preconditions changed before the policy update.');
+    // Cloudflare's application inventory may embed the same policy objects
+    // returned by the separate policies endpoint. Only the uniquely recorded
+    // machine entry's exact include set and read-only update timestamps may
+    // change in that mirror. Do not discard the app's whole policies array,
+    // owner entry, order, IDs, or other app fields. A missing mirror on both
+    // reads or unchanged ID/precedence references is also a valid shape.
+    const withoutExpectedChange = policy => Object.fromEntries(Object.entries(policy)
+      .filter(([key]) => !['include', 'updated_at', 'modified_on'].includes(key)));
+    const comparableEnrollment = ({ servicePolicy, app, ...resources }, expectedIds, code) => {
+      check(machinePolicyMatches(servicePolicy, state, expectedIds), code, 'Monitoring machine policy readback is not exact.');
+      let comparableApp = app;
+      if (Object.hasOwn(app, 'policies')) {
+        const embedded = app.policies;
+        check(Array.isArray(embedded) && embedded.length === 2 &&
+          embedded.every(policy => policy && typeof policy === 'object' && !Array.isArray(policy)) &&
+          new Set(embedded.map(policy => policy.id)).size === 2 &&
+          embedded.every(policy => [state.access.policyId, state.access.servicePolicyId].includes(policy.id)),
+        code, 'Monitoring application policy mirror is not exact.');
+        const owner = embedded.find(policy => policy.id === state.access.policyId);
+        const machine = embedded.find(policy => policy.id === state.access.servicePolicyId);
+        check(owner.precedence === 1 && machine.precedence === 2, code, 'Monitoring application policy mirror precedence is not exact.');
+        if (Object.hasOwn(owner, 'include')) {
+          const empty = rules => rules === undefined || (Array.isArray(rules) && rules.length === 0);
+          check(owner.decision === 'allow' && owner.name === resources.policy.name &&
+            isDeepStrictEqual(owner.include, resources.policy.include) && empty(owner.exclude) && empty(owner.require),
+          code, 'Monitoring application owner-policy mirror differs.');
+        } else {
+          check(Object.keys(owner).sort().join(',') === 'id,precedence', code, 'Monitoring application owner-policy reference differs.');
+        }
+        if (Object.hasOwn(machine, 'include')) {
+          check(machinePolicyMatches(machine, state, expectedIds), code, 'Monitoring application machine-policy mirror differs.');
+          comparableApp = { ...app, policies: embedded.map(policy => policy.id === state.access.servicePolicyId ?
+            withoutExpectedChange(policy) : policy) };
+        } else {
+          // A reference-only mirror may not hide a malformed rule object.
+          check(Object.keys(machine).sort().join(',') === 'id,precedence', code, 'Monitoring application machine-policy reference differs.');
+        }
+      }
+      return { ...resources, app: comparableApp, servicePolicy: withoutExpectedChange(servicePolicy) };
+    };
+    const comparableBefore = comparableEnrollment(before, [ids[0]], 'access_conflict');
     await verifyMonitoring();
     await api.write('PUT', `${a}/access/apps/${state.access.applicationId}/policies/${state.access.servicePolicyId}`,
       desiredMachinePolicy(state, ids));
     const after = await inspect(api, config, state, peer);
-    const unchangedExceptInclude = ({ servicePolicy, ...resources }) => ({
-      ...resources, servicePolicy: Object.fromEntries(Object.entries(servicePolicy)
-        .filter(([key]) => !['include', 'updated_at', 'modified_on'].includes(key))),
-    });
-    check(machinePolicyMatches(after.servicePolicy, state, ids) &&
-      isDeepStrictEqual(unchangedExceptInclude(before), unchangedExceptInclude(after)) &&
+    check(isDeepStrictEqual(comparableBefore, comparableEnrollment(after, ids, 'readback_failed')) &&
       isDeepStrictEqual(state, originalManifest) && changes(after, state, config).length === 0,
       'readback_failed', 'Monitoring enrollment readback changed unrelated configuration.');
     await ready(state, after);
