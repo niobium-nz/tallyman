@@ -2,7 +2,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 /** Read-only Access service-token probe. Prints only generic failure categories in CI. */
-export async function checkHealth(env = process.env, fetcher = fetch, now = Date.now()) {
+export async function checkHealth(env = process.env, fetcher = fetch, now = Date.now(), expectedPausedRelease) {
   const environment = env.TALLYMAN_ENVIRONMENT;
   if (!['staging', 'production'].includes(environment) || !env.ACCESS_SERVICE_TOKEN_ID || !env.ACCESS_SERVICE_TOKEN_SECRET) throw new Error('health_configuration_missing');
   const hostname = environment === 'production' ? 'tallyman.niobium.co.nz' : 'staging.tallyman.niobium.co.nz';
@@ -21,6 +21,9 @@ export async function checkHealth(env = process.env, fetcher = fetch, now = Date
   if (!['healthy', 'degraded', 'paused'].includes(status.service) || typeof status.scansEnabled !== 'boolean' || typeof status.checkedAt !== 'string'
       || !Number.isFinite(Date.parse(status.checkedAt)) || Math.abs(now - Date.parse(status.checkedAt)) > 300000
       || !['unknownJobs', 'staleBusinesses', 'unfinishedScans'].every(key => Number.isSafeInteger(status[key]) && status[key] >= 0)) throw new Error('health_response_invalid');
+  if (expectedPausedRelease !== undefined && (status.service !== 'paused' || status.scansEnabled !== false ||
+      status.applicationVersion !== expectedPausedRelease.commit || status.schemaVersion !== expectedPausedRelease.schemaVersion))
+    throw new Error('health_paused_release_mismatch');
   const alerts = [];
   if (status.service === 'paused' && env.TALLYMAN_RELEASED === 'true') alerts.push('collection_paused');
   if (status.service === 'degraded') alerts.push('service_degraded');

@@ -1,7 +1,16 @@
 import { check, isMain, reportError, trustedContext } from './common.mjs';
 
-export async function verifyProtection({ environment, token, fetcher = fetch, context = process.env }) {
+export function stagingReadinessContext(context = process.env) {
   const identity = trustedContext(context);
+  check(context.GITHUB_EVENT_NAME === 'workflow_dispatch' &&
+    context.GITHUB_WORKFLOW_REF === 'niobium-nz/tallyman/.github/workflows/staging-readiness.yml@refs/heads/main' &&
+    context.GITHUB_JOB === 'readiness', 'readiness_untrusted_context');
+  return identity;
+}
+
+export async function verifyProtection({ environment, token, fetcher = fetch, context = process.env, operation }) {
+  const identity = operation === 'staging-readiness' ? stagingReadinessContext(context) : trustedContext(context);
+  check(operation === undefined || (operation === 'staging-readiness' && environment === 'staging'), 'invalid_protection_operation');
   check(['staging', 'production', 'sandbox-integration'].includes(environment) && token, 'missing_environment_protection_input');
   const get = async path => {
     let response;
@@ -13,6 +22,8 @@ export async function verifyProtection({ environment, token, fetcher = fetch, co
   };
   const config = await get(`environments/${environment}`);
   check(config.name === environment && config.deployment_branch_policy, 'environment_not_protected');
+  if (operation === 'staging-readiness') check(config.deployment_branch_policy.custom_branch_policies === true,
+    'readiness_requires_exact_main_policy');
   if (environment === 'sandbox-integration') check(context.GITHUB_EVENT_NAME === 'workflow_dispatch' &&
     config.deployment_branch_policy.custom_branch_policies === true, 'sandbox_environment_policy');
   if (config.deployment_branch_policy.custom_branch_policies === true) {
@@ -22,6 +33,10 @@ export async function verifyProtection({ environment, token, fetcher = fetch, co
   } else {
     check(config.deployment_branch_policy.protected_branches === true, 'environment_branch_policy');
     check((await get('branches/main')).protected === true, 'environment_branch_policy');
+  }
+  if (operation === 'staging-readiness') {
+    const main = await get('branches/main');
+    check(main.name === 'main' && main.commit?.sha === identity.commit, 'readiness_source_not_current_main');
   }
   if (environment === 'sandbox-integration') {
     const review = config.protection_rules?.find(rule => rule.type === 'required_reviewers');
@@ -38,7 +53,7 @@ export async function verifyProtection({ environment, token, fetcher = fetch, co
 }
 if (isMain(import.meta)) {
   try {
-    await verifyProtection({ environment: process.env.TARGET_ENVIRONMENT, token: process.env.GH_TOKEN });
+    await verifyProtection({ environment: process.env.TARGET_ENVIRONMENT, token: process.env.GH_TOKEN, operation: process.env.TARGET_OPERATION });
     console.log('Environment protection verified.');
   } catch (error) { reportError(error); }
 }

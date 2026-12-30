@@ -5,11 +5,12 @@ import { fileURLToPath } from 'node:url';
 import { CloudflareAPI } from '../infra/cloudflare.mjs';
 import { validateManifest } from '../infra/reconcile.mjs';
 import { privatePath, writePrivateJSON } from '../gates/private-files.mjs';
+import { readWorkerAnalytics } from './worker-analytics.mjs';
 import { readQueueAnalytics } from './queue-analytics.mjs';
 import { parseUsageObservation, USAGE_METRICS } from '../../src/worker/usage.ts';
 
 const DAY = 86400;
-const QUEUES = 'cloudflare_graphql_queues';
+const QUEUES = 'cloudflare_graphql_queues', WORKERS = 'cloudflare_graphql_workers';
 const D1 = 'cloudflare_d1_database_inventory', INSIGHTS = 'cloudflare_d1_database_insights', LOGS = 'cloudflare_observability_usage';
 const seconds = () => Math.floor(Date.now() / 1000);
 const object = v => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -180,7 +181,15 @@ async function captureLogs(api, account, worker, metrics, now) {
       : unknown(key, LOGS, 'incomplete');
   }
 }
-export async function captureUsage({ api, accountId, manifest, peer, now = seconds, queueAnalytics }) {
+async function workerIdentity(api, account, manifest) {
+  const service = await api.get(`${account}/workers/services/${manifest.workerName}`);
+  const script = service?.default_environment?.script;
+  check(service?.id === manifest.workerName && script?.id === manifest.workerName &&
+    typeof script.tag === 'string' && /^[A-Za-z0-9_-]{8,128}$/.test(script.tag) &&
+    Array.isArray(script.tags) && script.tags.includes(manifest.ownership.marker), 'capture_worker_identity_mismatch');
+  return script.tag;
+}
+export async function captureUsage({ api, accountId, manifest, peer, now = seconds, queueAnalytics, workerAnalytics }) {
   check(/^[a-f0-9]{32}$/i.test(accountId ?? ''), 'capture_account_invalid');
   validateManifest(peer, peer.environment);
   const account = '/accounts/' + accountId, start = now();
@@ -202,6 +211,25 @@ export async function captureUsage({ api, accountId, manifest, peer, now = secon
         : known(key, QUEUES, 'estimated', 'partial', metric.value, result.start, result.end, result.observedAt);
     }
   }
+  if (workerAnalytics !== undefined) {
+    const keys = ['dynamicRequests', 'accountDynamicRequests'];
+    let scriptTag;
+    try { scriptTag = await workerIdentity(api, account, manifest); }
+    catch (error) {
+      if (error?.message === 'capture_worker_identity_mismatch') throw error;
+      mark(metrics, keys, WORKERS, failureReason(error));
+    }
+    if (scriptTag !== undefined) {
+      const result = await readWorkerAnalytics({token: workerAnalytics.token, accountId, workerName: manifest.workerName,
+        scriptTag, now, fetcher: workerAnalytics.fetcher});
+      // If identity drifts after the query, reject the capture, not only Worker rows.
+      check(await workerIdentity(api, account, manifest) === scriptTag, 'capture_worker_identity_changed');
+      for (const [key, metric] of [['dynamicRequests', result.owned], ['accountDynamicRequests', result.account]]) {
+        metrics[key] = metric.value === null ? unknown(key, WORKERS, metric.reason) :
+          known(key, WORKERS, 'estimated', 'partial', metric.value, result.start, result.end, result.observedAt);
+      }
+    }
+  }
   await verifyTarget(api, account, manifest, peer);
   const capturedAt = now();
   check(integer(start) && integer(capturedAt) && capturedAt >= start && capturedAt - start <= 3600 &&
@@ -214,7 +242,7 @@ export function parseArguments(argv) {
   check(argv[0] === 'capture', 'explicit_capture_required');
   for (let i = 1; i < argv.length; i++) {
     const key = argv[i];
-    if (key === '--queue-analytics') {
+    if (['--queue-analytics', '--worker-analytics'].includes(key)) {
       check(!Object.hasOwn(args, key), 'invalid_capture_arguments');
       args[key] = true; continue;
     }
@@ -242,6 +270,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   const observation = await captureUsage({ api: new CloudflareAPI(env.CLOUDFLARE_API_TOKEN),
     accountId: env.CLOUDFLARE_ACCOUNT_ID, manifest, peer,
     ...(args['--queue-analytics'] ? { queueAnalytics: { token: env.CLOUDFLARE_API_TOKEN } } : {}),
+    ...(args['--worker-analytics'] ? { workerAnalytics: { token: env.CLOUDFLARE_API_TOKEN } } : {}),
   });
   await writePrivateJSON(out, observation);
   console.log(JSON.stringify({ ok: true, operation: 'capture',
@@ -249,6 +278,9 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     unknownMetrics: Object.values(observation.metrics).filter(metric => metric.quality === 'unknown').length,
     // Fixed categories only; let the operator distinguish partial telemetry
     // from a missing permission without disclosing counters or identities.
+    workerAnalytics: Object.fromEntries(['dynamicRequests', 'accountDynamicRequests'].map(key => {
+      const metric = observation.metrics[key]; return [key, metric.reason ?? 'estimated_partial'];
+    })),
     queueAnalytics: Object.fromEntries(['queueOperations', 'accountQueueOperations'].map(key => {
       const metric = observation.metrics[key]; return [key, metric.reason ?? 'estimated_partial'];
     })),
