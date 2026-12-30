@@ -1,12 +1,21 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { smokeReadOnly } from '../../scripts/release/smoke.mjs';
 import { fixture } from './helpers.mjs';
+import { sealArtifact } from '../../scripts/release/artifact.mjs';
 
-async function setup(t, { business = false, grid = false, mutate } = {}) {
+async function setup(t, { business = false, grid = false, mutate, invalidAsset } = {}) {
   const f = await fixture(t), calls = [];
+  if (invalidAsset) {
+    // Seal genuinely different bytes in the local fixture before smoke.
+    const path = join(f.sourceDir, 'workers/default/assets', invalidAsset === '/' ? 'index.html' : invalidAsset);
+    await writeFile(path, Buffer.concat([await readFile(path), Buffer.from([0xff])]));
+    f.artifactDir = join(f.root, 'invalid-byte-artifact');
+    f.release = await sealArtifact({ sourceDir: f.sourceDir, artifactDir: f.artifactDir,
+      migrationsDir: f.migrationsDir, lockfile: f.lockfile, context: f.context });
+  }
   const fetcher = async (url, options) => {
     calls.push({ url, options });
     assert.equal(new URL(url).origin, `https://${f.state.hostname}`);
@@ -234,3 +243,19 @@ test('maintenance retry is not enabled for a known app or unknown prior source; 
   assert.deepEqual(waited, [2000]);
   assert.equal(s.calls.filter(c => !isAuth(c.options)).length, 6);
 });
+
+for (const path of ['/', '/assets/site-a.js', '/assets/site-a.css'])
+  test(`sealed ${path} compares raw bytes, not equal UTF-8 replacement characters`, async t => {
+    const equal = await setup(t, { invalidAsset: path });
+    assert.equal((await smokeReadOnly(equal)).assetsVerified, true);
+    const different = await setup(t, { invalidAsset: path, mutate: async ({ response, path: actualPath, options }) => {
+      if (!isAuth(options) || path !== actualPath) return response;
+      const expected = Buffer.from(await response.arrayBuffer()), changed = Buffer.from(expected);
+      assert.equal(expected.at(-1), 0xff);
+      changed[changed.length - 1] = 0xfe;
+      assert.notDeepEqual(changed, expected);
+      assert.equal(changed.toString('utf8'), expected.toString('utf8'));
+      return new Response(changed, { status: 200, headers: response.headers });
+    } });
+    await assert.rejects(smokeReadOnly({ ...different, wait: async () => assert.fail('unexpected wait') }), { code: 'deployed_asset_mismatch' });
+  });

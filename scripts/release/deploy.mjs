@@ -123,8 +123,10 @@ export async function inspectDeployment(api, accountId, state, peer, { after = f
     const current = binding(settings.bindings), active = binding(detail.resources.bindings);
     check(current === active, 'previous_application_version_unverified');
     previousApplicationVersion = active;
-    // The deployed denial capsule is eligible only with the exact five
-    // bootstrap bindings on both active version and current settings.
+    // Bootstrap-shaped predecessor: the exact five bindings must match the
+    // active version and current settings. This identifies binding shape,
+    // not the predecessor's code; only the exact denying HTTP response can
+    // warrant a bounded read-only wait, never acceptance.
     const expected = { DB: ['d1', 'id', state.database.id], JOBS: ['queue', 'queue_name', state.queue.name],
       SCANS_ENABLED: ['plain_text', 'text', 'false'], ENVIRONMENT: ['plain_text', 'text', state.environment],
       PROVIDER_MODE: ['plain_text', 'text', 'fixture'] };

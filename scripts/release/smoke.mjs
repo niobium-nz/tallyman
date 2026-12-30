@@ -60,8 +60,8 @@ export async function smokeReadOnly({ state, release, artifactDir, clientId, cli
       headers: authenticated ? { 'CF-Access-Client-Id': clientId, 'CF-Access-Client-Secret': clientSecret } : {} }); }
     catch { check(false, 'smoke_transport_failed'); }
   };
-  const localHTML = await readFile(join(artifactDir, 'build/workers/default/assets/index.html'), 'utf8');
-  const assetPaths = [...localHTML.matchAll(/(?:src|href)="(\/assets\/[^"?#]+\.(?:js|css))"/g)].map(match => match[1]);
+  const localHTML = await readFile(join(artifactDir, 'build/workers/default/assets/index.html'));
+  const assetPaths = [...localHTML.toString('utf8').matchAll(/(?:src|href)="(\/assets\/[^"?#]+\.(?:js|css))"/g)].map(match => match[1]);
   check(assetPaths.length > 0 && assetPaths.length <= 10, 'smoke_asset_inventory');
   const anonymousFence = async () => {
     for (const path of ['/', '/api/v1/status', assetPaths[0]]) {
@@ -102,14 +102,14 @@ export async function smokeReadOnly({ state, release, artifactDir, clientId, cli
       check(knownMaintenance && await maintenanceResponse(html), 'authenticated_asset_failed');
       return false;
     }
-    check(await boundedText(html) === localHTML, 'deployed_asset_mismatch');
+    check((await boundedBytes(html)).equals(localHTML), 'deployed_asset_mismatch');
     for (const path of assetPaths) {
       const response = await request(path, true);
       check(response.status === 200 && (path.endsWith('.css') ? response.headers.get('content-type')?.includes('text/css') :
         /(?:text|application)\/javascript/.test(response.headers.get('content-type') ?? '')), 'authenticated_asset_failed');
-      const actual = await boundedText(response);
-      const expected = await readFile(join(artifactDir, 'build/workers/default/assets', path), 'utf8');
-      check(actual === expected, 'deployed_asset_mismatch');
+      const actual = await boundedBytes(response);
+      const expected = await readFile(join(artifactDir, 'build/workers/default/assets', path));
+      check(actual.equals(expected), 'deployed_asset_mismatch');
     }
     // A second status read after sealed assets is still mandatory.
     return !await statusStale();
