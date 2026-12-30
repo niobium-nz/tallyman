@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { coversExactHostname } from './access-host.mjs';
 import { ownedConsumer, comparableConsumer } from './queue-consumer.mjs';
 import { fail } from './cloudflare.mjs';
 import { freePlanStatus } from './free-plans.mjs';
@@ -134,7 +135,7 @@ export async function inspect(api, config, state, peer) {
   const apps = organization ? await api.list(`${a}/access/apps`) : [];
   const app = onlyOwned(apps, state.workerName, 'name', state.access.applicationId);
   check(apps.filter(other => applicationMatchesHost(other, state.hostname)).every(other => other.id === app?.id), 'access_conflict', 'Another Access application overlaps the entire hostname or a path on it.');
-  check(!app || (app.domain === state.hostname && app.type === 'self_hosted' && (!app.self_hosted_domains?.length || same(app.self_hosted_domains, [state.hostname])) && (!app.destinations?.length)), 'access_conflict', 'Access application coverage differs from the approved full hostname.');
+  check(!app || coversExactHostname(app, state.hostname), 'access_conflict', 'Access application coverage differs from the approved full hostname.');
   const policies = app ? await api.list(`${a}/access/apps/${app.id}/policies`) : [];
   const managedPolicyIds = [state.access.policyId, state.access.servicePolicyId].filter(Boolean);
   check(policies.length <= managedPolicyIds.length && new Set(policies.map(p => p.id)).size === policies.length && policies.every(p => managedPolicyIds.includes(p.id)), 'access_conflict', 'An unrecorded Access policy exists; refusing to remove or adopt it.');
