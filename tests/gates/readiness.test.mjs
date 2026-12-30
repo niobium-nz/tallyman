@@ -8,7 +8,7 @@ import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
-import { runStatusDiagnostic,statusDiagnosticPreflight } from '../../scripts/gates/status-diagnostic-runner.mjs';
+import { runStatusDiagnostic,statusDiagnosticPreflight,statusDiagnosticFailure } from '../../scripts/gates/status-diagnostic-runner.mjs';
 import { runInitialPause } from '../../scripts/gates/initial-pause-runner.mjs';
 const ROOT=fileURLToPath(new URL('../..',import.meta.url));
 const NOW=Date.parse('2026-12-30T06:00:00Z')/1000, START=NOW-21600;
@@ -491,6 +491,39 @@ test('diagnostic rejects changed final controls, version, hold markers, or curre
   await assert.rejects(run({statusFetch:async(...args)=>{const r=await f.statusFetch(...args);if(++n===11)mutate(f);return r;}}));
   assert.equal(n,11);
  }
+});
+test('diagnostic accepts documented D1 colo metadata without emitting its value and keeps the no-write fence',async()=>{
+ const {f,run}=await diagnosticFixture(),request=f.api.request;
+ f.api.request=async(...args)=>{
+  const r=await request(...args);
+  if(args[0]==='POST'){
+   r.result[0].meta={served_by:'fictional',served_by_region:'fictional',served_by_colo:'LHR',served_by_primary:true,
+    timings:{sql_duration_ms:0.5},duration:0.5,changes:0,last_row_id:0,changed_db:false,size_after:100,rows_read:1,rows_written:0,total_attempts:1};
+  }
+  return r;
+ };
+ const result=await run();assert.equal(result.additionalReads,10);assert.ok(!JSON.stringify(result).includes('LHR'));
+ assert.equal(f.calls.filter(c=>c[0]==='STATUS').length,11);
+ for(const patch of [{served_by_colo:'lhr'},{served_by_colo:'LHR\n'},{served_by_colo:null},{served_by_colo:'LONG'},
+  {served_by_colo:123},{rows_written:1},{changes:-0},{changed_db:true},{unexpected:true}]){
+  const x=await diagnosticFixture(),original=x.f.api.request;
+  x.f.api.request=async(...args)=>{
+   const r=await original(...args);if(args[0]==='POST')r.result[0].meta={served_by_colo:'LHR',rows_written:0,changes:0,changed_db:false,...patch};
+   return r;
+  };
+  await assert.rejects(x.run(),error=>statusDiagnosticFailure(error).failedStage==='database_inventory');
+  assert.equal(x.f.calls.filter(c=>c[0]==='STATUS').length,0);
+ }
+});
+test('diagnostic failure output contains only fixed phase and no external errors or arbitrary stage values',async()=>{
+ const f=await diagnosticFixture();
+ await assert.rejects(f.run({statusFetch:async()=>{throw Error('private external response');}}),error=>{
+  const reported=statusDiagnosticFailure(error);
+  assert.deepEqual(reported,{ok:false,operation:'staging_status_diagnostic',activationReady:false,quotaHeadroom:'not_qualified',deployedAcceptance:'not_evaluated',failure:'diagnostic_unavailable',failedStage:'authenticated_status'});return true;
+ });
+ const forged=Object.assign(Error('private message'),{stage:'database_inventory',code:'private code'});
+ assert.equal(statusDiagnosticFailure(forged).failedStage,'internal');assert.ok(!JSON.stringify(statusDiagnosticFailure(forged)).includes('private'));
+ await assert.rejects(runStatusDiagnostic(['other'],f.opts.env,f.opts),error=>statusDiagnosticFailure(error).failedStage==='native_preflight');
 });
 test('diagnostic rejects incomplete/ambiguous D1 envelope before any status call',async()=>{
  for(const extra of [{truncated:true},{errors:[{code:1}]},{result_info:{count:100}},{meta:{rows_written:1}}]){
