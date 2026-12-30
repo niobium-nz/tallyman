@@ -9,6 +9,7 @@ import {deriveEpochTargetDigest} from './epoch-guard.mjs';
 import {verifyHeldEpochClaim} from './held-epoch-contract.mjs';
 import {PHASE_EVIDENCE_LAYOUTS} from './phase-evidence-writer.mjs';
 import {gateError} from './private-files.mjs';
+import {projectNativeStepTiming,checkReportedStepInterval} from './retained-native-timing.mjs';
 const PUBLIC='https://api.github.com/repos/niobium-nz/tallyman', PRIVATE=PUBLIC+'.evidence';
 const check=(v,code='retained_phase_unverified')=>{if(!v)gateError(code);};
 const exact=(v,k)=>v&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).length===k.length&&k.every(x=>Object.hasOwn(v,x));
@@ -64,7 +65,7 @@ async function native(get,c,w,phase=null){
  check(j.total_count===1&&Array.isArray(j.jobs)&&j.jobs.length===1);
  const job=j.jobs[0],steps=Array.isArray(job.steps)?job.steps.filter(x=>x.name===w.step):[];
  check(id(job.id)&&job.name===w.job&&job.run_id===r.id&&(job.run_attempt===undefined||job.run_attempt===1)&&job.head_sha===c.commit&&job.head_branch==='main'&&job.status==='completed'&&job.conclusion==='success'&&steps.length===1&&steps[0].status==='completed'&&steps[0].conclusion==='success');
- return freeze({workflowId:flow.id,jobId:job.id});
+ return freeze({workflowId:flow.id,jobId:job.id,timing:projectNativeStepTiming({run:r,job,step:steps[0]})});
 }
 async function retainedReader({custody,ghToken,evidenceToken,ghFetch,evidenceFetch}){
  const identity=custody.privateIdentity,scope='cohort-'+custody.targetDigest.slice(0,32);
@@ -112,8 +113,9 @@ export async function verifyRetainedEpochEvidence({custody,target,hold,rows,ghTo
  check(claim.createdAt===i.createdAt);
  const r=jsonRecord(result.bytes,['schemaVersion','state','controller','targetDigest','original','custodyResultDigest','intentDigest','intentReceipt','claimDigest']);
  check(r.schemaVersion===1&&r.state==='claimed'&&same(r.controller,c)&&r.targetDigest===targetDigest&&same(r.original,o)&&r.custodyResultDigest===custody.resultReceipt.sha256&&r.intentDigest===intent.receipt.sha256&&same(r.intentReceipt,intent.receipt)&&r.claimDigest===claim.claimDigest&&result.parent===intent.receipt.commit);
- await native(reader.pub,c,epochWorkflow);await reader.unchanged();
- const proof=freeze({targetDigest,original:o,custodyResultDigest:custody.resultReceipt.sha256,claimDigest:claim.claimDigest,intentReceipt:intent.receipt,resultReceipt:result.receipt,controller:c,privateIdentity:reader.repo,privateMain:reader.pinned});epochs.add(proof);return proof;
+ const n=await native(reader.pub,c,epochWorkflow);await reader.unchanged();
+ check(same(await native(reader.pub,c,epochWorkflow),n));await reader.unchanged();
+ const proof=freeze({targetDigest,original:o,custodyResultDigest:custody.resultReceipt.sha256,claimDigest:claim.claimDigest,native:{workflowId:n.workflowId,jobId:n.jobId},nativeTiming:n.timing,intentReceipt:intent.receipt,resultReceipt:result.receipt,controller:c,privateIdentity:reader.repo,privateMain:reader.pinned});epochs.add(proof);return proof;
 }
 function expectedBinding(b,{custody,epoch,phase,predecessor}){
  check(exact(b,['targetDigest','epochClaimDigest','custodyResultDigest','original','controller','predecessorReceiptDigest','phase','repositoryId','ownerId'])&&b.targetDigest===epoch.targetDigest&&b.epochClaimDigest===epoch.claimDigest&&b.custodyResultDigest===epoch.custodyResultDigest&&same(b.original,epoch.original)&&b.phase===phase&&b.predecessorReceiptDigest===predecessor.resultReceipt.sha256&&identityMatches(b,epoch.privateIdentity));
@@ -159,7 +161,7 @@ export async function rehydratePhaseEvidence({custody,epoch,predecessor=epoch,ph
   byteRecords.set(o.name,{bytes:Buffer.from(bytes),sha256:o.sha256,kind:o.kind});out.push(freeze({name:o.name,kind:o.kind,size:o.size,sha256:o.sha256,receipt:manifest.receipt}));
  }
  check(rr.parent===parent&&same(await native(reader.pub,c,phaseWorkflow,phase),nativeResult));await reader.unchanged();
- const proof=freeze({phase,targetDigest:epoch.targetDigest,original:o,custodyResultDigest:epoch.custodyResultDigest,claimDigest:epoch.claimDigest,controller:c,predecessorReceiptDigest:predecessor.resultReceipt.sha256,resultReceipt:rr.receipt,intentReceipt:ir.receipt,privateMain:reader.pinned,outputs:out});phases.set(proof,byteRecords);return proof;
+ const proof=freeze({phase,targetDigest:epoch.targetDigest,original:o,custodyResultDigest:epoch.custodyResultDigest,claimDigest:epoch.claimDigest,controller:c,native:{workflowId:nativeResult.workflowId,jobId:nativeResult.jobId},nativeTiming:nativeResult.timing,predecessorReceiptDigest:predecessor.resultReceipt.sha256,resultReceipt:rr.receipt,intentReceipt:ir.receipt,privateMain:reader.pinned,outputs:out});phases.set(proof,byteRecords);return proof;
 }
 export function readRetainedPhaseSlot(proof,name){
  const r=phases.get(proof)?.get(name);check(r,'retained_phase_slot_unverified');
@@ -169,4 +171,9 @@ export function readRetainedQueueFacts(proof){
  check(isVerifiedRetainedPhase(proof)&&proof.phase==='capture-queue-facts','retained_queue_facts_required');
  const r=readRetainedPhaseSlot(proof,'facts');check(r.kind==='record'&&r.bytes.length<=4*1024**2,'retained_queue_facts_required');
  return {...r,targetDigest:proof.targetDigest,claimDigest:proof.claimDigest,custodyResultDigest:proof.custodyResultDigest,original:proof.original,controller:proof.controller,resultReceipt:proof.resultReceipt};
+}
+
+export function requireRetainedReportedStepInterval({phase,from,to,unit,...extra}={}){
+ check(Object.keys(extra).length===0&&(isVerifiedRetainedPhase(phase)||isVerifiedRetainedEpochEvidence(phase))&&phase.nativeTiming!==null,'retained_native_timing_unavailable');
+ return checkReportedStepInterval({timing:phase.nativeTiming,from,to,unit});
 }

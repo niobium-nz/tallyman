@@ -28,9 +28,10 @@ controller, alter the hold, or claim custody. See [controller provenance](CONTRO
 The [held epoch contract](HELD-EPOCH-CONTRACT.md), [retained original
 custody](RETAINED-ORIGINAL-CUSTODY.md), [phase evidence writer](PHASE-EVIDENCE-WRITER.md),
 [retained phase evidence](RETAINED-PHASE-EVIDENCE.md), [capture seam](DURABLE-CAPTURE-SEAM.md), [pilot full-observation windows](PILOT-QUEUE-WINDOWS.md),
-[retention cleaned state](RETENTION-CLEANED-STATE.md) and [bookmark recovery
-contract](BOOKMARK-RECOVERY-CONTRACT.md) are independent, fail-closed source
-building blocks. They do not yet execute a held fixture epoch, complete the
+[retention cleaned state](RETENTION-CLEANED-STATE.md), [bookmark recovery
+contract](BOOKMARK-RECOVERY-CONTRACT.md), [retained native reported timing](RETAINED-NATIVE-TIMING.md),
+[partial Free headroom](PARTIAL-FREE-HEADROOM.md), [held preclaim readiness](HELD-PRECLAIM-READINESS.md) and
+[staging observability](../release/STAGING-OBSERVABILITY.md) are independent, fail-closed source building blocks. They do not yet execute a held fixture epoch, complete the
 protected phase controller or replace actual owner-reviewed headroom,
 quiescence, native device or provider validation. In particular do not claim
 one-time original custody against an intermediate Release while the final
@@ -385,3 +386,14 @@ The private runner reuses staging readiness without requesting analytics: exact 
 Before the sole restrictive pause PATCH, a branded remote journal independently creates and rereads the exact fixed target intent, rechecks absence of any result, and invokes the runner hook. The hook rechecks actual pinned storage proof and protected source, repeats the private observations and compares exact original source/version/journal and Queue configuration including the durable intent itself. It does not authorize an arbitrary retry. Existing Queue and Worker prelude checks repeat immediately before PATCH. A successful effect must read back an explicit true, unchanged Queue/consumer and Worker/controls, and independently retain the exact durable linked result; even if GitHub main later moves, the verified effect result is not discarded solely for that reason. An ambiguous write or readback stops and retains prior intent; never select a new path/run to replay. There is no public artifact, provider call, or activation. Local temporary copies are disposable; private remote records are authoritative.
 
 Passing this one phase establishes only verified paused delivery with durable evidence. Fresh owner-reviewed quiescence and qualified headroom, actual fixture/loss/repair/retention/CPU evidence, and provider calibration and activation remain separate held gates. Do not dispatch until the actual small proof and its independently verified pin exist, this source and native same-run original paused release are accepted, and the explicit one-time owner operation context is confirmed.
+
+### Fixture fetch workload observations
+Staging fixture Worker fetches that pass existing authentication emit a fixed
+categorical observation, with no URL, identifiers, payload or credential
+material. Local and production do not emit this observation. Returned D1
+metadata is summed only from explicitly successful SELECT results; unknown, malformed or failed metadata
+stays unknown, never zero. Asset binding completion and cache header category
+are separate observations, not proof of a physical cache or origin hit.
+The first handled event marker is module-instance state, not a platform cold
+start signal. Genuine cold-start evidence, authentication key retrieval
+qualification and the complete deployed workload acceptance remain separate.

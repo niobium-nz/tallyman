@@ -77,7 +77,7 @@ if variant in ('descriptor_corrupt','crc_corrupt','encrypted','central_disk','di
             f.seek(central+8);flags=struct.unpack('<H',f.read(2))[0];f.seek(central+8);f.write(struct.pack('<H',flags|1))
 `;
 
-async function setup(t,runAttempt='1') {
+async function setup(t,runAttempt='1',canonicalInventory=false) {
   const f=await fixture(t), root=await mkdtemp(join(tmpdir(),'tallyman-original-custody-'));
   t.after(()=>rm(root,{recursive:true,force:true}));
   const sourceRoot=join(root,'source'), privateRoot=join(root,'private');
@@ -85,7 +85,7 @@ async function setup(t,runAttempt='1') {
   await mkdir(join(sourceRoot,'infra/environments'),{recursive:true});
   await cp(f.migrationsDir,join(sourceRoot,'migrations'),{recursive:true});
   await cp(f.lockfile,join(sourceRoot,'package-lock.json'));
-  for(const env of ['staging','production'])await writeFile(join(sourceRoot,'infra/environments',env+'.json'),JSON.stringify(manifest(env)));
+  for(const env of ['staging','production']){const m=manifest(env);if(canonicalInventory){m.database.id=env==='staging'?target.databaseId:'33333333-3333-3333-3333-333333333333';m.queue.id=env==='staging'?target.queueId:'4'.repeat(32);}await writeFile(join(sourceRoot,'infra/environments',env+'.json'),JSON.stringify(m));}
   await exec('git',['init','-q',sourceRoot]);
   await exec('git',['-C',sourceRoot,'add','.']);
   await exec('git',['-C',sourceRoot,'-c','user.name=Fictional','-c','user.email=fictional@example.invalid','commit','-qm','fixture']);
@@ -174,8 +174,8 @@ const recordDigest='d'.repeat(64);
 const main='f'.repeat(40), rootParent='e'.repeat(40);
 const encode=x=>Buffer.from(JSON.stringify(x)+'\n');
 const blob=b=>createHash('sha1').update('blob '+b.length+'\0').update(b).digest('hex');
-export async function retainedFixture(t,runAttempt='1'){
-  const s=await setup(t,runAttempt), p=await proofFixture(s.context.commit), small=p.smallProof, large=await p.verify();
+export async function retainedFixture(t,runAttempt='1',canonicalInventory=false){
+  const s=await setup(t,runAttempt,canonicalInventory), p=await proofFixture(s.context.commit), small=p.smallProof, large=await p.verify();
   const source={commit:s.context.commit,runId:'101',runAttempt,artifactDigest:s.release.artifactDigest,versionId:'fictional-version'};
   const controller={commit:source.commit,runId:'102',runAttempt:'1',repositoryId:17};
   const archives=Object.fromEntries(Object.entries(s.archives).map(([k,v])=>[k,{...v.metadata,expires_at:'2020-01-01T00:00:00Z'}]));

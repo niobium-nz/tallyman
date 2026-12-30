@@ -5,6 +5,7 @@ import {isAbsolute,join,normalize} from 'node:path';
 import {trustedContext} from '../release/common.mjs';
 import {FIXTURE_PHASE_SEQUENCE} from './phase-sequence.mjs';
 import {gateError} from './private-files.mjs';
+import {projectNativeReportedStart} from './retained-native-timing.mjs';
 
 const repoName='niobium-nz/tallyman';
 const flows=Object.freeze({
@@ -16,7 +17,7 @@ const check=(v,code='gate_controller_untrusted')=>{if(!v)gateError(code);};
 const id=v=>Number.isSafeInteger(v)&&v>0;
 const strId=v=>typeof v==='string'&&id(Number(v))&&String(Number(v))===v;
 const exact=(v,keys)=>v&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).length===keys.length&&keys.every(k=>Object.hasOwn(v,k));
-const brands=new WeakSet();
+const brands=new WeakSet(),reportedStarts=new WeakMap();
 export const isVerifiedGateController=value=>brands.has(value);
 
 function fixedContext(env,qualification){
@@ -100,6 +101,7 @@ async function verifyNative(env,fetcher,qualification){
  // returned except the exact phase and trusted numeric controller identity.
  check(eventPhase(await readEvent(env),c)===phase,'gate_controller_event_invalid');
  const result=Object.freeze({...identity,repositoryId,workflowId:flowMeta.id,jobId:j.id,job,phase});
+ if(!qualification){let timing;try{timing=projectNativeReportedStart({run,job:j,step:named[0]});}catch{gateError('gate_controller_reported_start_unverified');}reportedStarts.set(result,timing);}
  return result;
 }
 
@@ -112,4 +114,16 @@ export async function verifyGateController({env=process.env,fetcher=fetch}={}){
 export async function qualifyGateController({env=process.env,fetcher=fetch}={}){
  await verifyNative(env,fetcher,true);
  return Object.freeze({controllerQualification:'passed',gateAdmission:false});
+}
+
+export function readControllerReportedStart(controller){
+ check(brands.has(controller)&&reportedStarts.has(controller),'gate_controller_reported_start_unverified');
+ return reportedStarts.get(controller);
+}
+export function requireControllerReportedStepStarted({controller,atMs,...extra}={}){
+ check(Object.keys(extra).length===0&&id(atMs),'gate_controller_reported_start_unverified');
+ const timing=readControllerReportedStart(controller);
+ check(timing!==null,'gate_controller_reported_start_unavailable');
+ check(atMs>=timing.stepStartedAtMs,'gate_controller_reported_start_unverified');
+ return Object.freeze({state:'reported_start_lower_bound_matches_only',atMs,actualObservationOrigin:'not_evaluated',effectAuthority:false});
 }

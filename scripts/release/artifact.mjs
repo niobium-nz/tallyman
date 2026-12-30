@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { cp, lstat, readdir, readFile, mkdir } from 'node:fs/promises';
 import { join, resolve, relative } from 'node:path';
+import {STAGING_OBSERVABILITY} from './staging-observability.mjs';
 import { validateManifest } from '../infra/reconcile.mjs';
 import { check, isMain, readJSON, reportError, trustedContext, writeJSON } from './common.mjs';
 
@@ -100,7 +101,7 @@ export async function loadManifests(directory, environment) {
 }
 export function environmentMetadata(local, state, commit) {
   const text = value => ({ type: 'text', value });
-  return { ...local, name: state.workerName,
+  return { ...local, ...(state.environment==='staging'?{observability:structuredClone(STAGING_OBSERVABILITY),logpush:false}:{}), name: state.workerName,
     domains: [{ hostname: state.hostname, production: true, previews: false }],
     env: { ASSETS: { type: 'assets' }, DB: { type: 'd1', name: state.database.name, id: state.database.id },
       JOBS: { type: 'queue', name: state.queue.name }, ENVIRONMENT: text(state.environment),

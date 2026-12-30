@@ -131,3 +131,16 @@ test('qualification distinguishes fixed-path mismatch, unreadable file, invalid 
  await writeFile(f.path,'fictional invalid JSON');assert.equal(await reason(),'gate_controller_event_invalid');
  assert.equal(f.calls.length,0);
 });
+
+test('genuine current controller start metadata is separate, optional and strict',async t=>{
+ const {readControllerReportedStart,requireControllerReportedStepStarted}=await import('../../scripts/gates/controller-provenance.mjs'),f=await fixture(t);
+ const omitted=await run(f);assert.equal(readControllerReportedStart(omitted),null);assert.throws(()=>requireControllerReportedStepStarted({controller:omitted,atMs:1}));
+ const r=f.routes['/actions/runs/12/attempts/1'],j=f.routes['/actions/runs/12/attempts/1/jobs?per_page=100'].jobs[0],s=j.steps[0];
+ Object.assign(r,{created_at:'2026-12-30T00:00:00Z',run_started_at:'2026-12-30T00:00:01Z',updated_at:'2026-12-30T00:00:01Z'});Object.assign(j,{started_at:'2026-12-30T00:00:02Z',completed_at:null});Object.assign(s,{number:4,started_at:'2026-12-29T16:00:03.137-08:00',completed_at:null});
+ const c=await run(f),p=readControllerReportedStart(c),atMs=p.stepStartedAtMs;assert.deepEqual(c,omitted);assert.ok(Object.isFrozen(p));assert.equal(atMs,Date.parse(s.started_at));assert.equal(requireControllerReportedStepStarted({controller:c,atMs}).effectAuthority,false);
+ assert.throws(()=>readControllerReportedStart({...c}));assert.throws(()=>requireControllerReportedStepStarted({controller:c,atMs:atMs-1}));
+ delete s.completed_at;delete j.completed_at;assert.deepEqual(readControllerReportedStart(await run(f)),p);
+ for(const v of [null,'2026-02-30T00:00:03Z','2026-12-30T00:00:03','2026-12-30T00:00:01Z']){s.started_at=v;await assert.rejects(run(f),{code:'gate_controller_reported_start_unverified'});}
+ delete s.started_at;await assert.rejects(run(f),{code:'gate_controller_reported_start_unverified'});
+ s.started_at='2026-12-30T00:00:03Z';s.completed_at='2026-12-30T00:00:04Z';await assert.rejects(run(f),{code:'gate_controller_reported_start_unverified'});
+});

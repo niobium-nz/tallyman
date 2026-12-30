@@ -38,6 +38,8 @@ test('promotion modifies metadata only; pinned cf parser accepts both outputs', 
     const uploadSource = await readFile(new URL('../../node_modules/cf/dist/upload-error-79b56249.mjs', import.meta.url),'utf8');
     assert.match(uploadSource, /settings:\{batch_size:r\.max_batch_size,max_retries:r\.max_retries,max_wait_time_ms:r\.max_batch_timeout===void 0\?void 0:1e3\*r\.max_batch_timeout,max_concurrency:r\.max_concurrency,retry_delay:r\.retry_delay\}/);
     assert.equal(raw.queues.consumers[0].max_batch_timeout * 1000, 1000);
+    if(environment==='staging'){assert.equal(raw.logpush,false);assert.deepEqual(raw.observability,{enabled:true,head_sampling_rate:1,redact_query_string:true,issues:{enabled:false},logs:{enabled:true,head_sampling_rate:1,invocation_logs:true,persist:true,destinations:[]},traces:{enabled:false,destinations:[]}});}
+    else {assert.equal(raw.observability,undefined);assert.equal(raw.logpush,undefined);}
   }
 });
 for (const file of ['build/workers/default/bundle/index.js', 'build/workers/default/assets/index.html', 'migrations/0001_initial.sql', 'build/config.json']) {

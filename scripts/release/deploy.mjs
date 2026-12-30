@@ -1,3 +1,4 @@
+import {verifyNoExternalStagingLogSinks,verifyStagingInvocationLogging} from './staging-observability.mjs';
 import { createHash } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -68,7 +69,7 @@ export async function inspectReleaseQueue(api, accountId, state) {
   check(!Object.hasOwn(queue.settings,'delivery_paused')||typeof queue.settings.delivery_paused==='boolean','release_queue_pause_unverified');
   return {queueConsumerId:consumer.consumer_id,queueDeliveryPaused:Object.hasOwn(queue.settings,'delivery_paused')?queue.settings.delivery_paused:null};
 }
-export async function inspectDeployment(api, accountId, state, peer, { after = false, commit, clientId, monitoringClientId, ownerEmail, nowMs = Date.now(), queueAudit = false, previousVersionAudit = false } = {}) {
+export async function inspectDeployment(api, accountId, state, peer, { after = false, commit, clientId, monitoringClientId, ownerEmail, nowMs = Date.now(), queueAudit = false, previousVersionAudit = false, requireStagingInvocationLogging=false, requireNoExternalStagingLogSinks=false } = {}) {
   const account = `/accounts/${accountId}`, workerPath = `${account}/workers/scripts/${state.workerName}`;
   const plan = freePlanStatus(await api.get(`${account}/subscriptions`));
   check(plan === 'verified', plan);
@@ -91,6 +92,7 @@ export async function inspectDeployment(api, accountId, state, peer, { after = f
   check(machinePolicyMatches(machine, state, resolved.tokens.map(token => token.id)), 'access_machine_policy_mismatch');
   // Never print identities, change an allowlist or add a bypass policy.
   const settings = await api.get(`${workerPath}/settings`);
+  if(state.environment==='staging'){if(requireNoExternalStagingLogSinks)verifyNoExternalStagingLogSinks(settings);if(requireStagingInvocationLogging)verifyStagingInvocationLogging(settings);}
   check(!settings.bindings?.some(binding => binding.name === 'RECOVERY_LOCK' &&
     (binding.type !== 'plain_text' || !['', 'clear'].includes(binding.text))), 'recovery_lock_active');
   const db = settings.bindings?.find(binding => binding.name === 'DB'), queue = settings.bindings?.find(binding => binding.name === 'JOBS');
@@ -243,7 +245,7 @@ export async function deployRelease({ state, peer, release, artifactDir, outputD
     restore = { id: restoration.id, originalReleaseId: restoration.originalReleaseId, originalReleaseRecord: restoration.originalReleaseRecord };
   }
   const query = (sql, params) => d1Query(api, accountId, state.database.id, sql, params);
-  const snapshot = await inspect(api, accountId, state, peer, { clientId, monitoringClientId, ownerEmail, queueAudit: true, previousVersionAudit: true });
+  const snapshot = await inspect(api, accountId, state, peer, { clientId, monitoringClientId, ownerEmail, queueAudit: true, previousVersionAudit: true, requireNoExternalStagingLogSinks:state.environment==='staging' });
   check(snapshot.queueDeliveryPaused===null||typeof snapshot.queueDeliveryPaused==='boolean','release_queue_pause_unverified');
   // This native confirmation cannot be answered by a noninteractive release.
   // Refuse before even querying D1, let alone pausing or writing a release record.
@@ -251,7 +253,7 @@ export async function deployRelease({ state, peer, release, artifactDir, outputD
   const origin = await inspectUploadOrigin(api, accountId, state, { requireOwnedMarker: staging });
   let initialEpoch;
   const recheckUpload = async (beforeMigration = false) => {
-    const observed = await inspect(api, accountId, state, peer, { clientId, monitoringClientId, ownerEmail, queueAudit: true, previousVersionAudit: true });
+    const observed = await inspect(api, accountId, state, peer, { clientId, monitoringClientId, ownerEmail, queueAudit: true, previousVersionAudit: true, requireNoExternalStagingLogSinks:state.environment==='staging' });
     const current = await inspectUploadOrigin(api, accountId, state, { requireOwnedMarker: staging });
     check(observed.queueConsumerId === snapshot.queueConsumerId, 'release_queue_consumer_changed');
     check(observed.queueDeliveryPaused===snapshot.queueDeliveryPaused,'release_queue_pause_changed');
@@ -382,7 +384,7 @@ export async function deployRelease({ state, peer, release, artifactDir, outputD
     // Keep the tested fixture build context. Target bindings are metadata only.
     record.lastAttemptedPhase = 'upload';
     await runDeploymentCli(cli, 'upload', ['deploy', '--prebuilt', '--provision=false', '--mode', 'fixture']);
-    const deployed = await inspect(api, accountId, state, peer, { after: true, commit: release.commit, clientId, monitoringClientId, ownerEmail, queueAudit: true });
+    const deployed = await inspect(api, accountId, state, peer, { after: true, commit: release.commit, clientId, monitoringClientId, ownerEmail, queueAudit: true, requireStagingInvocationLogging:staging });
     check(deployed.queueConsumerId === snapshot.queueConsumerId, 'release_queue_consumer_changed');
     check(deployed.queueDeliveryPaused===snapshot.queueDeliveryPaused,'release_queue_pause_changed');
     check(JSON.stringify(deployed.secretNames) === JSON.stringify(snapshot.secretNames), 'secret_binding_set_changed');

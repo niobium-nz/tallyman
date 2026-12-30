@@ -756,3 +756,14 @@ test('durable restoration record callback cannot be attached to ordinary staging
   assert.deepEqual(s.events,[]);
  }
 });
+
+test('stage logging inspection requires explicit persisted redacted unsampled native readback without sinks',async()=>{
+ const options={after:true,commit:context.commit,clientId:'synthetic-client',ownerEmail:'synthetic@example.com',requireStagingInvocationLogging:true};
+ const s=inspection(),native={enabled:true,head_sampling_rate:1,redact_query_string:true,issues:{enabled:false},logs:{enabled:true,head_sampling_rate:1,invocation_logs:true,persist:true,destinations:[]},traces:{enabled:false,destinations:[]}};
+ await assert.rejects(inspectDeployment(s.api,'account',s.state,s.peer,options),{code:'staging_invocation_logging_unverified'});
+ Object.assign(s.result.settings,{observability:native,logpush:false});assert.ok((await inspectDeployment(s.api,'account',s.state,s.peer,options)).hardOff);
+ for(const alter of [v=>v.observability.logs.persist=false,v=>v.observability.logs.head_sampling_rate=.5,v=>v.observability.redact_query_string=false,v=>v.observability.logs.destinations=['fictional'],v=>v.tail_consumers=['fictional'],v=>delete v.observability.traces.destinations,v=>v.logpush=true]){
+  const x=inspection();Object.assign(x.result.settings,{observability:structuredClone(native),logpush:false});alter(x.result.settings);await assert.rejects(inspectDeployment(x.api,'account',x.state,x.peer,options));
+ }
+ const x=inspection();x.result.settings.logpush=true;await assert.rejects(inspectDeployment(x.api,'account',x.state,x.peer,{...options,after:false,requireStagingInvocationLogging:false,requireNoExternalStagingLogSinks:true}),{code:'staging_external_log_sink_unverified'});
+});
