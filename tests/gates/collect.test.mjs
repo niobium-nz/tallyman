@@ -237,3 +237,10 @@ test('asynchronous page reads cannot replace the original fixed window or observ
   assert.deepEqual(raw.scenario, original); assert.equal(captured.partial.expectedInvocations, 101);
   assert.equal(verifyCapturedScenario(raw, captured.partial, NOW), true);
 });
+
+test('native envelope and every event reject contradictions, preserve diagnostic and generic CPU failures',async()=>{
+ const variants=[v=>v.truncated=true,v=>v.result.events.errors=[{code:1}],v=>v.result.run.result_info={truncated:'false'},v=>v.result.run.result_info=null,v=>v.result.events.statistics=null,v=>v.result.events.statistics={abr_level:2},v=>v.result.events.statistics={abr_level:null},v=>v.result.events.sampleInterval=2,v=>v.result.events.series=[{data:[{sampleInterval:1,interval:2}]}],v=>v.result.events.series=[{data:[{sampleInterval:1,aggregates:{_interval:2}}]}],v=>v.result.events.series=[{data:[{count:100,errors:0}]}],v=>v.result.events.series=[{data:[{sampleInterval:1,errors:'0'}]}],v=>v.result.events.events[0].$metadata.truncated=true,v=>v.result.events.events[0].$cloudflare={sampleInterval:2}];
+ const base=await response(events()).json(),good=await collectScenario(scenario,{...credentials,fetcher:async()=>Response.json(base)});
+ for(const alter of variants){const v=structuredClone(base);alter(v);let diagnostic;await assert.rejects(collectScenario(scenario,{...credentials,fetcher:async()=>Response.json(v),recordDiagnostic:d=>{diagnostic=d;}}));assert.equal(diagnostic.eligibleForGate,false);const raw=JSON.parse(good.rawBytes);raw.pages=[v];assert.throws(()=>verifyCapturedScenario(raw,good.partial,NOW));}
+ const v=structuredClone(base);v.result.events.events[0].$workers.outcome='exceededCpu';v.result.events.series=[{data:[{sampleInterval:1,interval:1,errors:1,count:100}]}];const result=await collectScenario(scenario,{...credentials,fetcher:async()=>Response.json(v)});assert.equal(result.partial.samples[0].outcome,'exceededCpu');assert.equal(JSON.parse(result.rawBytes).pages[0].result.events.series[0].data[0].errors,1);
+});

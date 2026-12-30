@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { mkdir, writeFile } from 'node:fs/promises';
+import {telemetryIngestionEnvelopeConsistent,telemetryIngestionEventConsistent} from './telemetry-ingestion.mjs';
 import { SCENARIOS } from './contract.mjs';
 import { sha256 } from './evaluate.mjs';
 import { gateError, privatePath, readPrivateJSON, writePrivateJSON } from './private-files.mjs';
@@ -18,6 +19,7 @@ function completeQuery(envelope) {
     // The API documents an empty ABR level as 1; any explicit sampling is unsuitable for individual invocation proof.
     if (level !== undefined && level !== null && level !== 1) gateError('sampled_telemetry_query');
   }
+  if(!telemetryIngestionEnvelopeConsistent(envelope))gateError('incomplete_telemetry_query');
 }
 
 export function validatePlan(plan, now = Date.now()) {
@@ -43,6 +45,7 @@ async function boundedBody(response, maximum = 8 * 1024 ** 2) {
 }
 
 export function normalizeInvocations(events, scenario) {
+  if(!events.every(telemetryIngestionEventConsistent))gateError('truncated_telemetry_event');
   const invocations = events.filter(event => event.$metadata?.type === 'cf-worker-event');
   // Count every invocation only after complete pagination. Console/workload records
   // are retained in raw evidence but are not additional Worker invocations.
@@ -74,7 +77,7 @@ export function capturedEvents(raw, now = Date.now()) {
       !Array.isArray(block.events) || block.events.length > PAGE_LIMIT || (total !== undefined && total !== block.count)) gateError('invalid_telemetry_proof');
     total = block.count;
     for (const event of block.events) {
-      if (typeof event?.$metadata?.id !== 'string' || seen.has(event.$metadata.id)) gateError('invalid_telemetry_proof');
+      if (!telemetryIngestionEventConsistent(event)||typeof event?.$metadata?.id !== 'string' || seen.has(event.$metadata.id)) gateError('invalid_telemetry_proof');
       seen.add(event.$metadata.id); events.push(event);
     }
   }
@@ -128,7 +131,7 @@ export async function collectScenario(scenario, { accountId, token, fetcher = fe
     if (total !== undefined && total !== block.count) gateError('unstable_telemetry_window'); total = block.count;
     for (const event of block.events) {
       const id = event?.$metadata?.id;
-      if (typeof id !== 'string' || seen.has(id)) gateError('duplicate_or_missing_event_id'); seen.add(id); events.push(event);
+      if (!telemetryIngestionEventConsistent(event)||typeof id !== 'string' || seen.has(id)) gateError('duplicate_or_missing_event_id'); seen.add(id); events.push(event);
     }
     if (events.length === total) break;
     if (!block.events.length || events.length > total || page + 1 === MAX_PAGES) gateError('incomplete_telemetry_capture');

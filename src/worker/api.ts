@@ -1,10 +1,27 @@
-import type { D1Database } from '@cloudflare/workers-types';
+import type { D1Database, D1PreparedStatement } from '@cloudflare/workers-types';
 import type { Business, Grid, GridPoint, Keyword, Scan, Status } from '../shared/contracts';
 import { summarize } from '../shared/scoring';
 import { validateContract } from '../shared/validation';
 import type { JobRow, ScanRow } from '../db/repository';
 import type { Env } from './env';
 import { apiError, json } from './http';
+import { observesFetch, type FetchObservation } from './fetch-workload';
+
+/** Existing SELECT results are unchanged; only the staging fixture path collects returned metadata. */
+async function allRows<T>(statement: D1PreparedStatement, observation?: FetchObservation): Promise<T[]> {
+  observation?.beginStatement();
+  try {
+    const result = await statement.all<T>();
+    if (observation) {
+      if (result.success === true) observation.recordMetadata(result.meta);
+      else observation.missingMetadata();
+    }
+    return result.results;
+  } catch (error) { observation?.missingMetadata(); throw error; }
+}
+async function firstRow<T>(statement: D1PreparedStatement, observation?: FetchObservation): Promise<T | null> {
+  return observation ? (await allRows<T>(statement, observation))[0] ?? null : statement.first<T>();
+}
 
 class InputError extends Error {}
 class MissingError extends Error {}
@@ -36,8 +53,8 @@ function retentionCutoff(now: number): number {
   target.setUTCDate(Math.min(current.getUTCDate(), finalDay));
   return Math.floor(target.valueOf() / 1000);
 }
-async function businessExists(db: D1Database, businessId: string): Promise<void> {
-  if (!await db.prepare('SELECT id FROM businesses WHERE id=?').bind(businessId).first()) throw new MissingError('business_not_found');
+async function businessExists(db: D1Database, businessId: string, observation?: FetchObservation): Promise<void> {
+  if (!await firstRow(db.prepare('SELECT id FROM businesses WHERE id=?').bind(businessId), observation)) throw new MissingError('business_not_found');
 }
 type CountedScan = ScanRow & { measured_jobs: number };
 function scanContract(row: CountedScan): Scan {
@@ -69,33 +86,31 @@ function decodeCursor(value: string, businessId: string): Cursor {
   } catch { throw new InputError('invalid_cursor'); }
 }
 
-async function businesses(db: D1Database, cutoff: number): Promise<Response> {
-  const rows = (await db.prepare(`SELECT b.id,b.name,b.enabled,q.active_config_id,COALESCE(q.timezone,'Pacific/Auckland') AS timezone,
+async function businesses(db: D1Database, cutoff: number, observation?: FetchObservation): Promise<Response> {
+  const rows = await allRows<{ id: string; name: string; enabled: number; active_config_id: string | null; timezone: string; last_scan_id: string | null; last_finished: number | null }>(db.prepare(`SELECT b.id,b.name,b.enabled,q.active_config_id,COALESCE(q.timezone,'Pacific/Auckland') AS timezone,
     (SELECT s.id FROM scans s WHERE s.business_id=b.id AND s.state='complete' AND s.scheduled_at>=? ORDER BY s.scheduled_at DESC,s.id DESC LIMIT 1) AS last_scan_id,
     (SELECT s.finished_at FROM scans s WHERE s.business_id=b.id AND s.state='complete' AND s.scheduled_at>=? ORDER BY s.scheduled_at DESC,s.id DESC LIMIT 1) AS last_finished
-    FROM businesses b LEFT JOIN schedules q ON q.business_id=b.id ORDER BY b.name,b.id LIMIT 21`).bind(cutoff, cutoff)
-    .all<{ id: string; name: string; enabled: number; active_config_id: string | null; timezone: string; last_scan_id: string | null; last_finished: number | null }>()).results;
+    FROM businesses b LEFT JOIN schedules q ON q.business_id=b.id ORDER BY b.name,b.id LIMIT 21`).bind(cutoff, cutoff), observation);
   if (rows.length > 20) throw new UnavailableError();
   const values: Business[] = rows.map((row) => ({ id: row.id, name: row.name, enabled: row.enabled === 1,
     activeConfigId: row.active_config_id, timeZone: row.timezone, lastCompleteScanId: row.last_scan_id, lastCompleteAt: optionalIso(row.last_finished) }));
   if (!values.every((value) => validateContract('Business', value))) throw new UnavailableError();
   return json({ businesses: values });
 }
-async function keywords(db: D1Database, businessId: string, query: URLSearchParams): Promise<Response> {
-  await businessExists(db, businessId);
+async function keywords(db: D1Database, businessId: string, query: URLSearchParams, observation?: FetchObservation): Promise<Response> {
+  await businessExists(db, businessId, observation);
   const requested = query.has('configId') ? id(query.get('configId'), 'config_id') : null;
   const config = requested
-    ? await db.prepare('SELECT id,business_id FROM configs WHERE id=?').bind(requested).first<{ id: string; business_id: string }>()
-    : await db.prepare('SELECT c.id,c.business_id FROM schedules q JOIN configs c ON c.id=q.active_config_id WHERE q.business_id=?').bind(businessId).first<{ id: string; business_id: string }>();
+    ? await firstRow<{ id: string; business_id: string }>(db.prepare('SELECT id,business_id FROM configs WHERE id=?').bind(requested), observation)
+    : await firstRow<{ id: string; business_id: string }>(db.prepare('SELECT c.id,c.business_id FROM schedules q JOIN configs c ON c.id=q.active_config_id WHERE q.business_id=?').bind(businessId), observation);
   if (!config) throw new MissingError('configuration_not_found');
   if (config.business_id !== businessId) throw new InputError('configuration_scope_mismatch');
-  const rows = (await db.prepare('SELECT id,config_id,term,series_key FROM keywords WHERE config_id=? ORDER BY id LIMIT 11').bind(config.id)
-    .all<{ id: string; config_id: string; term: string; series_key: string }>()).results;
+  const rows = await allRows<{ id: string; config_id: string; term: string; series_key: string }>(db.prepare('SELECT id,config_id,term,series_key FROM keywords WHERE config_id=? ORDER BY id LIMIT 11').bind(config.id), observation);
   if (!rows.length || rows.length > 10) throw new UnavailableError();
   return json({ businessId, configId: config.id, keywords: rows.map(keywordContract) });
 }
-async function scans(db: D1Database, businessId: string, query: URLSearchParams, cutoff: number): Promise<Response> {
-  await businessExists(db, businessId);
+async function scans(db: D1Database, businessId: string, query: URLSearchParams, cutoff: number, observation?: FetchObservation): Promise<Response> {
+  await businessExists(db, businessId, observation);
   const requestedLimit = query.get('limit');
   if (requestedLimit !== null && !/^[1-9][0-9]?$/u.test(requestedLimit)) throw new InputError('invalid_limit');
   const limit = requestedLimit === null ? 20 : Number(requestedLimit);
@@ -103,29 +118,29 @@ async function scans(db: D1Database, businessId: string, query: URLSearchParams,
   const cursor = query.has('cursor') ? decodeCursor(query.get('cursor')!, businessId) : null;
   const condition = cursor ? 'AND (s.scheduled_at<? OR (s.scheduled_at=? AND s.id<?))' : '';
   const bindings = cursor ? [businessId, cutoff, cursor.scheduledAt, cursor.scheduledAt, cursor.scanId, limit + 1] : [businessId, cutoff, limit + 1];
-  const rows = (await db.prepare(`SELECT s.*,(SELECT COUNT(*) FROM jobs j WHERE j.scan_id=s.id AND j.state='succeeded') AS measured_jobs
-    FROM scans s WHERE s.business_id=? AND s.scheduled_at>=? ${condition} ORDER BY s.scheduled_at DESC,s.id DESC LIMIT ?`).bind(...bindings).all<CountedScan>()).results;
+  const rows = await allRows<CountedScan>(db.prepare(`SELECT s.*,(SELECT COUNT(*) FROM jobs j WHERE j.scan_id=s.id AND j.state='succeeded') AS measured_jobs
+    FROM scans s WHERE s.business_id=? AND s.scheduled_at>=? ${condition} ORDER BY s.scheduled_at DESC,s.id DESC LIMIT ?`).bind(...bindings), observation);
   const visible = rows.slice(0, limit);
+  if (observation) observation.historyRows = visible.length;
   const last = visible.at(-1);
   return json({ scans: visible.map(scanContract), nextCursor: rows.length > limit && last
     ? encodeCursor({ v: 1, businessId, scheduledAt: last.scheduled_at, scanId: last.id }) : null });
 }
-async function grid(db: D1Database, scanId: string, query: URLSearchParams, cutoff: number, source: 'fixture' | 'dataforseo'): Promise<Response> {
+async function grid(db: D1Database, scanId: string, query: URLSearchParams, cutoff: number, source: 'fixture' | 'dataforseo', observation?: FetchObservation): Promise<Response> {
   const keywordId = id(query.get('keywordId'), 'keyword_id');
-  const scan = await db.prepare(`SELECT s.*,(SELECT COUNT(*) FROM jobs j WHERE j.scan_id=s.id AND j.state='succeeded') AS measured_jobs,
+  const scan = await firstRow<CountedScan & { grid_size: 3 | 5 | 7 | 9; spacing_metres: number }>(db.prepare(`SELECT s.*,(SELECT COUNT(*) FROM jobs j WHERE j.scan_id=s.id AND j.state='succeeded') AS measured_jobs,
     json_extract(c.config_json,'$.grid.size') AS grid_size,json_extract(c.config_json,'$.grid.spacingMetres') AS spacing_metres
     FROM scans s JOIN configs c ON c.id=s.config_id WHERE s.id=? AND s.scheduled_at>=?`).bind(scanId, cutoff)
-    .first<CountedScan & { grid_size: 3 | 5 | 7 | 9; spacing_metres: number }>();
+    , observation);
   if (!scan) throw new MissingError('scan_not_found');
-  const keyword = await db.prepare('SELECT id,config_id,term,series_key FROM keywords WHERE id=?').bind(keywordId)
-    .first<{ id: string; config_id: string; term: string; series_key: string }>();
+  const keyword = await firstRow<{ id: string; config_id: string; term: string; series_key: string }>(db.prepare('SELECT id,config_id,term,series_key FROM keywords WHERE id=?').bind(keywordId)
+    , observation);
   if (!keyword) throw new MissingError('keyword_not_found');
   if (keyword.config_id !== scan.config_id) throw new InputError('keyword_scope_mismatch');
-  const rows = (await db.prepare(`SELECT p.point_index,p.row_index,p.column_index,p.latitude,p.longitude,j.state,j.outcome,j.rank,j.observed_at
+  const rows = await allRows<{ point_index: number; row_index: number; column_index: number; latitude: number; longitude: number; state: JobRow['state'] | null;
+      outcome: JobRow['outcome']; rank: number | null; observed_at: number | null }>(db.prepare(`SELECT p.point_index,p.row_index,p.column_index,p.latitude,p.longitude,j.state,j.outcome,j.rank,j.observed_at
     FROM grid_points p LEFT JOIN jobs j ON j.config_id=p.config_id AND j.point_index=p.point_index AND j.scan_id=? AND j.keyword_id=?
-    WHERE p.config_id=? ORDER BY p.point_index LIMIT 82`).bind(scanId, keywordId, scan.config_id)
-    .all<{ point_index: number; row_index: number; column_index: number; latitude: number; longitude: number; state: JobRow['state'] | null;
-      outcome: JobRow['outcome']; rank: number | null; observed_at: number | null }>()).results;
+    WHERE p.config_id=? ORDER BY p.point_index LIMIT 82`).bind(scanId, keywordId, scan.config_id), observation);
   if (!rows.length || rows.length > 81 || rows.some((row) => row.state === null)) throw new UnavailableError();
   const points: GridPoint[] = rows.map((row) => {
     const measured = row.state === 'succeeded';
@@ -136,13 +151,14 @@ async function grid(db: D1Database, scanId: string, query: URLSearchParams, cuto
   });
   const response: Grid = { scan: scanContract(scan), keyword: keywordContract(keyword), points, summary: summarize(points), gridSize: scan.grid_size, spacingMetres: scan.spacing_metres, source };
   if (!validateContract('Grid', response)) throw new UnavailableError();
+  if (observation) { observation.gridSize = response.gridSize; observation.gridPoints = points.length; observation.gridMeasured = points.filter(point => point.state === 'succeeded').length; }
   return json(response);
 }
-async function status(db: D1Database, env: Env, now: number): Promise<Response> {
+async function status(db: D1Database, env: Env, now: number, observation?: FetchObservation): Promise<Response> {
   const seconds = Math.floor(now / 1000);
   const monthParts = Object.fromEntries(new Intl.DateTimeFormat('en-NZ', { timeZone: 'Pacific/Auckland', year: 'numeric', month: '2-digit' }).formatToParts(new Date(now)).map(part => [part.type, part.value]));
   const budgetMonth = `${monthParts.year}-${monthParts.month}`;
-  const row = await db.prepare(`SELECT c.scans_paused,
+  const row = await firstRow<{ scans_paused: number; recovery_active: number; monthly_reserved: number; development_reserved: number; operation_alerts: number; heartbeat: number | null; unknown_jobs: number; unfinished: number; overdue: number; scheduled_businesses: number; stale_businesses: number; schema_guards: number }>(db.prepare(`SELECT c.scans_paused,
     (SELECT active FROM recovery_control WHERE id=1) AS recovery_active,
     COALESCE((SELECT SUM(reserved_microusd) FROM scans WHERE budget_month=?),0)+COALESCE((SELECT SUM(amount_microusd) FROM recovery_reservations WHERE kind='month' AND group_key=?),0) AS monthly_reserved,
     COALESCE((SELECT SUM(reserved_microusd) FROM scans WHERE spend_phase='development'),0)+COALESCE((SELECT SUM(amount_microusd) FROM recovery_reservations WHERE kind='phase' AND group_key='development'),0) AS development_reserved,
@@ -159,7 +175,7 @@ async function status(db: D1Database, env: Env, now: number): Promise<Response> 
         OR EXISTS(SELECT 1 FROM scans s WHERE s.business_id=b.id AND s.scheduled_at<?))))) AS stale_businesses,
     (SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN ('scan_no_delete','job_initial_state','protect_development_ceiling','recovery_scan_guard','recovery_paid_intent_guard')) AS schema_guards
     FROM operational_control c WHERE c.id=1`).bind(budgetMonth, budgetMonth, seconds - 7200, seconds - 21600, seconds, seconds - 8 * 86400, seconds - 86400, seconds - 86400)
-    .first<{ scans_paused: number; recovery_active: number; monthly_reserved: number; development_reserved: number; operation_alerts: number; heartbeat: number | null; unknown_jobs: number; unfinished: number; overdue: number; scheduled_businesses: number; stale_businesses: number; schema_guards: number }>();
+    , observation);
   if (!row || row.schema_guards !== 5 || !['true', 'false'].includes(env.SCANS_ENABLED)) throw new UnavailableError();
   const scansEnabled = env.SCANS_ENABLED === 'true' && row.scans_paused === 0 && row.recovery_active === 0;
   const heartbeatStale = row.scheduled_businesses > 0 && (row.heartbeat === null || row.heartbeat < seconds - 3600);
@@ -172,21 +188,22 @@ async function status(db: D1Database, env: Env, now: number): Promise<Response> 
 }
 
 /** Called only after Worker authentication. Every database operation in this module is SELECT. */
-export async function readApi(request: Request, env: Env, now = Date.now()): Promise<Response> {
+export async function readApi(request: Request, env: Env, now = Date.now(), observation?: FetchObservation): Promise<Response> {
+  if (!observesFetch(env)) observation = undefined;
   try {
     if (request.method !== 'GET') return apiError(404, 'not_found');
     const url = new URL(request.url);
     const cutoff = retentionCutoff(now);
-    if (url.pathname === '/api/v1/businesses') { parameters(url, []); return await businesses(env.DB, cutoff); }
-    if (url.pathname === '/api/v1/status') { parameters(url, []); return await status(env.DB, env, now); }
+    if (url.pathname === '/api/v1/businesses') { parameters(url, []); return await businesses(env.DB, cutoff, observation); }
+    if (url.pathname === '/api/v1/status') { parameters(url, []); return await status(env.DB, env, now, observation); }
     const businessRoute = /^\/api\/v1\/businesses\/([^/]+)\/(keywords|scans)$/u.exec(url.pathname);
     if (businessRoute) {
       const businessId = decodePath(businessRoute[1]!);
-      if (businessRoute[2] === 'keywords') return await keywords(env.DB, businessId, parameters(url, ['configId']));
-      return await scans(env.DB, businessId, parameters(url, ['limit', 'cursor']), cutoff);
+      if (businessRoute[2] === 'keywords') return await keywords(env.DB, businessId, parameters(url, ['configId']), observation);
+      return await scans(env.DB, businessId, parameters(url, ['limit', 'cursor']), cutoff, observation);
     }
     const gridRoute = /^\/api\/v1\/scans\/([^/]+)\/grid$/u.exec(url.pathname);
-    if (gridRoute) return await grid(env.DB, decodePath(gridRoute[1]!), parameters(url, ['keywordId']), cutoff, env.PROVIDER_MODE === 'fixture' ? 'fixture' : 'dataforseo');
+    if (gridRoute) return await grid(env.DB, decodePath(gridRoute[1]!), parameters(url, ['keywordId']), cutoff, env.PROVIDER_MODE === 'fixture' ? 'fixture' : 'dataforseo', observation);
     return apiError(404, 'not_found');
   } catch (error) {
     if (error instanceof InputError) return apiError(422, error.message);

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,writeFile,rm,symlink,readFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {verifyGateController,isVerifiedGateController,qualifyGateController} from '../../scripts/gates/controller-provenance.mjs';
+import {verifyGateController,isVerifiedGateController,qualifyGateController,observeExternalHoldDelivery} from '../../scripts/gates/controller-provenance.mjs';
 
 import {qualificationFailure} from '../../scripts/gates/controller-qualification.mjs';
 
@@ -12,10 +12,10 @@ async function fixture(t,job='gate-phase'){
  const temp=await mkdtemp(join(tmpdir(),'controller-fiction-'));t.after(()=>rm(temp,{force:true,recursive:true}));
  const dir=join(temp,'_github_workflow');await mkdir(dir);
  const path=join(dir,'event.json'),phase=job==='gate-phase'?'pilot-prepare':null,
- filename=job==='controller-qualification'?'controller-qualification.yml':job==='gate-phase'?'staging-gate-phase.yml':'staging-gate-epoch-claim.yml',
+ filename=job==='epoch-hold-status'?'staging-gate-hold-status.yml':job==='controller-qualification'?'controller-qualification.yml':job==='gate-phase'?'staging-gate-phase.yml':'staging-gate-epoch-claim.yml',
  flow='.github/workflows/'+filename,
- name=job==='controller-qualification'?'Protected staging controller qualification':job==='gate-phase'?'Protected staging gate phase':'Protected staging gate epoch claim',
- step=job==='controller-qualification'?'Qualify native controller provenance without effects':job==='gate-phase'?'Execute exact held staging gate phase':'Claim exact held staging gate epoch';
+ name=job==='epoch-hold-status'?'Protected staging gate hold status':job==='controller-qualification'?'Protected staging controller qualification':job==='gate-phase'?'Protected staging gate phase':'Protected staging gate epoch claim',
+ step=job==='epoch-hold-status'?'Verify delivered held staging gate status':job==='controller-qualification'?'Qualify native controller provenance without effects':job==='gate-phase'?'Execute exact held staging gate phase':'Claim exact held staging gate epoch';
  const env={GITHUB_ACTIONS:'true',GITHUB_REPOSITORY:repo.full_name,GITHUB_REPOSITORY_ID:'45',GITHUB_REF:'refs/heads/main',
   GITHUB_EVENT_NAME:'workflow_dispatch',GITHUB_RUN_ID:'12',GITHUB_RUN_ATTEMPT:'1',GITHUB_JOB:job,GITHUB_SHA:sha,
   GITHUB_WORKFLOW_SHA:sha,GITHUB_WORKFLOW_REF:repo.full_name+'/'+flow+'@refs/heads/main',
@@ -28,7 +28,7 @@ async function fixture(t,job='gate-phase'){
   '/environments/staging':{name:'staging',id:23,deployment_branch_policy:{custom_branch_policies:true,protected_branches:false},protection_rules:[{type:'branch_policy'}]},
   '/environments/staging/deployment-branch-policies?per_page=100':{total_count:1,branch_policies:[{type:'branch',name:'main'}]},
   ['/actions/workflows/'+filename]:{id:34,name,path:flow,state:'active'},
-  '/actions/runs/12/attempts/1':{display_title:job==='controller-qualification'?'Tallyman staging controller qualification':job==='epoch-claim'?'Tallyman staging gate epoch claim':'Tallyman staging gate phase: '+phase,id:12,workflow_id:34,path:flow,event:'workflow_dispatch',head_branch:'main',head_sha:sha,run_attempt:1,status:'in_progress',conclusion:null,repository:repo,head_repository:repo},
+  '/actions/runs/12/attempts/1':{display_title:job==='epoch-hold-status'?'Tallyman staging gate hold status':job==='controller-qualification'?'Tallyman staging controller qualification':job==='epoch-claim'?'Tallyman staging gate epoch claim':'Tallyman staging gate phase: '+phase,id:12,workflow_id:34,path:flow,event:'workflow_dispatch',head_branch:'main',head_sha:sha,run_attempt:1,status:'in_progress',conclusion:null,repository:repo,head_repository:repo},
   '/actions/runs/12/attempts/1/jobs?per_page=100':{total_count:1,jobs:[{id:56,name:job,run_id:12,run_attempt:1,head_sha:sha,head_branch:'main',status:'in_progress',conclusion:null,steps:[{name:step,status:'in_progress',conclusion:null}]}]},
   '/branches/main':{name:'main',commit:{sha},protected:true},
  };
@@ -131,3 +131,23 @@ test('qualification distinguishes fixed-path mismatch, unreadable file, invalid 
  await writeFile(f.path,'fictional invalid JSON');assert.equal(await reason(),'gate_controller_event_invalid');
  assert.equal(f.calls.length,0);
 });
+
+test('genuine current controller start metadata is separate, optional and strict',async t=>{
+ const {readControllerReportedStart,requireControllerReportedStepStarted}=await import('../../scripts/gates/controller-provenance.mjs'),f=await fixture(t);
+ const omitted=await run(f);assert.equal(readControllerReportedStart(omitted),null);assert.throws(()=>requireControllerReportedStepStarted({controller:omitted,atMs:1}));
+ const r=f.routes['/actions/runs/12/attempts/1'],j=f.routes['/actions/runs/12/attempts/1/jobs?per_page=100'].jobs[0],s=j.steps[0];
+ Object.assign(r,{created_at:'2026-12-30T00:00:00Z',run_started_at:'2026-12-30T00:00:01Z',updated_at:'2026-12-30T00:00:01Z'});Object.assign(j,{started_at:'2026-12-30T00:00:02Z',completed_at:null});Object.assign(s,{number:4,started_at:'2026-12-29T16:00:03.137-08:00',completed_at:null});
+ const c=await run(f),p=readControllerReportedStart(c),atMs=p.stepStartedAtMs;assert.deepEqual(c,omitted);assert.ok(Object.isFrozen(p));assert.equal(atMs,Date.parse(s.started_at));assert.equal(requireControllerReportedStepStarted({controller:c,atMs}).effectAuthority,false);
+ assert.throws(()=>readControllerReportedStart({...c}));assert.throws(()=>requireControllerReportedStepStarted({controller:c,atMs:atMs-1}));
+ delete s.completed_at;delete j.completed_at;assert.deepEqual(readControllerReportedStart(await run(f)),p);
+ for(const v of [null,'2026-02-30T00:00:03Z','2026-12-30T00:00:03','2026-12-30T00:00:01Z']){s.started_at=v;await assert.rejects(run(f),{code:'gate_controller_reported_start_unverified'});}
+ delete s.started_at;await assert.rejects(run(f),{code:'gate_controller_reported_start_unverified'});
+ s.started_at='2026-12-30T00:00:03Z';s.completed_at='2026-12-30T00:00:04Z';await assert.rejects(run(f),{code:'gate_controller_reported_start_unverified'});
+});
+
+const status=f=>observeExternalHoldDelivery({env:f.env,fetcher:f.fetcher});
+test('fixed held delivery status is categorical, never an admission or a controller brand',async t=>{const f=await fixture(t,'epoch-hold-status'),r=await status(f);assert.deepEqual(r,{externalHoldDelivery:'held_confirmed',scopeUniqueness:'not_evaluated',transitionIdle:'not_evaluated',gateAdmission:false});assert.ok(Object.isFrozen(r));assert.equal(isVerifiedGateController(r),false);assert.equal(f.calls.length,7);await assert.rejects(()=>run(f));await assert.rejects(()=>qualify(f));});
+for(const value of [undefined,'','unclaimed-v1','closed-v1','held-v1 '])test('status rejects non-held input '+String(value),async t=>{const f=await fixture(t,'epoch-hold-status');if(value===undefined)delete f.env.TALLYMAN_STAGING_GATE_HOLD;else f.env.TALLYMAN_STAGING_GATE_HOLD=value;await assert.rejects(()=>status(f));assert.equal(f.calls.length,0);});
+test('status refuses injected other inputs, credentials, partial native proof or drift',async t=>{for(const edit of [f=>f.event.inputs={phase:'pilot-prepare'},f=>f.env.CLOUDFLARE_API_TOKEN='fictional',f=>f.env.ACCESS_SERVICE_TOKEN_ID='fictional',f=>f.env.TALLYMAN_GATE_EVIDENCE_TOKEN='fictional',f=>f.env.GITHUB_RUN_ATTEMPT='2',f=>f.routes['/branches/main'].protected=false,f=>f.routes['/environments/staging/deployment-branch-policies?per_page=100'].branch_policies[0].name='*',f=>f.routes['/actions/runs/12/attempts/1'].display_title='other']){const f=await fixture(t,'epoch-hold-status');edit(f);await f.write();await assert.rejects(()=>status(f));}});
+
+test('status never obtains genuine timed admission identity or projects incomplete current timing',async t=>{const f=await fixture(t,'epoch-hold-status');f.routes['/actions/runs/12/attempts/1'].created_at='2026-12-30T00:00:00Z';const r=await status(f);assert.equal(r.gateAdmission,false);const {readControllerReportedStart}=await import('../../scripts/gates/controller-provenance.mjs');assert.throws(()=>readControllerReportedStart(r));});

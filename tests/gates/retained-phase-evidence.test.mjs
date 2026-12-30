@@ -179,3 +179,15 @@ test('native mock full fixed prefix binds retention window, rejects cropped plan
  assert.ok(f.read('phases/capture-scheduled_operations/scenario-result.json'));const stored=JSON.parse(f.read('phases/capture-scheduled_operations/scenario-result.json').bytes);
  assert.deepEqual(stored.partial.workload,{maximumInvocations:2,partialInvocations:0,idleInvocations:98});
 });
+
+test('genuine retained terminal optional native times are strict and repeated',async t=>{
+ const {requireRetainedReportedStepInterval}=await import('../../scripts/gates/retained-phase-evidence.mjs'),f=await setup(t);
+ const absent=await f.verifyPhase();assert.equal(absent.nativeTiming,null);assert.throws(()=>requireRetainedReportedStepInterval({phase:absent,from:1,to:2}));
+ function clocks(n){Object.assign(n.run,{created_at:'2026-12-30T00:00:00Z',run_started_at:'2026-12-30T00:00:01Z',updated_at:'2026-12-30T00:02:00Z'});Object.assign(n.job,{started_at:'2026-12-30T00:00:02Z',completed_at:'2026-12-30T00:01:18Z'});Object.assign(n.job.steps[0],{number:4,started_at:'2026-12-29T16:00:12.137-08:00',completed_at:'2026-12-30T13:01:17.531+13:00'});}
+ clocks(f.phaseNative);clocks(f.epochNative);
+ const e=await f.verifyEpoch(),p=await f.verifyPhase({epoch:e}),{stepStartedAtMs:from,stepCompletedAtMs:to}=p.nativeTiming;
+ assert.deepEqual(p.native,{workflowId:91,jobId:1104});assert.equal(from,Date.parse(f.phaseNative.job.steps[0].started_at));assert.equal(requireRetainedReportedStepInterval({phase:p,from,to}).effectAuthority,false);assert.equal(requireRetainedReportedStepInterval({phase:e,from,to}).actualObservationOrigin,'not_evaluated');
+ assert.throws(()=>requireRetainedReportedStepInterval({phase:{...p},from,to}));assert.throws(()=>requireRetainedReportedStepInterval({phase:p,from,to:to+1}));
+ let n=0;await assert.rejects(f.verifyPhase({epoch:e,ghFetch:async(u,o)=>{const r=await f.auth.ghFetch(u,o);if(u.endsWith('/actions/runs/104/attempts/1/jobs?per_page=100')&&++n===2){const v=await r.json();v.jobs[0].steps[0].completed_at='2026-12-30T13:01:17.532+13:00';return Response.json(v);}return r;}}));assert.equal(n,2);
+ delete f.phaseNative.job.steps[0].completed_at;await assert.rejects(f.verifyPhase({epoch:e}),{code:'retained_native_timing_unverified'});
+});

@@ -12,6 +12,7 @@ import { prepareFixtures } from '../../scripts/gates/prepare-fixtures.mjs';
 import { resolveFixtureRelease } from '../../scripts/gates/release-record.mjs';
 import { RemoteOperations } from '../../scripts/ops/control.mjs';
 import { environmentMetadata, WORKER_CONFIG } from '../../scripts/release/artifact.mjs';
+import { convertToWranglerConfig } from '@cloudflare/config';
 import { QUOTAS } from '../../scripts/gates/contract.mjs';
 
 const json = path => readFile(path, 'utf8').then(JSON.parse);
@@ -54,6 +55,16 @@ async function setup(t, { terminal = true } = {}) {
     const original = await json(join(s.artifactDir, 'build', WORKER_CONFIG));
     const built = await json(join(deploymentDir, WORKER_CONFIG));
     assert.deepEqual(built, environmentMetadata(original, s.state, s.context.commit));
+    // The pinned config converter derives the same requested native settings
+    // as the release CLI; this remains fictional native readback, not a live
+    // deployment receipt. Never infer native persistence in production.
+    const native = convertToWranglerConfig({ worker: built });
+    assert.equal(native.logpush, false);
+    assert.deepEqual(native.observability, { enabled: true, head_sampling_rate: 1, redact_query_string: true, issues: { enabled: false },
+      logs: { enabled: true, head_sampling_rate: 1, invocation_logs: true, persist: true, destinations: [] }, traces: { enabled: false, destinations: [] } });
+    s.remote.settings.logpush = native.logpush;
+    s.remote.settings.observability = structuredClone(native.observability);
+    if (restore.mode === 'missing-native-logging') delete s.remote.settings.observability;
     s.remote.settings.bindings = Object.entries(built.env).map(([name, binding]) => {
       if (binding.type === 'text') return { name, type: 'plain_text', text: binding.value };
       if (binding.type === 'd1') return { name, type: 'd1', id: binding.id };
@@ -83,6 +94,9 @@ test('pilot start, terminal accounting, stop, same-artifact restore and next-day
   const result = await restoreArtifact(s.restoreOptions);
   assert.deepEqual(result, { ok: true, operation: 'restore_staging_artifact', scansPaused: true, workerHardOff: true, measurementGate: 'not_evaluated' });
   assert.equal(s.restore.cliCalls, 1); assert.equal(s.restore.smokeCalls, 1); paused(s);
+  assert.equal(s.remote.settings.logpush, false);
+  assert.deepEqual(s.remote.settings.observability, { enabled: true, head_sampling_rate: 1, redact_query_string: true, issues: { enabled: false },
+    logs: { enabled: true, head_sampling_rate: 1, invocation_logs: true, persist: true, destinations: [] }, traces: { enabled: false, destinations: [] } });
   assert.equal(s.db.prepare('SELECT details_json FROM audit_events WHERE id=?').get(s.originalId).details_json, s.originalRaw);
   assert.deepEqual(s.db.prepare('SELECT * FROM jobs ORDER BY id').all(), heldPilot);
   const receipt = await json(join(s.restoreOptions.outputDir, 'result.json'));
@@ -183,10 +197,10 @@ test('a changed sealed artifact or private stop receipt cannot authorize restora
   assert.equal(s.restore.cliCalls + other.restore.cliCalls, 0);
 });
 
-for (const mode of ['ambiguous', 'smoke-failed']) test(`${mode} deployment remains paused, is never retried and cannot resolve as passed`, async t => {
+for (const mode of ['ambiguous', 'smoke-failed', 'missing-native-logging']) test(`${mode} deployment remains paused, is never retried and cannot resolve as passed`, async t => {
   const s = await setup(t); s.restore.mode = mode;
-  await assert.rejects(restoreArtifact(s.restoreOptions)); paused(s);
-  assert.equal(s.restore.cliCalls, 1); assert.equal(s.restore.smokeCalls, mode === 'ambiguous' ? 0 : 1);
+  await assert.rejects(restoreArtifact(s.restoreOptions), mode === 'missing-native-logging' ? { code: 'staging_invocation_logging_unverified' } : undefined); paused(s);
+  assert.equal(s.restore.cliCalls, 1); assert.equal(s.restore.smokeCalls, mode === 'smoke-failed' ? 1 : 0);
   assert.equal(s.db.prepare('SELECT details_json FROM audit_events WHERE id=?').get(s.originalId).details_json, s.originalRaw);
   const recordId = `${s.originalId}-restore-between-cohorts`;
   assert.equal(JSON.parse(s.db.prepare('SELECT details_json FROM audit_events WHERE id=?').get(recordId).details_json).state, 'failed');
