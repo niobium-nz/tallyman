@@ -3,6 +3,7 @@ import { coversExactHostname } from './access-host.mjs';
 import { ownedConsumer, comparableConsumer } from './queue-consumer.mjs';
 import { fail } from './cloudflare.mjs';
 import { freePlanStatus } from './free-plans.mjs';
+import { monitorInputValid, resolveMachineTokens, desiredMachinePolicy, machinePolicyMatches } from './machine-access.mjs';
 
 export const ENVIRONMENTS = Object.freeze({
   staging: { hostname: 'staging.tallyman.niobium.co.nz', workerName: 'tallyman-staging' },
@@ -142,16 +143,24 @@ export async function inspect(api, config, state, peer) {
   check(!state.access.policyId || policies.some(p => p.id === state.access.policyId), 'resource_missing', 'The recorded Access policy is missing.');
   check(!state.access.servicePolicyId || policies.some(p => p.id === state.access.servicePolicyId), 'resource_missing', 'The recorded machine Access policy is missing.');
   check(!state.access.servicePolicyId || config.serviceTokenClientId, 'missing_service_token', 'The protected machine identity is required while a managed machine policy exists.');
-  let serviceToken = null;
+  check(monitorInputValid(state.environment, config.serviceTokenClientId, config.monitoringClientId), 'service_token_conflict', 'Monitoring identity is production-only and distinct.');
+  let serviceToken = null, serviceTokens = [];
   if (config.serviceTokenClientId) {
-    const tokens = await api.list(`${a}/access/service_tokens`);
-    const matches = tokens.filter(token => token.client_id === config.serviceTokenClientId);
-    check(matches.length === 1 && identifier(matches[0].id), 'service_token_conflict', 'The configured machine identity must resolve to exactly one existing service token.');
-    serviceToken = matches[0];
-    check(serviceToken.enabled === true && !serviceToken.leak_reported_at &&
-      (serviceToken.duration === 'forever' || (Number.isFinite(Date.parse(serviceToken.expires_at)) && Date.parse(serviceToken.expires_at) > Date.now())),
-    'service_token_inactive', 'The configured service token must be enabled, unexpired and have no leak report.');
+    const resolved = resolveMachineTokens(await api.list(`${a}/access/service_tokens`), state.environment,
+      config.serviceTokenClientId, config.monitoringClientId);
+    check(!resolved.error, resolved.error, 'Configured machine identities must uniquely resolve, be active and have no leak report.');
+    serviceTokens = resolved.tokens; serviceToken = serviceTokens[0];
   }
+  const existingMachine = policies.find(p => p.id === state.access.servicePolicyId);
+  // Production supports only the exact known singleton -> pair transition.
+  // Never treat missing monitor configuration or a foreign include as a repair.
+  if (state.environment === 'production' && existingMachine) {
+    const ids = serviceTokens.map(token => token.id);
+    check(machinePolicyMatches(existingMachine, state, ids) ||
+      (ids.length === 2 && machinePolicyMatches(existingMachine, state, [ids[0]])),
+      'access_conflict', 'Recorded production machine policy is not the exact configured singleton or pair.');
+  }
+  check(!config.monitoringClientId || existingMachine, 'access_conflict', 'Monitoring requires the existing recorded production machine policy.');
   const idps = organization ? await api.list(`${a}/access/identity_providers`) : [];
   const otp = idps.find(p => p.type === 'onetimepin');
   if (organization) {
@@ -163,7 +172,7 @@ export async function inspect(api, config, state, peer) {
     check(users.every(u => typeof u.access_seat === 'boolean') && usedSeats + (alreadySeated ? 0 : 1) <= 50, 'capacity', 'Access seat availability is unknown or the Free allowance is full.');
   }
   return { organization, otp, database, queue, consumer: consumers[0], worker, subdomain, domain, app,
-    policy: policies.find(p => p.id === state.access.policyId), servicePolicy: policies.find(p => p.id === state.access.servicePolicyId), serviceToken };
+    policy: policies.find(p => p.id === state.access.policyId), servicePolicy: existingMachine, serviceToken, serviceTokens };
 }
 
 function desiredApp(state, otpId) {
@@ -174,10 +183,6 @@ function desiredApp(state, otpId) {
 }
 function desiredPolicy(state, email) {
   return { name: `${state.workerName}-owner`, decision: 'allow', precedence: 1, include: [{ email: { email } }], exclude: [], require: [], session_duration: '4h' };
-}
-function desiredServicePolicy(state, tokenId) {
-  return { name: `${state.workerName}-machine`, decision: 'non_identity', precedence: 2,
-    include: [{ service_token: { token_id: tokenId } }], exclude: [], require: [] };
 }
 
 export function changes(snapshot, state, config) {
@@ -190,7 +195,7 @@ export function changes(snapshot, state, config) {
   add(!snapshot.policy, 'create single-owner Access policy');
   add(snapshot.policy && !contains(snapshot.policy, desiredPolicy(state, config.email)), 'reconcile single-owner Access policy');
   add(snapshot.serviceToken && !snapshot.servicePolicy, 'create exact-token Service Auth policy');
-  add(snapshot.servicePolicy && !contains(snapshot.servicePolicy, desiredServicePolicy(state, snapshot.serviceToken.id)), 'reconcile exact-token Service Auth policy');
+  add(snapshot.servicePolicy && !machinePolicyMatches(snapshot.servicePolicy, state, snapshot.serviceTokens.map(token => token.id)), 'reconcile exact-token Service Auth policy');
   add(!snapshot.database, 'create isolated D1 database');
   add(!snapshot.queue, 'create isolated queue');
   add(snapshot.queue && !contains(snapshot.queue.settings, { message_retention_period: 86400, delivery_delay: 0 }), 'reconcile 24-hour queue retention');
@@ -214,15 +219,44 @@ function denyingWorker(state) {
   return form;
 }
 
-export async function reconcile({ api, config, state, peer, mode, save = async () => {}, ready }) {
+export async function reconcile({ api, config, state, peer, mode, save = async () => {}, ready, verifyMonitoring }) {
   check(['plan', 'apply'].includes(mode), 'invalid_mode', 'Specify plan or apply explicitly.');
   check(mode !== 'apply' || typeof ready === 'function', 'missing_readiness_check', 'Apply requires a DNS, TLS and Access readiness verifier.');
   let snapshot = await inspect(api, config, state, peer);
   const actions = changes(snapshot, state, config);
+  if (config.monitoringClientId && actions.includes('reconcile exact-token Service Auth policy'))
+    check(actions.length === 1, 'access_conflict', 'Monitoring enrollment must change only the recorded machine policy.');
   const report = { environment: state.environment, mode, actions, plan: 'Free only', readiness: 'not checked',
     limitations: ['Daily usage quotas are shared account-wide; resource counts and current D1 size do not establish remaining daily usage.', 'Authenticated owner smoke and deployed CPU measurements are separate release gates.'] };
   if (mode === 'plan') return report;
   const a = `/accounts/${config.accountId}`;
+  // Enrollment is a dedicated one-effect path. Do not enter generic reconcile
+  // or checkpoint ownership: the recorded domain/app and resources already exist.
+  if (config.monitoringClientId && actions.includes('reconcile exact-token Service Auth policy')) {
+    check(typeof verifyMonitoring === 'function', 'missing_monitoring_context', 'Monitoring enrollment requires current protected workflow verification.');
+    const originalManifest = structuredClone(state);
+    const before = await inspect(api, config, state, peer);
+    const ids = before.serviceTokens.map(token => token.id);
+    check(isDeepStrictEqual(before, snapshot) && ids.length === 2 &&
+      machinePolicyMatches(before.servicePolicy, state, [ids[0]]) &&
+      isDeepStrictEqual(changes(before, state, config), ['reconcile exact-token Service Auth policy']),
+      'access_conflict', 'Monitoring enrollment preconditions changed before the policy update.');
+    await verifyMonitoring();
+    await api.write('PUT', `${a}/access/apps/${state.access.applicationId}/policies/${state.access.servicePolicyId}`,
+      desiredMachinePolicy(state, ids));
+    const after = await inspect(api, config, state, peer);
+    const unchangedExceptInclude = ({ servicePolicy, ...resources }) => ({
+      ...resources, servicePolicy: Object.fromEntries(Object.entries(servicePolicy)
+        .filter(([key]) => !['include', 'updated_at', 'modified_on'].includes(key))),
+    });
+    check(machinePolicyMatches(after.servicePolicy, state, ids) &&
+      isDeepStrictEqual(unchangedExceptInclude(before), unchangedExceptInclude(after)) &&
+      isDeepStrictEqual(state, originalManifest) && changes(after, state, config).length === 0,
+      'readback_failed', 'Monitoring enrollment readback changed unrelated configuration.');
+    await ready(state, after);
+    report.readiness = 'managed domain, DNS, TLS and unauthenticated Access checks passed';
+    return report;
+  }
   const checkpoint = async () => { validateManifest(state, state.environment, peer); await save(structuredClone(state)); };
   // Creating the org is account-wide. Reuse an existing org without modifying its settings.
   if (!snapshot.organization) snapshot.organization = await api.optional(`${a}/access/organizations`) ?? await api.write('POST', `${a}/access/organizations`, { name: 'Tallyman' });
@@ -249,17 +283,17 @@ export async function reconcile({ api, config, state, peer, mode, save = async (
     await api.write('PUT', `${a}/access/apps/${snapshot.app.id}/policies/${snapshot.policy.id}`, desiredPolicy(state, config.email));
   }
   if (snapshot.serviceToken && !snapshot.servicePolicy) {
-    snapshot.servicePolicy = await api.write('POST', `${a}/access/apps/${snapshot.app.id}/policies`, desiredServicePolicy(state, snapshot.serviceToken.id));
+    snapshot.servicePolicy = await api.write('POST', `${a}/access/apps/${snapshot.app.id}/policies`, desiredMachinePolicy(state, snapshot.serviceTokens.map(token => token.id)));
     state.access.servicePolicyId = snapshot.servicePolicy.id;
     await checkpoint();
-  } else if (snapshot.servicePolicy && !contains(snapshot.servicePolicy, desiredServicePolicy(state, snapshot.serviceToken.id))) {
-    await api.write('PUT', `${a}/access/apps/${snapshot.app.id}/policies/${snapshot.servicePolicy.id}`, desiredServicePolicy(state, snapshot.serviceToken.id));
+  } else if (snapshot.servicePolicy && !machinePolicyMatches(snapshot.servicePolicy, state, snapshot.serviceTokens.map(token => token.id))) {
+    await api.write('PUT', `${a}/access/apps/${snapshot.app.id}/policies/${snapshot.servicePolicy.id}`, desiredMachinePolicy(state, snapshot.serviceTokens.map(token => token.id)));
   }
   // Verify Access policy before attaching a routable hostname.
   const policyReadback = await api.list(`${a}/access/apps/${state.access.applicationId}/policies`);
   check(policyReadback.length === (snapshot.serviceToken ? 2 : 1) &&
     contains(policyReadback.find(p => p.id === state.access.policyId), desiredPolicy(state, config.email)) &&
-    (!snapshot.serviceToken || contains(policyReadback.find(p => p.id === state.access.servicePolicyId), desiredServicePolicy(state, snapshot.serviceToken.id))),
+    (!snapshot.serviceToken || machinePolicyMatches(policyReadback.find(p => p.id === state.access.servicePolicyId), state, snapshot.serviceTokens.map(token => token.id))),
   'readback_failed', 'Access policy readback failed. No hostname will be attached.');
   if (!snapshot.database) {
     snapshot.database = await api.write('POST', `${a}/d1/database`, { name: state.database.name, primary_location_hint: 'oc' });

@@ -4,7 +4,7 @@ import { verifyProtection } from '../../scripts/release/protection.mjs';
 import { github } from './helpers.mjs';
 
 function setup(environment = 'production') {
-  const config = { name: environment, deployment_branch_policy: { custom_branch_policies: true, protected_branches: false },
+  const config = { id: 12345, name: environment, deployment_branch_policy: { custom_branch_policies: true, protected_branches: false },
     protection_rules: [{ type: 'required_reviewers', reviewers: [{ type: 'User', reviewer: { id: 123 } }], prevent_self_review: false }] };
   const branches = { total_count: 1, branch_policies: [{ name: 'main', type: 'branch' }] };
   const fetcher = async (url, options) => {
@@ -66,4 +66,69 @@ test('sandbox integration requires exact current main, custom main-only branch p
   moved.fetcher = async (url, options) => url.endsWith('/branches/main') ?
     Response.json({ commit: { sha: '0'.repeat(40) } }) : read(url, options);
   await assert.rejects(verifyProtection(moved), {code:'sandbox_source_not_current_main'});
+});
+
+test('monitoring exact trusted main-only, no reviewer, schedule requires explicit release flag', async () => {
+  const s = setup('monitoring'); s.config.protection_rules = [];
+  s.operation = 'production-monitoring';
+  s.context = { ...github, GITHUB_EVENT_NAME:'workflow_dispatch',
+    GITHUB_WORKFLOW_REF:'niobium-nz/tallyman/.github/workflows/health.yml@refs/heads/main', GITHUB_JOB:'health' };
+  const fetcher=s.fetcher;
+  s.fetcher=async(url,options)=>url.endsWith('/branches/main')?Response.json({name:'main',commit:{sha:s.context.GITHUB_SHA}}):fetcher(url,options);
+  assert.equal(await verifyProtection(s),true);
+  s.config.protection_rules=[{id:17,node_id:'fiction-branch-rule',type:'branch_policy'}];
+  assert.equal(await verifyProtection(s),true);
+  for (const rules of [
+    [{type:'wait_timer',wait_timer:1}], [{type:'required_reviewers',reviewers:[{}]}],
+    [{type:'branch_policy'}, {type:'branch_policy'}], [{type:'branch_policy',wait_timer:1}],
+    [{type:'branch_policy',reviewers:[{}]}], [{type:'branch_policy',id:0}], [{type:'unknown'}],
+  ]) {
+    s.config.protection_rules=rules;
+    await assert.rejects(verifyProtection(s),{code:'monitoring_environment_policy'});
+  }
+  s.config.protection_rules=[];
+  s.config.id=undefined;
+  await assert.rejects(verifyProtection(s),{code:'monitoring_environment_policy'});
+  s.config.id=12345;
+  s.context.GITHUB_EVENT_NAME='schedule';
+  await assert.rejects(verifyProtection(s),{ code:'monitoring_untrusted_context' });
+  s.context.TALLYMAN_RELEASED='true';assert.equal(await verifyProtection(s),true);
+  s.config.protection_rules=[{type:'required_reviewers',reviewers:[{}]}];
+  await assert.rejects(verifyProtection(s),{code:'monitoring_environment_policy'});
+  s.config.protection_rules=[];s.branches.branch_policies[0].name='*';
+  await assert.rejects(verifyProtection(s),{code:'environment_branch_policy'});
+});
+
+test('workflow wiring limits monitoring pair to production health, not deployment or provider credentials', async () => {
+  const {readFile} = await import('node:fs/promises');
+  const read = name => readFile(new URL('../../.github/workflows/'+name, import.meta.url), 'utf8');
+  const health=await read('health.yml');
+  assert.match(health,/environment: monitoring/);
+  assert.match(health,/TALLYMAN_ENVIRONMENT: production/);
+  assert.match(health,/TARGET_OPERATION: production-monitoring/);
+  assert.match(health,/github\.event_name == 'schedule' && vars\.TALLYMAN_RELEASED == 'true'/);
+  assert.doesNotMatch(health,/github\.event\.inputs|description: Private environment|options:/);
+  assert.match(health,/notification_test:[\s\S]*?type: boolean[\s\S]*?default: false/);
+  assert.match(health,/success\(\) && github\.event_name == 'workflow_dispatch' && inputs\.notification_test == true/);
+  assert.match(health,/intentional_notification_test/);
+  const secrets=[...health.matchAll(/secrets\.([A-Z_]+)/g)].map(m=>m[1]).sort();
+  assert.deepEqual(secrets,['ACCESS_SERVICE_TOKEN_ID','ACCESS_SERVICE_TOKEN_SECRET']);
+  const release=await read('release.yml');
+  assert.doesNotMatch(release.split('  production:')[0], /MONITORING_ACCESS_SERVICE_TOKEN_ID/);
+  assert.match(release.split('  production:')[1],/MONITORING_ACCESS_SERVICE_TOKEN_ID:.*secrets\.MONITORING_ACCESS_SERVICE_TOKEN_ID/);
+  assert.doesNotMatch(await read('staging-readiness.yml'),/MONITORING_ACCESS_SERVICE_TOKEN_ID/);
+  assert.equal((await read('calibration-secret.yml')).match(/secrets\.MONITORING_ACCESS_SERVICE_TOKEN_ID/g).length,2);
+  assert.equal((await read('infrastructure.yml')).match(/secrets\.MONITORING_ACCESS_SERVICE_TOKEN_ID/g).length,1);
+});
+
+test('production infrastructure protected exact current main, branch and reviewer verified for enrollment', async () => {
+  const s=setup();s.operation='production-infrastructure';
+  s.context={...github,GITHUB_EVENT_NAME:'workflow_dispatch',GITHUB_WORKFLOW_REF:'niobium-nz/tallyman/.github/workflows/infrastructure.yml@refs/heads/main',GITHUB_JOB:'bootstrap'};
+  const read=s.fetcher; let main=s.context.GITHUB_SHA;
+  s.fetcher=async(url,options)=>url.endsWith('/branches/main')?Response.json({name:'main',commit:{sha:main}}):read(url,options);
+  assert.equal(await verifyProtection(s),true);
+  main='0'.repeat(40);
+  await assert.rejects(verifyProtection(s),{code:'production_infrastructure_source_not_current_main'});
+  main=s.context.GITHUB_SHA;s.context.GITHUB_JOB='wrong';
+  await assert.rejects(verifyProtection(s),{code:'production_infrastructure_untrusted_context'});
 });

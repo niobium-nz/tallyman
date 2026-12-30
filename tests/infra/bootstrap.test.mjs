@@ -73,7 +73,7 @@ class SyntheticAPI {
 
 async function fixture(environment = 'staging') {
   const api = new SyntheticAPI(); const state = emptyManifest(environment); const checkpoints = [];
-  const run = (mode = 'apply', overrides = {}) => reconcile({ api, state, config, mode, ready: async () => {}, save: async s => checkpoints.push(s), ...overrides });
+  const run = (mode = 'apply', overrides = {}) => reconcile({ api, state, config, mode, ready: async () => {}, verifyMonitoring: async () => {}, save: async s => checkpoints.push(s), ...overrides });
   return { api, state, checkpoints, run };
 }
 
@@ -393,4 +393,74 @@ test('mirrored exact public Access destination is an idempotent readback, never 
     [{ type: 'public', uri: host }, { type: 'public', uri: host }]]) {
     app.destinations = dest; await assert.rejects(f.run(), { code: 'access_conflict' }); assert.equal(f.api.calls.length, 0);
   }
+});
+
+test('production monitoring exact singleton-to-pair enrollment only, reverse order no-op, missing or foreign identity refuses', async () => {
+  const f = await fixture('production');
+  const monitor = { ...machineToken, id: 'monitor-synthetic', client_id: 'monitor.access.example.test', name: 'tallyman-production-monitor' };
+  const pair = { ...machineConfig, monitoringClientId: monitor.client_id };
+  f.api.serviceTokens = [copy(machineToken), monitor];
+  await f.run('apply', { config: machineConfig });
+  f.api.calls = [];
+  const knownMachine = f.api.policies[f.state.access.applicationId][1];
+  assert.deepEqual((await f.run('plan', { config: pair })).actions, ['reconcile exact-token Service Auth policy']);
+  assert.equal(f.api.calls.length, 0);
+  const beforeCheckpoints = f.checkpoints.length;
+  let readinessCalls = 0;
+  await f.run('apply', { config: pair, ready: async () => { readinessCalls++; } });
+  assert.equal(f.checkpoints.length, beforeCheckpoints);
+  assert.equal(readinessCalls, 1);
+  assert.equal(f.api.calls.length, 1);
+  assert.deepEqual(f.api.calls[0].body.include, [{ service_token: { token_id: machineToken.id } }, { service_token: { token_id: monitor.id } }]);
+  f.api.calls = [];
+  const policy = f.api.policies[f.state.access.applicationId][1];
+  policy.include.reverse();
+  assert.deepEqual((await f.run('apply', { config: pair })).actions, []);
+  await assert.rejects(f.run('apply', { config: machineConfig }), { code: 'access_conflict' });
+  policy.include = [{ service_token: { token_id: machineToken.id } }, { service_token: { token_id: 'foreign-resource' } }];
+  await assert.rejects(f.run('apply', { config: pair }), { code: 'access_conflict' });
+  assert.equal(f.api.calls.length, 0);
+  assert.equal(knownMachine.id, f.state.access.servicePolicyId);
+});
+test('production monitor enrollment cannot fix simultaneous unrelated drift or initialize a new policy', async () => {
+  const f = await fixture('production');
+  const monitor = { ...machineToken, id: 'monitor-synthetic', client_id: 'monitor.access.example.test', name: 'tallyman-production-monitor' };
+  const pair = { ...machineConfig, monitoringClientId: monitor.client_id };
+  f.api.serviceTokens = [copy(machineToken), monitor];
+  await assert.rejects(f.run('apply', { config: pair }), { code: 'access_conflict' });
+  assert.equal(f.api.calls.length, 0);
+  await f.run('apply', { config: machineConfig });
+  f.api.calls = []; f.api.apps[0].session_duration = '24h';
+  await assert.rejects(f.run('apply', { config: pair }), { code: 'access_conflict' });
+  assert.equal(f.api.calls.length, 0);
+});
+
+test('enrollment rechecks singleton immediately before PUT and refuses unrelated post-write drift without replay', async () => {
+  const monitor = { ...machineToken, id:'monitor-synthetic',client_id:'monitor.access.example.test',name:'tallyman-production-monitor' };
+  const pair={...machineConfig,monitoringClientId:monitor.client_id};
+  for(const afterWrite of [false,true]){
+    const f=await fixture('production');f.api.serviceTokens=[copy(machineToken),monitor];
+    await f.run('apply',{config:machineConfig});f.api.calls=[];
+    const checkpoints=f.checkpoints.length;
+    if(afterWrite){
+      const write=f.api.write.bind(f.api);
+      f.api.write=async(...args)=>{const result=await write(...args);f.api.apps[0].session_duration='24h';return result;};
+    }else{
+      const list=f.api.list.bind(f.api);let count=0;
+      f.api.list=async(...args)=>{if(args[0].endsWith('/access/apps')&&++count===2)f.api.apps[0].session_duration='24h';return list(...args);};
+    }
+    await assert.rejects(f.run('apply',{config:pair,ready:async()=>assert.fail('unexpected readiness')}));
+    assert.equal(f.api.calls.length,afterWrite?1:0);
+    assert.equal(f.checkpoints.length,checkpoints);
+  }
+});
+
+test('enrollment cannot mutate without immediate exact protected context recheck',async()=>{
+  const f=await fixture('production');
+  const monitor={...machineToken,id:'monitor-synthetic',client_id:'monitor.access.example.test',name:'tallyman-production-monitor'};
+  f.api.serviceTokens=[copy(machineToken),monitor];await f.run('apply',{config:machineConfig});f.api.calls=[];
+  const config={...machineConfig,monitoringClientId:monitor.client_id};
+  await assert.rejects(f.run('apply',{config,verifyMonitoring:undefined}),{code:'missing_monitoring_context'});
+  await assert.rejects(f.run('apply',{config,verifyMonitoring:async()=>{throw new Error('source changed');}}),/source changed/);
+  assert.equal(f.api.calls.length,0);
 });

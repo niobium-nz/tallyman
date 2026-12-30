@@ -5,15 +5,15 @@ on:
     - cron: '17 20 * * *'
   workflow_dispatch:
     inputs:
-      environment:
-        description: Private environment to check
-        required: true
-        default: staging
-        type: choice
-        options: [staging, production]
+      notification_test:
+        description: Deliberate notification failure only after a successful protected production health read
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: private-service-health
@@ -22,7 +22,7 @@ concurrency:
 jobs:
   health:
     # Scheduled checks remain inactive until release. A trusted main dispatch can verify rollout.
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.TALLYMAN_RELEASED == 'true')
+    if: github.repository == 'niobium-nz/tallyman' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && vars.TALLYMAN_RELEASED == 'true'))
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     # Separate read-only environment: never attach production deploy/provider credentials.
@@ -30,14 +30,28 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f
         with:
           node-version-file: .node-version
-      - name: Read authenticated status
+      - name: Verify main-only monitoring environment
         env:
-          TALLYMAN_ENVIRONMENT: ${{ github.event.inputs.environment || 'production' }}
+          GH_TOKEN: ${{ github.token }}
+          TARGET_ENVIRONMENT: monitoring
+          TARGET_OPERATION: production-monitoring
+          TALLYMAN_RELEASED: ${{ vars.TALLYMAN_RELEASED }}
+        run: node scripts/release/protection.mjs
+      - name: Read authenticated production status
+        env:
+          TALLYMAN_ENVIRONMENT: production
           TALLYMAN_RELEASED: ${{ vars.TALLYMAN_RELEASED }}
           ACCESS_SERVICE_TOKEN_ID: ${{ secrets.ACCESS_SERVICE_TOKEN_ID }}
           ACCESS_SERVICE_TOKEN_SECRET: ${{ secrets.ACCESS_SERVICE_TOKEN_SECRET }}
         run: node scripts/ops/health.mjs
+
+      - name: Deliberate notification acceptance test
+        if: ${{ success() && github.event_name == 'workflow_dispatch' && inputs.notification_test == true }}
+        run: |
+          echo '{"ok":false,"alerts":["intentional_notification_test"]}'
+          exit 1
