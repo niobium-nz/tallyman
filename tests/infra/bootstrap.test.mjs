@@ -383,3 +383,14 @@ test('bootstrap rejects contradictory direct Queue and embedded consumer invento
     { ...await get(path), queue_name: 'other-queue' } : get(path);
   await assert.rejects(f.run(), { code: 'queue_conflict' }); assert.equal(f.api.calls.length, 0);
 });
+
+test('mirrored exact public Access destination is an idempotent readback, never a policy edit', async () => {
+  const f = await fixture(); await f.run(); const app = f.api.apps[0]; f.api.calls = [];
+  const host = f.state.hostname; app.self_hosted_domains = [host]; app.destinations = [{ uri: host, type: 'public' }];
+  assert.deepEqual((await f.run('plan')).actions, []); assert.deepEqual((await f.run()).actions, []); assert.equal(f.api.calls.length, 0);
+  for (const dest of [[{ type: 'public', uri: host, overrides: [] }], [{ type: 'public', uri: host + '/' }],
+    [{ type: 'public', uri: 'different.example.test' }], [{ type: 'worker', uri: host }],
+    [{ type: 'public', uri: host }, { type: 'public', uri: host }]]) {
+    app.destinations = dest; await assert.rejects(f.run(), { code: 'access_conflict' }); assert.equal(f.api.calls.length, 0);
+  }
+});

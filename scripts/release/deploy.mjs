@@ -1,6 +1,7 @@
 import { mkdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { CloudflareAPI } from '../infra/cloudflare.mjs';
+import { coversExactHostname } from '../infra/access-host.mjs';
 import { freePlanStatus } from '../infra/free-plans.mjs';
 import { check, isMain, readJSON, reportError, trustedContext, writeJSON } from './common.mjs';
 import { CF_VERSION, loadManifests, prepareArtifact, verifyArtifact, verifyStageReceipt } from './artifact.mjs';
@@ -41,9 +42,7 @@ export async function inspectDeployment(api, accountId, state, peer, { after = f
   const domain = (await api.list(`${account}/workers/domains`)).find(item => item.id === state.domain.id);
   check(domain?.hostname === state.hostname && domain.service === state.workerName, 'domain_binding_mismatch');
   const app = await api.get(`${account}/access/apps/${state.access.applicationId}`);
-  check(app.domain === state.hostname && app.type === 'self_hosted' && app.aud === state.access.audience &&
-    (!app.self_hosted_domains?.length || (app.self_hosted_domains.length === 1 && app.self_hosted_domains[0] === state.hostname)) &&
-    !app.destinations?.length, 'access_application_mismatch');
+  check(coversExactHostname(app, state.hostname) && app.aud === state.access.audience, 'access_application_mismatch');
   check(state.access.servicePolicyId && clientId, 'missing_machine_access_policy');
   const policies = await api.list(`${account}/access/apps/${state.access.applicationId}/policies`);
   const policy = policies.find(item => item.id === state.access.policyId);

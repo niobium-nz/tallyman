@@ -407,3 +407,16 @@ test('release, fixture and calibration inspection share the current-subscription
   s.result.subscriptions = [];
   await assert.rejects(inspectDeployment(s.api, 'account', s.state, s.peer), { code: 'access_enrollment_required' });
 });
+
+test('release accepts precisely mirrored full-host Access destinations while retaining audience and policy checks', async () => {
+  const s = inspection(), host = s.state.hostname, options = {clientId:'synthetic-client', ownerEmail:'synthetic@example.com'};
+  const app = s.result.app; app.self_hosted_domains = [host]; app.destinations = [{ type:'public', uri:host }];
+  await inspectDeployment(s.api, 'account', s.state, s.peer, options);
+  for (const bad of [null, {}, [{type:'public',uri:host,other:true}], [{type:'public',uri:host+'/api'}], [null]]) {
+    app.destinations = bad; await assert.rejects(inspectDeployment(s.api, 'account', s.state, s.peer, options), {code:'access_application_mismatch'});
+  }
+  app.destinations = [{type:'public',uri:host}]; app.self_hosted_domains = [host, 'other.example.test'];
+  await assert.rejects(inspectDeployment(s.api,'account',s.state,s.peer,options), {code:'access_application_mismatch'});
+  app.self_hosted_domains = [host]; app.aud = 'other-audience';
+  await assert.rejects(inspectDeployment(s.api,'account',s.state,s.peer,options), {code:'access_application_mismatch'});
+});
