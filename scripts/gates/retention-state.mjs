@@ -290,7 +290,7 @@ function validatePreservation(value){
   }
   return value;
 }
-async function verifiedTerminal(prepared,batch,terminalSnapshot,now){
+export async function validateRetainedRetentionTerminalSnapshot(prepared,batch,terminalSnapshot,now){
   // Re-run the existing canonical terminal validator against the independently
   // retained exact snapshot only; this is pure data validation, not a live read
   // or evidence of provenance. No missing fields can be substituted.
@@ -311,7 +311,7 @@ async function sourceRead(read,source,snapshot,prepared,now){
  * any operations effect, alongside the exact terminal state/private receipt.
  * The caller must independently verify provenance and native phase success. */
 export async function captureRetentionPreservation({read,prepared,batch,terminalSnapshot,source,now}){
-  const terminal=await verifiedTerminal(prepared,batch,terminalSnapshot,now);
+  const terminal=await validateRetainedRetentionTerminalSnapshot(prepared,batch,terminalSnapshot,now);
   const current=await strictSnapshot(read,snapshotQuery(batch));
   same(current,terminal,'retention_cleaned_terminal_changed');
   await sourceRead(read,source,current,prepared,now);
@@ -325,7 +325,7 @@ export async function captureRetentionPreservation({read,prepared,batch,terminal
  * evidence, not a proof of quiescence, telemetry counts, native provenance,
  * actual restore approval, or owner authorization. */
 export async function verifyRetentionCleaned({read,prepared,batch,terminalSnapshot,preservationReceipt,source,now}){
-  const terminal=await verifiedTerminal(prepared,batch,terminalSnapshot,now);
+  const terminal=await validateRetainedRetentionTerminalSnapshot(prepared,batch,terminalSnapshot,now);
   check(exact(preservationReceipt,['schemaVersion','preparedApprovalId','source','preservation'])&&preservationReceipt.schemaVersion===1&&
     preservationReceipt.preparedApprovalId===prepared.approvalId,'retention_cleaned_preservation_invalid');
   same(preservationReceipt.source,{recordId:source.recordId,recordRaw:source.recordRaw,originalId:source.originalId,originalRaw:source.originalRaw},'retention_cleaned_source_changed');

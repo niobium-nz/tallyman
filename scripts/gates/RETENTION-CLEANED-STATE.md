@@ -46,3 +46,8 @@ D1/Cron/recovery checks. This helper is an assertion of the supplied state
 only, not a provenance brand or acceptance decision. If additional
 unrelated old jobs/summaries were deleted, this fixed one-cohort acceptance
 refuses; their removal is not attributed to these 50 unpaid synthetic jobs.
+
+The separate [retained retention predecessor association](RETAINED-RETENTION-PREDECESSOR.md)
+rechecks the actual retained pre-operations terminal and control receipt
+shapes only. It does not establish the missing preservation/cleaned proof
+or add a retention-specific restoration producer.

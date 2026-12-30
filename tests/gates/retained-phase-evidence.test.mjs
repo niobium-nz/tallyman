@@ -9,8 +9,12 @@ import {createPhaseEvidenceWriter,PHASE_EVIDENCE_LAYOUTS} from '../../scripts/ga
 import {verifyFixedCapturePlan,captureProtectedScenario} from '../../scripts/gates/protected-capture.mjs';
 import {FIXTURE_PHASE_SEQUENCE,isVerifiedPhasePrefix,verifyPhasePrefix,rehydratePhasePrefix,proposeNextFixturePhase} from '../../scripts/gates/phase-sequence.mjs';
 const at=1800000000;
-async function setup(t,{large=false,phase='capture-queue-facts',pilotPreparation,epochAt=at}={}){
- const initial=await retainedFixture(t),custody=await initial.verify();
+async function setup(t,{large=false,phase='capture-queue-facts',pilotPreparation,epochAt=at,bindRecord=false}={}){
+ const initial=await retainedFixture(t);
+ let custody;
+ if(bindRecord){const x=initial.source,raw=JSON.stringify({schemaVersion:1,environment:'staging',state:'passed',scansPaused:true,commit:x.commit,runId:x.runId,runAttempt:x.runAttempt,artifactDigest:x.artifactDigest,deployedVersion:x.versionId,smokeCoverage:'empty'});
+  initial.intent.recordDigest=sha(raw);initial.refreshIntent();custody=await initial.verify({recordDigest:sha(raw)});
+ }else custody=await initial.verify();
  const original={...custody.source,bytesDigest:custody.release.bytesDigest,recordDigest:custody.recordDigest};
  const identity={repositoryId,ownerId},files=new Map(),assets=new Map(),calls=[];
  const epochController={commit:original.commit,runId:'103',runAttempt:'1',repositoryId:custody.repositoryId};
@@ -282,4 +286,101 @@ test('digest-consistent pilot receipts reject nonproducer intent shapes and cont
   const {get}=await pilotControlFixture(t,undefined,(which,value)=>{if(which===phase)change(value);});
   const prefix=await get();assert.ok(isVerifiedPhasePrefix(prefix));await assert.rejects(proposeRetainedPilotControlReceiptAssociation({prefix}));
  }
+});
+
+async function retentionPredecessorFixture(t,edit=()=>{}){
+ const {buildRetentionFixture}=await import('../../scripts/gates/retention-fixture.mjs');
+ const {inspectRetentionJobs}=await import('../../scripts/gates/retention-state.mjs');
+ const {firstOperationsTick}=await import('../../scripts/gates/retention-window.mjs');
+ const {QUOTAS}=await import('../../scripts/gates/contract.mjs');
+ const {DatabaseSync}=await import('node:sqlite'),{readdirSync,readFileSync}=await import('node:fs');
+ const f=await setup(t,{phase:'pilot-prepare',bindRecord:true}),o=f.original,pt={environment:'staging',workerName:target.workerName,databaseId:target.databaseId,queueId:target.queueId};
+ const originalRaw=JSON.stringify({schemaVersion:1,environment:'staging',state:'passed',scansPaused:true,commit:o.commit,runId:o.runId,runAttempt:o.runAttempt,artifactDigest:o.artifactDigest,deployedVersion:o.versionId,smokeCoverage:'empty'});assert.equal(sha(originalRaw),o.recordDigest);
+ const base={commit:o.commit,runId:o.runId,runAttempt:o.runAttempt,artifactDigest:o.artifactDigest},sourceReleaseId='release-'+o.runId+'-'+o.runAttempt+'-staging';
+ const restoredVersion='00000000-0000-4000-8000-000000000091',profileVersion='00000000-0000-4000-8000-000000000092';
+ const release={...base,versionId:restoredVersion},headroom=sec=>({schemaVersion:1,environment:'staging',capturedAt:sec*1000,quotas:Object.entries(QUOTAS).map(([id,p])=>({id,scope:p.scope,source:'cloudflare',observedAt:sec*1000,windowStart:Math.floor(sec/86400)*86400000,windowEnd:sec*1000,used:0,plannedAdditional:id.endsWith('queue_operations')?7350:1}))});
+ const stopAt=at+100,restoreAt=at+120,prepAt=at+140,maintAt=at+160,finishAt=at+5000,opsAt=at+6400,from=firstOperationsTick(opsAt),to=from+100*3600,until=to+3600;
+ const osi={schemaVersion:1,operation:'stop_staging_fixtures',state:'intent',createdAt:stopAt,target:pt,runId:'oversized',stage:'oversized',preparedApprovalId:'staging-fixture-oversized-oversized',sourceVersion:o.versionId,artifactDigest:o.artifactDigest,bytesDigest:o.bytesDigest,until:at+3000,scanIds:['sf-oversized-g-scan','sf-oversized-t-scan'],businessIds:['sf-6f76657273697a6564-g','sf-6f76657273697a6564-t'],activationState:'activated',auditId:'staging-fixture-oversized-oversized-stopped',quiescenceVerified:false,ownerReviewRequired:true};
+ const osr={...osi,state:'stopped',stoppedAt:stopAt+1,scansPaused:true,workerHardOff:true,schedules:0,completedAt:stopAt+2};
+ const ri={schemaVersion:1,operation:'restore_staging_artifact',state:'intent',createdAt:restoreAt,restorationId:'after-oversized',recordId:sourceReleaseId+'-restore-after-oversized',target:pt,sourceReleaseId,artifactDigest:o.artifactDigest,bytesDigest:o.bytesDigest,release:{...base,versionId:o.versionId},stoppedCohort:osi.preparedApprovalId,previousVersion:'oversized-stopped-version',databaseBefore:{schemaDigest:'d'.repeat(64),records:{jobs:{rows:0,digest:'e'.repeat(64)}}},headroom:headroom(restoreAt),quiescenceVerified:true,headroomReviewed:true};
+ const rr={...ri,state:'restored',completedAt:restoreAt+3,deployedVersion:restoredVersion,release,scansPaused:true,workerHardOff:true,measurementGate:'not_evaluated'};
+ const deployment={schemaVersion:1,environment:'staging',commit:o.commit,artifactDigest:o.artifactDigest,runId:o.runId,runAttempt:o.runAttempt,previousVersion:ri.previousVersion,bookmark:null,outstanding:null,deployedVersion:null,lastAttemptedPhase:null,state:'preparing',scansPaused:true,rollback:'manual schema-compatible Worker rollback only; never automatic D1 restore',bytesDigest:o.bytesDigest,restoration:{id:ri.restorationId,originalReleaseId:sourceReleaseId,originalReleaseRecord:originalRaw}};
+ const passed={...deployment,deployedVersion:restoredVersion,lastAttemptedPhase:'upload',state:'passed',smokeCoverage:'empty'};
+ const source={recordId:ri.recordId,recordRaw:JSON.stringify(passed),originalId:sourceReleaseId,originalRaw};
+ const request={schemaVersion:1,environment:'staging',runId:'retention',release},batch=await buildRetentionFixture({runId:'retention',sourceCommit:o.commit,now:prepAt});
+ const prepared={schemaVersion:1,operation:'prepare_staging_retention',state:'prepared',createdAt:prepAt,completedAt:prepAt+1,request,target:pt,artifactDigest:o.artifactDigest,bytesDigest:o.bytesDigest,...Object.fromEntries(['expected','scanIds','configIds','businessIds','approvalId'].map(k=>[k,batch[k]])),scansPaused:true,workerHardOff:true};
+ const queueSnapshot={currentPaused:true,stableConfig:{schemaVersion:1,target:{accountId:target.accountId,environment:'staging',workerName:target.workerName,queueId:target.queueId},queue:{queue_id:target.queueId,queue_name:'tallyman-staging-jobs',settings:{delivery_delay:0,message_retention_period:86400},producers:[{type:'worker',script:target.workerName}]},consumers:[{type:'worker',consumer_id:'3'.repeat(32),script:target.workerName,settings:{batch_size:1,max_concurrency:2,max_retries:3,max_wait_time_ms:1000,retry_delay:60}}]}};
+ const pi={...prepared,state:'intent',completedAt:prepAt,quiescenceVerified:true,headroomReviewed:true,headroom:headroom(prepAt),budget:{month:batch.expected.budgetMonth,policy:null,monthHeld:0,developmentCap:1000000,developmentHeld:862500,invalidMonths:0,invalidPhases:0},queueSnapshot};
+ const pli={schemaVersion:1,operation:'configure_staging_retention_profile',state:'intent',createdAt:maintAt+1,environment:'staging',runId:'retention',until,artifactDigest:o.artifactDigest,bytesDigest:o.bytesDigest,commit:o.commit,releaseRunId:o.runId,releaseRunAttempt:o.runAttempt,beforeVersion:restoredVersion,journalId:'staging-retention-profile-retention',target:pt,scanIds:batch.scanIds,preparedApprovalId:batch.approvalId,quiescenceVerified:true,queueSnapshot};
+ const pl={...pli,state:'configured',completedAt:maintAt+2,afterVersion:profileVersion,bindingsAfter:[...Object.entries({SCANS_ENABLED:'false',LOCAL_IDENTITY:'false',ENVIRONMENT:'staging',APPLICATION_VERSION:o.commit,PROVIDER_MODE:'fixture',STAGING_BENCHMARK_UNTIL:String(until),ACCESS_ISSUER:'https://fictional.cloudflareaccess.com',ACCESS_AUDIENCE:'fictional-audience'}).map(([name,text])=>({name,text,type:'plain_text'})),{name:'DB',type:'d1',id:target.databaseId},{name:'JOBS',type:'queue',queue_name:'tallyman-staging-jobs'}],scansPaused:true,workerHardOff:true};
+ const journal=(phase,state)=>'staging-retention-window-retention-'+phase+'-'+state;
+ const run=(phase,state,createdAt,profile,extra)=>({schemaVersion:1,operation:'staging_retention_window',phase,state,createdAt,prepared,profile,source,until,cron:phase==='maintenance'?'*/15 * * * *':'45 * * * *',journalId:journal(phase,state),measurementGate:'not_evaluated',...extra});
+ const mi=run('maintenance','intent',maintAt,null,{headroom:headroom(maintAt),quiescenceVerified:true,headroomReviewed:true});
+ const mr={...mi,profile:pl,state:'started',journalId:journal('maintenance','started'),completedAt:maintAt+3,executionVersion:profileVersion,scansPaused:true,workerHardOff:true,queuePaused:true};
+ // Generate the exact retained terminal snapshot by the existing pure
+ // fixture and local in-memory migrated SQLite state, never actual D1.
+ const db=new DatabaseSync(':memory:');t.after(()=>db.close());db.exec('PRAGMA foreign_keys=ON');
+ for(const name of readdirSync('migrations').filter(n=>n.endsWith('.sql')).sort())db.exec(readFileSync('migrations/'+name,'utf8'));
+ for(const s of batch.statements)db.prepare(s.sql).all(...s.params);
+ for(const [n,id] of batch.scanIds.entries()){
+  const ended=maintAt+900*(n+1);
+  db.prepare("UPDATE jobs SET state='cancelled',finished_at=?,error_code='scan_deadline' WHERE scan_id=?").run(ended,id);
+  db.prepare("INSERT INTO audit_events VALUES(?,'scan_deadline',?,?,'{}')").run('deadline:'+id,id,ended);
+  db.prepare("INSERT INTO scan_summaries SELECT scan_id,keyword_id,COUNT(*),0,0,0,0,? FROM jobs WHERE scan_id=? GROUP BY scan_id,keyword_id").run(ended+1,id);
+  db.prepare("UPDATE scans SET state='cancelled',finished_at=? WHERE id=?").run(ended+1,id);
+ }
+ const terminalSnapshot=(await inspectRetentionJobs({operator:{query:async(sql,params)=>db.prepare(sql).all(...params)},prepared,batch,phase:'terminal',now:finishAt})).snapshot;
+ const fi=run('maintenance','finish_intent',finishAt,pl,{parent:mr,terminalSnapshot,quiescenceVerified:false,ownerReviewRequired:true});
+ const fr={...fi,state:'finished',journalId:journal('maintenance','finished'),completedAt:finishAt+1,executionVersion:profileVersion,scansPaused:true,workerHardOff:true,queuePaused:true};
+ const oi=run('operations','intent',opsAt,pl,{parent:fr,headroom:headroom(opsAt),quiescenceVerified:true,headroomReviewed:true,captureFrom:from,captureToExclusive:to,expectedInvocations:100});
+ const op={...oi,state:'started',journalId:journal('operations','started'),completedAt:opsAt+1,executionVersion:profileVersion,scansPaused:true,workerHardOff:true,queuePaused:true};
+ const si={...op,state:'stop_intent',createdAt:to+10,journalId:journal('operations','stop_intent'),parent:op};
+ const sr={...si,profile:pl,state:'stopped',journalId:journal('operations','stopped'),completedAt:to+11,executionVersion:profileVersion,scansPaused:true,workerHardOff:true,queuePaused:true,quiescenceVerified:false,ownerReviewRequired:true};
+ const records={'oversized-stop':{intent:osi,result:osr},'oversized-restore':{intent:ri,result:rr,'deployment-preparing':deployment,'deployment-prepared':{...deployment,state:'prepared'},'deployment-deployed':{...passed,state:'deployed'},'deployment-passed':passed},
+  'retention-prepare':{intent:pi,result:prepared},'retention-maintenance-start':{intent:mi,result:mr,'profile-intent':pli,'profile-result':pl},'retention-maintenance-finish':{intent:fi,result:fr},'retention-operations-start':{intent:oi,result:op},'retention-stop':{intent:si,result:sr}};
+ edit(records);
+ const times={'oversized-stop':stopAt,'oversized-restore':restoreAt,'retention-prepare':prepAt,'retention-maintenance-start':maintAt,'retention-maintenance-finish':finishAt,'retention-operations-start':opsAt,'retention-stop':to+10,'capture-scheduled_operations':to+40};
+ for(const phase of FIXTURE_PHASE_SEQUENCE.slice(1,FIXTURE_PHASE_SEQUENCE.indexOf('retention-restore'))){
+  await f.appendPhase(phase,records[phase]??{});
+  if(Object.hasOwn(times,phase)){const n=f.additionalNative.at(-1),start=phase==='retention-operations-start'?times[phase]-200:times[phase],end=times[phase]+8,iso=x=>new Date(x*1000).toISOString();
+   Object.assign(n.run,{created_at:iso(start),run_started_at:iso(start),updated_at:iso(end)});Object.assign(n.job,{started_at:iso(start),completed_at:iso(end)});Object.assign(n.job.steps[0],{number:4,started_at:iso(start),completed_at:iso(end)});}
+ }
+ const prefix=await rehydratePhasePrefix({custody:f.custody,epoch:await f.verifyEpoch(),next:'retention-restore',...f.auth});
+ return {f,prefix,from,to,profileVersion,records};
+}
+test('genuine retained retention predecessor binds exact source/terminal controls/window without cleaned or restore acceptance',async t=>{
+ const {associateRetainedRetentionPredecessor,isRetainedRetentionPredecessor}=await import('../../scripts/gates/retained-retention-predecessor.mjs'),x=await retentionPredecessorFixture(t);
+ const p=await associateRetainedRetentionPredecessor({prefix:x.prefix});
+ assert.ok(isRetainedRetentionPredecessor(p));assert.equal(isRetainedRetentionPredecessor({...p}),false);assert.equal(p.captureFrom,x.from);assert.equal(p.captureToExclusive,x.to);assert.equal(p.operationsVersion,x.profileVersion);
+ for(const k of ['preservation','cleanedState','retentionRestore'])assert.equal(p[k],'unavailable');
+ assert.equal(p.captureBoundarySample,'not_retained');assert.equal(p.captureBoundaryCompatibility,'reported_interval_only');
+ const operations=x.prefix.phases.find(v=>v.phase==='retention-operations-start');assert.ok(Math.floor(operations.nativeTiming.stepStartedAtMs/1000)<x.from-3600);assert.ok(x.records['retention-operations-start'].intent.createdAt>x.from-3600);
+ assert.equal(p.terminalSnapshot,'retained_shape_checked_only');assert.equal(p.scheduledCapture,'receipt_associated_only');assert.equal(p.effectAuthority,false);
+ await assert.rejects(associateRetainedRetentionPredecessor({prefix:{...x.prefix}}));await assert.rejects(associateRetainedRetentionPredecessor({prefix:x.prefix,ownerReviewVerified:true}));
+});
+test('genuine digest-consistent retained retention predecessor refuses altered custody/profile/terminal/window or stop parent',async t=>{
+ const {associateRetainedRetentionPredecessor}=await import('../../scripts/gates/retained-retention-predecessor.mjs');
+ for(const mutate of [
+  r=>r['oversized-restore']['deployment-passed'].restoration.originalReleaseRecord='{}',
+  r=>r['retention-prepare'].intent.budget.developmentHeld=999999,
+  r=>r['retention-maintenance-start']['profile-result'].bindingsAfter.push({name:'DATAFORSEO_SECRET',type:'plain_text',text:'fictional'}),
+  r=>r['retention-maintenance-finish'].intent.terminalSnapshot.jobs[0].paid_attempts=1,
+  r=>r['retention-operations-start'].intent.captureFrom++,
+  r=>{r['retention-operations-start'].intent.captureFrom+=3600;r['retention-operations-start'].intent.captureToExclusive+=3600;},
+  r=>r['retention-stop'].intent.parent={state:'started'},
+ ]){const x=await retentionPredecessorFixture(t,mutate);await assert.rejects(associateRetainedRetentionPredecessor({prefix:x.prefix}),{code:'retained_retention_predecessor_unverified'});}
+});
+test('retention predecessor refuses genuine retained metadata outside recorded producer step and does not require direct phase parents',async t=>{
+ const {associateRetainedRetentionPredecessor}=await import('../../scripts/gates/retained-retention-predecessor.mjs'),x=await retentionPredecessorFixture(t);
+ const get=async()=>rehydratePhasePrefix({custody:x.f.custody,epoch:await x.f.verifyEpoch(),next:'retention-restore',...x.f.auth});
+ // The phase model permits intervening independently retained owner evidence.
+ // The fixture supplies an uninterpreted different parent; no owner proof is
+ // claimed and the native rehydrator still checks within-phase parent chain.
+ const ir=x.f.read('phases/retention-operations-start/phase-intent.json');ir.parent='e'.repeat(40);
+ assert.equal((await associateRetainedRetentionPredecessor({prefix:await get()})).effectAuthority,false);
+ const n=x.f.additionalNative.find(v=>v.run.display_title==='Tallyman staging gate phase: retention-operations-start'),start=x.records['retention-operations-start'].intent.createdAt+4,iso=v=>new Date(v*1000).toISOString();
+ Object.assign(n.run,{created_at:iso(start),run_started_at:iso(start),updated_at:iso(start+8)});
+ Object.assign(n.job,{started_at:iso(start),completed_at:iso(start+8)});
+ Object.assign(n.job.steps[0],{started_at:iso(start),completed_at:iso(start+8)});
+ await assert.rejects(associateRetainedRetentionPredecessor({prefix:await get()}),{code:'retained_retention_predecessor_unverified'});
 });
