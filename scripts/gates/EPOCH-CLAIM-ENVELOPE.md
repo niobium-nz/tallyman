@@ -20,7 +20,10 @@ quota provenance, ingestion finality, actual quiescence or independent
 owner review: those genuine proof brands and acquisition paths remain
 missing. The candidate records intentionally declare qualification
 not evaluated. This is not a new accepted owner proof schema or a
-replacement for the eventual protected retained witness reader.
+replacement for the eventual protected retained witness reader. A separate
+[storage-only preclaim readback](RETAINED-PRECLAIM-STORAGE.md) now validates
+the actual supplied private Git readback lineage, without native historical,
+raw proof, owner or admission qualification.
 
 The D1 claim proposal remains internal to the existing pure claim
 contract. The copy accessor returns candidate row/intent bytes only, never
