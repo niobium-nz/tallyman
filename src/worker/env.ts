@@ -15,6 +15,8 @@ export interface Env {
   DATAFORSEO_LOGIN?: string;
   DATAFORSEO_PASSWORD?: string;
   DATAFORSEO_APIKEY_BASE64?: string;
+  /** Prohibited in all Workers; the sandbox credential belongs only to its trusted runner. */
+  DATAFORSEO_SANDBOX_APIKEY_BASE64?: string;
 }
 export type JobMessage = { version: 1; jobId: string; scanId: string } |
   { version: 2; jobId: string; scanId: string; publicationId: string };
@@ -38,6 +40,7 @@ export function stagingBenchmarkExpired(env: Pick<Env, 'ENVIRONMENT' | 'SCANS_EN
 /** Fail closed on environment confusion before handling any event. */
 export function validateEnvironment(env: Env): void {
   if (!['local', 'staging', 'production'].includes(env.ENVIRONMENT)) throw new Error('invalid_environment');
+  if (env.DATAFORSEO_SANDBOX_APIKEY_BASE64 !== undefined || Object.keys(env).some(key => key.toUpperCase().startsWith('DATAFORSEO_SANDBOX'))) throw new Error('unsafe_sandbox_worker_credential');
   if (!['fixture', 'live'].includes(env.PROVIDER_MODE)) throw new Error('invalid_provider_mode');
   if (env.FIXTURE_SCENARIO && (!['ranked', 'not_found', 'paid_only', 'insufficient_depth', 'provider_error', 'unexpected_cost', 'malformed', 'near_limit', 'oversized'].includes(env.FIXTURE_SCENARIO) || env.ENVIRONMENT === 'production')) throw new Error('unsafe_fixture_settings');
   if (!['true', 'false'].includes(env.SCANS_ENABLED)) throw new Error('invalid_scan_switch');

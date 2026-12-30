@@ -1,4 +1,4 @@
-import { isCid, parseLosslessCidJson } from './json';
+import { isCid, parseLosslessCidJson } from './json.ts';
 import type {
   LiveOptions, LiveTask, PauseReason, ProviderErrorCode, ProviderJob, ProviderResult,
 } from './types';
@@ -299,6 +299,93 @@ export async function collectLive(job: ProviderJob, options: LiveOptions): Promi
       if (timedOut) return failure('timeout', 'unknown');
       if (error instanceof OversizeResponse) return failure('response_too_large', 'unknown');
       return failure('transport_error', 'unknown');
+    }
+  })();
+  try { return await Promise.race([operation, deadline]); }
+  finally { clearTimeout(timeout); }
+}
+
+/** Sandbox is only exported to the trusted integration runner, not the Worker provider barrel. */
+export const SANDBOX_ENDPOINT = 'https://sandbox.dataforseo.com/v3/serp/google/maps/live/advanced';
+type SandboxFailure = 'invalid_environment' | 'invalid_credentials' | 'http_error' | 'transport_error' |
+  'timeout' | 'response_too_large' | 'invalid_sample' | 'reported_nonzero_cost';
+export type SandboxProbeResult =
+  | { mode: 'sandbox'; sampleOnly: true; ok: true; schema: 'maps_sample'; reportedZeroCost: true }
+  | { mode: 'sandbox'; sampleOnly: true; ok: false; error: SandboxFailure };
+const sandboxFailure = (error: SandboxFailure): SandboxProbeResult => ({
+  mode: 'sandbox', sampleOnly: true, ok: false, error,
+});
+
+function sampleResult(text: string): SandboxProbeResult {
+  let raw: unknown;
+  try { raw = parseLosslessCidJson(text); }
+  catch { return sandboxFailure('invalid_sample'); }
+  if (!object(raw) || raw.status_code !== 20000 || raw.tasks_count !== 1 ||
+      raw.tasks_error !== 0 || !Array.isArray(raw.tasks) || raw.tasks.length !== 1 || !object(raw.tasks[0]))
+    return sandboxFailure('invalid_sample');
+  const task = raw.tasks[0];
+  // The sandbox response is dummy data, including any reported pricing.
+  // Fail closed on absent or nonzero cost; never book or infer an actual charge.
+  if (typeof raw.cost !== 'number' || !Number.isFinite(raw.cost) ||
+      typeof task.cost !== 'number' || !Number.isFinite(task.cost)) return sandboxFailure('invalid_sample');
+  if (raw.cost !== 0 || task.cost !== 0) return sandboxFailure('reported_nonzero_cost');
+  const path = ['v3', 'serp', 'google', 'maps', 'live', 'advanced'];
+  if ('path' in task && (!Array.isArray(task.path) || task.path.length !== path.length ||
+      !path.every((part, i) => task.path instanceof Array && task.path[i] === part))) return sandboxFailure('invalid_sample');
+  if (task.status_code !== 20000 || typeof task.id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(task.id) ||
+      task.result_count !== 1 || !Array.isArray(task.result) || task.result.length !== 1 || !object(task.result[0]))
+    return sandboxFailure('invalid_sample');
+  const result = task.result[0];
+  // The service returns generic responses. Do not match customer identity,
+  // echoed coordinates or real ranking semantics to a sandbox sample.
+  if (result.type !== 'maps' || !Array.isArray(result.items) || result.items.length < 1 ||
+      result.items.length > 200 || result.items_count !== result.items.length ||
+      !result.items.every(item => object(item) && (item.type === 'maps_search' || item.type === 'maps_paid_item')))
+    return sandboxFailure('invalid_sample');
+  return { mode: 'sandbox', sampleOnly: true, ok: true, schema: 'maps_sample', reportedZeroCost: true };
+}
+
+/** One external non-production schema probe. No caller-supplied request or host,
+ * no fallback or retries, no ProviderResult/paid-intent ledger or ranking output.
+ * The ordinary API credential may also authorize live calls: use only from an
+ * isolated trusted integration runner, never a Worker or untrusted CI job.
+ */
+export async function probeSandbox(environment: string, credentials: LiveOptions['credentials'],
+  fetcher: typeof globalThis.fetch = globalThis.fetch): Promise<SandboxProbeResult> {
+  if (environment !== 'local' && environment !== 'staging') return sandboxFailure('invalid_environment');
+  const auth = authorization(credentials);
+  if (!auth) return sandboxFailure('invalid_credentials');
+  const job: ProviderJob = {
+    jobId: 'sandbox-schema-check', attemptId: 'sample-1', keyword: 'synthetic schema test example',
+    target: { kind: 'place_id', value: 'synthetic-nonexistent-target' }, latitude: 0, longitude: 0,
+    zoom: 10, languageCode: 'en', device: 'desktop', os: 'windows', reservationMicrousd: 1,
+  };
+  const controller = new AbortController();
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  const deadline = new Promise<SandboxProbeResult>(resolve => {
+    timeout = setTimeout(() => {
+      timedOut = true; controller.abort(); resolve(sandboxFailure('timeout'));
+    }, PROVIDER_TIMEOUT_MS);
+  });
+  const operation = (async (): Promise<SandboxProbeResult> => {
+    try {
+      const response = await fetcher(SANDBOX_ENDPOINT, {
+        method: 'POST', redirect: 'error', signal: controller.signal,
+        headers: { Authorization: auth, 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify([buildLiveTask(job)]),
+      });
+      // Native fetch rejects redirects. An injected or unusual transport must
+      // not silently accept a redirected or different URL either.
+      if (!response.ok || response.redirected || (response.url !== '' && response.url !== SANDBOX_ENDPOINT)) {
+        void response.body?.cancel().catch(() => undefined);
+        return sandboxFailure('http_error');
+      }
+      return sampleResult(await readBoundedBody(response, controller.signal, MAX_RESPONSE_BYTES));
+    } catch (error) {
+      if (timedOut) return sandboxFailure('timeout');
+      if (error instanceof OversizeResponse) return sandboxFailure('response_too_large');
+      return sandboxFailure('transport_error');
     }
   })();
   try { return await Promise.race([operation, deadline]); }

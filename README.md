@@ -37,7 +37,7 @@ npm run seed:local
 npm run dev
 ```
 
-The local dashboard listens on `http://127.0.0.1:5173`. Bindings are local, collection starts paused and provider mode is synthetic. Local identity is accepted only on loopback. `npm run build` creates a local artifact with an explicit `fixture` mode. Production and staging builds require reviewed environment configuration; the foundation rejects those modes rather than guessing settings. No deployment command runs during install, tests or builds.
+The local dashboard listens on `http://127.0.0.1:5173`. Bindings are local, collection starts paused and provider mode is synthetic. Local identity is accepted only on loopback. `npm run build` creates a local artifact with an explicit `fixture` mode. Production and staging builds require reviewed environment configuration; the foundation rejects those modes rather than guessing settings. No deployment command runs during install, tests or builds. External non-production provider integration uses the [DataForSEO Sandbox runner](docs/design/operations.md#non-production-provider-integration), not live endpoints. Its separate protected manual workflow is opt-in; normal fixture tests and releases never contact the provider or count as a sandbox check.
 
 `seed:local` loads clearly labeled synthetic complete/partial grids into the local emulator. It cannot target a remote database. To run browser checks, install Chromium with `npx playwright install chromium` (or set `PLAYWRIGHT_CHROMIUM_PATH` to an installed binary), then run `npm run test:browser` after local migration and seeding.
 

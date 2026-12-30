@@ -1,8 +1,8 @@
 import { check, isMain, reportError, trustedContext } from './common.mjs';
 
 export async function verifyProtection({ environment, token, fetcher = fetch, context = process.env }) {
-  trustedContext(context);
-  check(['staging', 'production'].includes(environment) && token, 'missing_environment_protection_input');
+  const identity = trustedContext(context);
+  check(['staging', 'production', 'sandbox-integration'].includes(environment) && token, 'missing_environment_protection_input');
   const get = async path => {
     let response;
     try { response = await fetcher(`https://api.github.com/repos/niobium-nz/tallyman/${path}`, {
@@ -13,6 +13,8 @@ export async function verifyProtection({ environment, token, fetcher = fetch, co
   };
   const config = await get(`environments/${environment}`);
   check(config.name === environment && config.deployment_branch_policy, 'environment_not_protected');
+  if (environment === 'sandbox-integration') check(context.GITHUB_EVENT_NAME === 'workflow_dispatch' &&
+    config.deployment_branch_policy.custom_branch_policies === true, 'sandbox_environment_policy');
   if (config.deployment_branch_policy.custom_branch_policies === true) {
     const branches = await get(`environments/${environment}/deployment-branch-policies?per_page=100`);
     check(branches.total_count === 1 && branches.branch_policies?.length === 1 &&
@@ -20,6 +22,12 @@ export async function verifyProtection({ environment, token, fetcher = fetch, co
   } else {
     check(config.deployment_branch_policy.protected_branches === true, 'environment_branch_policy');
     check((await get('branches/main')).protected === true, 'environment_branch_policy');
+  }
+  if (environment === 'sandbox-integration') {
+    const review = config.protection_rules?.find(rule => rule.type === 'required_reviewers');
+    check(Array.isArray(review?.reviewers) && review.reviewers.length > 0, 'sandbox_reviewer_missing');
+    const main = await get('branches/main');
+    check(main.commit?.sha === identity.commit, 'sandbox_source_not_current_main');
   }
   if (environment === 'production') {
     const review = config.protection_rules?.find(rule => rule.type === 'required_reviewers');

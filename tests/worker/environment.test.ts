@@ -25,3 +25,7 @@ describe('environment isolation', () => {
     expect(() => validateEnvironment({ ...local, ENVIRONMENT: 'staging', LOCAL_IDENTITY: 'false' })).toThrow('missing_access_settings');
   });
 });
+
+it('never permits sandbox integration secrets in Worker bindings', () => {
+  expect(() => validateEnvironment({ ...local, DATAFORSEO_SANDBOX_APIKEY_BASE64: 'synthetic' })).toThrow('unsafe_sandbox_worker_credential');
+});

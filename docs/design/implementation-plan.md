@@ -110,7 +110,7 @@ Do not copy earlier simulated rankings into production tables as measured result
 
 ## Phase 2: provider parsing and score semantics
 
-Implement the fixed DataForSEO Live request and a bounded response parser. Use synthetic fixtures that exercise the documented schema rather than snapshots containing real competitor data. Request depth 100, score organic positions 1 through 20, and enforce the configured 1 MiB response cap. Record minimal normalized provenance and discard the raw response.
+Implement the fixed production DataForSEO Live request and a bounded response parser. External non-production integration uses DataForSEO Sandbox only, through the isolated [trusted integration runner](operations.md#non-production-provider-integration), and verifies only the dummy Maps response schema. It must not be treated as ranking or deployed CPU proof. Use synthetic fixtures that exercise the documented schema rather than snapshots containing real competitor data. Request depth 100, score organic positions 1 through 20, and enforce the configured 1 MiB response cap. Record minimal normalized provenance and discard the raw response.
 
 The provider test matrix must include:
 

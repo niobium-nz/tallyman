@@ -27,7 +27,7 @@ flowchart LR
     G[GitHub Actions verified release] --> W
 ```
 
-Planner, consumer and HTTP handler are entrypoints in the same versioned Worker, not separately deployed microservices. D1 is the authoritative state store. Queue messages are disposable delivery hints. All bindings are environment-specific; staging has synthetic data and no paid provider credentials. The provider sees keywords, coordinates and search settings. The browser sees only authenticated, derived rank data; provider credentials and competitor payloads never reach it.
+Planner, consumer and HTTP handler are entrypoints in the same versioned Worker, not separately deployed microservices. D1 is the authoritative state store. Queue messages are disposable delivery hints. All bindings are environment-specific; deployed staging has synthetic fixtures and no provider credentials of any kind. External non-production integration runs separately in a trusted operator/sandbox-integration environment and uses the pinned free DataForSEO Sandbox host with one synthetic task. Only production collection may use the pinned paid Live host. The provider sees keywords, coordinates and search settings; non-production integration never sends customer search data. The browser sees only authenticated, derived rank data; provider credentials and competitor payloads never reach it.
 
 The initial access model is one trusted organisation whose authorised users can view all configured businesses. Client-specific tenancy or per-business sharing requires a new authorization design before external users are invited. No Google OAuth integration is needed to measure rankings; the Business Profile API does not provide keyword-by-coordinate rank data.
 

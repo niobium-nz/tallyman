@@ -45,3 +45,25 @@ test('protected-branches policy requires main itself to be protected', async () 
   s.fetcher = async url => Response.json(url.endsWith('/branches/main') ? { protected: false } : s.config);
   await assert.rejects(verifyProtection(s), { code: 'environment_branch_policy' });
 });
+
+test('sandbox integration requires exact current main, custom main-only branch policy and a reviewer', async () => {
+  const fixture = () => {
+    const s = setup('sandbox-integration');
+    s.context = { ...github, GITHUB_EVENT_NAME: 'workflow_dispatch' };
+    const original = s.fetcher;
+    s.fetcher = async (url, options) => url.endsWith('/branches/main') ?
+      Response.json({ commit: { sha: s.context.GITHUB_SHA } }) : original(url, options);
+    return s;
+  };
+  assert.equal(await verifyProtection(fixture()), true);
+  const noReview = fixture(); noReview.config.protection_rules = [];
+  await assert.rejects(verifyProtection(noReview), {code:'sandbox_reviewer_missing'});
+  const broad = fixture(); broad.config.deployment_branch_policy.custom_branch_policies = false;
+  await assert.rejects(verifyProtection(broad), {code:'sandbox_environment_policy'});
+  const push = fixture(); push.context.GITHUB_EVENT_NAME = 'push';
+  await assert.rejects(verifyProtection(push), {code:'sandbox_environment_policy'});
+  const moved = fixture(); const read = moved.fetcher;
+  moved.fetcher = async (url, options) => url.endsWith('/branches/main') ?
+    Response.json({ commit: { sha: '0'.repeat(40) } }) : read(url, options);
+  await assert.rejects(verifyProtection(moved), {code:'sandbox_source_not_current_main'});
+});
