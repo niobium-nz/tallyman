@@ -8,7 +8,7 @@ headroom, quiescence, and the phase-specific preconditions. Recheck fresh
 controller provenance at effect fences; the brand is an in-process evidence
 binding, not a substitute for actual provenance or an authorization token.
 
-The only prospective controller workflows are:
+The only prospective **held** controller workflows are:
 
 | Workflow path | Exact job | Exact running step |
 | --- | --- | --- |
@@ -78,3 +78,47 @@ error, URL, private value or ID is printed. A failed native qualification
 means HOLD, not permission to weaken the real requirement. The future
 effect-capable paths still require held-v1 and their exact own workflow
 identities, live provenance and all separate gate evidence.
+
+## Prospective current unclaimed preclaim metadata (not deployed)
+
+The separate `verifyPreclaimNative` process-local reader uses the exact
+prospective preclaim path/name/run-name/job/step documented in the
+[historical preclaim contract](RETAINED-PRECLAIM-STORAGE.md#prospective-native-historical-preclaim-association-not-deployed),
+through one shared dependency-free constant. No such workflow is added.
+It accepts only explicit injected GitHub read adapters, existing trusted
+native context, fixed hosted event file, current protected main and the
+same exact main-only protected staging environment. The first manual attempt
+has no inputs; its delivered hold must be exactly `unclaimed-v1`.
+Cloudflare, Access, private evidence, provider and monitoring credential
+presence is refused at this native-only boundary.
+
+The actual fixed native verification runs twice: exact current workflow,
+attempt-1 in-progress run, repository/source/title, sole in-progress job and
+exact named step, complete four reported start clocks and unique step
+number. Both observations must agree on identity, reported start, environment
+ID and branch protection projection; the synchronous environment snapshot
+must remain unchanged. The fixed event is independently checked before and
+after native reads. Bounded prospective native/event JSON refuses invalid
+UTF-8, duplicate and escaped-equivalent keys, redirects and pagination.
+No fallback, arbitrary target, retry or default transport exists.
+
+Any future protected retention execution requires a separately reviewed
+native-only fence with only the permitted metadata context, and a separately
+authorized retention writer/transport with its own independent source,
+target, hold, evidence and effect rechecks. The exact named retention step
+must remain bound to the native readback; a differently named preflight
+step would require a separate reviewed native contract and is not accepted
+by this reader. A full evidence-writing process context containing forbidden
+credentials does not qualify. Do not hide those credentials to obtain a
+brand, use a different step as a substitute, or interpret this native-only
+metadata brand as retention/effect authority.
+
+The distinct `isVerifiedPreclaimNative` brand is not accepted by
+`isVerifiedGateController` or held-phase/claim readers. Its private reported
+start projection and categorical `effectAuthority:false` mean current native
+metadata only: the delivered hold is a job snapshot, empty marker rows,
+actual owner review, quota headroom, ingestion and quiescence are not
+established. Separate reviewed protected acquisition/retention gates still
+remain unavailable, as do actual workflow, writer, D1/Cloudflare operations,
+hold transition, activation and provider effects. Existing held controller,
+qualification and external hold status contracts are unchanged.
