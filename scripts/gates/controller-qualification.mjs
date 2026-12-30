@@ -7,7 +7,8 @@ const allowed=new Set([
  'gate_controller_event_path_unverified','gate_controller_event_file_unverified',
  'gate_controller_event_invalid','gate_controller_native_unavailable',
  'gate_controller_environment_invalid','gate_controller_job_unverified',
- 'gate_controller_source_not_current',
+ 'gate_controller_source_not_current','gate_controller_reported_start_unverified',
+ 'gate_controller_reported_start_unavailable','gate_controller_qualification_drift',
 ]);
 export function qualificationFailure(error){
  return Object.freeze({controllerQualification:'failed',reason:allowed.has(error?.code)?error.code:'unverified',gateAdmission:false});

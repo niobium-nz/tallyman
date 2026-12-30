@@ -20,7 +20,7 @@ const check=(v,code='gate_controller_untrusted')=>{if(!v)gateError(code);};
 const id=v=>Number.isSafeInteger(v)&&v>0;
 const strId=v=>typeof v==='string'&&id(Number(v))&&String(Number(v))===v;
 const exact=(v,keys)=>v&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).length===keys.length&&keys.every(k=>Object.hasOwn(v,k));
-const brands=new WeakSet(),reportedStarts=new WeakMap(),preclaimBrands=new WeakMap(),preclaimNative=new WeakMap();
+const brands=new WeakSet(),reportedStarts=new WeakMap(),preclaimBrands=new WeakMap(),strictNativeProjection=new WeakMap();
 export const isVerifiedPreclaimNative=v=>preclaimBrands.has(v);
 export const isVerifiedGateController=value=>brands.has(value);
 
@@ -32,7 +32,7 @@ function fixedContext(env,qualification,status=false,preclaim=false){
   env.TARGET_ENVIRONMENT==='staging'&&env.TALLYMAN_STAGING_GATE_HOLD===(qualification||preclaim?'unclaimed-v1':'held-v1')&&typeof env.GH_TOKEN==='string'&&!!env.GH_TOKEN&&
   !Object.keys(env).some(k=>/^(DATAFORSEO|MONITORING_)/i.test(k))&&
   (!(qualification||status||preclaim)||!Object.keys(env).some(k=>/^(CLOUDFLARE_|CF_|ACCESS_SERVICE_|TALLYMAN_ACCESS_|TALLYMAN_GATE_EVIDENCE_)/i.test(k))));
- if(preclaim)check(env.GH_TOKEN.length<=4096&&env.GH_TOKEN.trim()===env.GH_TOKEN&&!/[\u0000-\u001f\u007f]/.test(env.GH_TOKEN));
+ if(preclaim||qualification)check(env.GH_TOKEN.length<=4096&&env.GH_TOKEN.trim()===env.GH_TOKEN&&!/[\u0000-\u001f\u007f]/.test(env.GH_TOKEN));
  return {identity,job,flow,repositoryId:Number(env.GITHUB_REPOSITORY_ID)};
 }
 const parse=(bytes,code,strict=false)=>{
@@ -100,8 +100,9 @@ async function api(env,fetcher,path,strict=false){
  * successful result is a process-local brand, not authorization to mutate. */
 async function verifyNative(env,fetcher,qualification,status=false,preclaim=false){
  const c=fixedContext(env,qualification,status,preclaim),{identity,repositoryId,job,flow}=c;
- const phase=eventPhase(await readEvent(env,preclaim),c);
- const get=path=>api(env,fetcher,path,preclaim);
+ const strict=preclaim||qualification;
+ const phase=eventPhase(await readEvent(env,strict),c);
+ const get=path=>api(env,fetcher,path,strict);
  const repo=await get('');
  const sameRepo=r=>r?.id===repositoryId&&r.full_name===repoName;
  check(sameRepo(repo)&&repo.default_branch==='main');
@@ -125,13 +126,14 @@ async function verifyNative(env,fetcher,qualification,status=false,preclaim=fals
  check(main.name==='main'&&main.protected===true&&main.commit?.sha===identity.commit,'gate_controller_source_not_current');
  // Re-read the fixed native event after native proof. No external value is
  // returned except the exact phase and trusted numeric controller identity.
- check(eventPhase(await readEvent(env,preclaim),c)===phase,'gate_controller_event_invalid');
+ check(eventPhase(await readEvent(env,strict),c)===phase,'gate_controller_event_invalid');
  const result=Object.freeze({...identity,repositoryId,workflowId:flowMeta.id,jobId:j.id,job,phase});
- if(!qualification&&!status){let timing;try{timing=projectNativeReportedStart({run,job:j,step:named[0]});}catch{gateError('gate_controller_reported_start_unverified');}reportedStarts.set(result,timing);
-  if(preclaim){check(timing!==null,'gate_controller_reported_start_unavailable');
+ if(!status){let timing;try{timing=projectNativeReportedStart({run,job:j,step:named[0]});}catch{gateError('gate_controller_reported_start_unverified');}
+  if(!qualification)reportedStarts.set(result,timing);
+  if(strict){check(timing!==null,'gate_controller_reported_start_unavailable');
    const branch=branches.branch_policies[0];
    check(Object.keys(branch).every(k=>['id','node_id','type','name'].includes(k))&&[...rules,branch].every(v=>(!Object.hasOwn(v,'id')||id(v.id))&&(!Object.hasOwn(v,'node_id')||typeof v.node_id==='string'&&v.node_id.length>0&&v.node_id.length<=256)),'gate_controller_environment_invalid');
-   preclaimNative.set(result,{environmentId:config.id,rules:structuredClone(rules),branch:structuredClone(branch),timing});
+   strictNativeProjection.set(result,{environmentId:config.id,rules:structuredClone(rules),branch:structuredClone(branch),timing});
   }}
  return result;
 }
@@ -142,8 +144,9 @@ export async function verifyGateController({env=process.env,fetcher=fetch}={}){
 }
 
 // Qualification is separately fixed and never emits or brands gate identity.
-export async function qualifyGateController({env=process.env,fetcher=fetch}={}){
- await verifyNative(env,fetcher,true);
+export async function qualifyGateController({env=process.env,fetcher=fetch,...extra}={}){
+ check(Object.keys(extra).length===0&&env&&typeof env==='object'&&!Array.isArray(env)&&typeof fetcher==='function');
+ await repeatStrictNative(env,fetcher,true);
  return Object.freeze({controllerQualification:'passed',gateAdmission:false});
 }
 
@@ -166,16 +169,25 @@ export async function observeExternalHoldDelivery({env=process.env,fetcher=fetch
  return Object.freeze({externalHoldDelivery:'held_confirmed',scopeUniqueness:'not_evaluated',transitionIdle:'not_evaluated',gateAdmission:false});
 }
 
+// Fixed private shared strict repeat. The qualification and preclaim wrappers
+// choose only their own native identity; neither caller options nor any held
+// controller can select this projection. Qualification never returns a brand.
+async function repeatStrictNative(env,fetcher,qualification){
+ const snapshot=Object.freeze({...env}),unchanged=()=>check(same({...env},snapshot));
+ const inspect=()=>verifyNative(snapshot,fetcher,qualification,false,!qualification);
+ const first=await inspect();unchanged();
+ const second=await inspect();unchanged();
+ const projected=strictNativeProjection.get(first);
+ check(projected&&same(first,second)&&same(projected,strictNativeProjection.get(second)),qualification?'gate_controller_qualification_drift':'gate_controller_preclaim_drift');
+ return {second,projected};
+}
+
 // Independently read the prospective unclaimed preclaim current metadata twice.
 // No current held gate controller brand is produced, nor permission to retain,
 // write, claim or advance any phase. The empty D1 marker readback is separate.
 export async function verifyPreclaimNative({env,fetcher,...extra}={}){
  check(Object.keys(extra).length===0&&env&&typeof env==='object'&&!Array.isArray(env)&&typeof fetcher==='function');
- const snapshot=Object.freeze({...env}),unchanged=()=>check(same({...env},snapshot));
- const first=await verifyNative(snapshot,fetcher,false,false,true);unchanged();
- const second=await verifyNative(snapshot,fetcher,false,false,true);unchanged();
- const projected=preclaimNative.get(first);
- check(projected&&same(first,second)&&same(projected,preclaimNative.get(second)),'gate_controller_preclaim_drift');
+ const {second,projected}=await repeatStrictNative(env,fetcher,false);
  const result=Object.freeze({...second,disposition:'current_preclaim_reported_metadata_only',effectAuthority:false,
   holdDelivery:'unclaimed_snapshot_only',markerRows:'not_evaluated',ownerReview:'not_evaluated',headroom:'not_qualified',quiescence:'not_evaluated'});
  preclaimBrands.set(result,projected);return result;

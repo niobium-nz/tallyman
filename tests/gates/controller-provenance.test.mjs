@@ -32,6 +32,12 @@ async function fixture(t,job='gate-phase'){
   '/actions/runs/12/attempts/1/jobs?per_page=100':{total_count:1,jobs:[{id:56,name:job,run_id:12,run_attempt:1,head_sha:sha,head_branch:'main',status:'in_progress',conclusion:null,steps:[{name:step,status:'in_progress',conclusion:null}]}]},
   '/branches/main':{name:'main',commit:{sha},protected:true},
  };
+ if(job==='controller-qualification'){
+  const r=routes['/actions/runs/12/attempts/1'],j=routes['/actions/runs/12/attempts/1/jobs?per_page=100'].jobs[0],s=j.steps[0];
+  Object.assign(r,{created_at:'2026-12-30T00:00:00Z',run_started_at:'2026-12-30T00:00:01Z'});
+  Object.assign(j,{started_at:'2026-12-30T00:00:02Z',completed_at:null});
+  Object.assign(s,{number:4,started_at:'2026-12-30T00:00:03Z',completed_at:null});
+ }
  const calls=[];
  const fetcher=async(url,init)=>{
   assert.equal(init.method,'GET');assert.equal(init.redirect,'error');assert.equal(init.credentials,'omit');assert.equal(init.headers.Authorization,'Bearer fictional-token');
@@ -85,7 +91,7 @@ const qualify=f=>qualifyGateController({env:f.env,fetcher:f.fetcher});
 test('qualification exact native metadata + unclaimed hold, categorical only, never branded',async t=>{
  const f=await fixture(t,'controller-qualification');const result=await qualify(f);
  assert.deepEqual(result,{controllerQualification:'passed',gateAdmission:false});
- assert.equal(isVerifiedGateController(result),false);assert.ok(Object.isFrozen(result));assert.equal(f.calls.length,7);
+ assert.equal(isVerifiedGateController(result),false);assert.equal(isVerifiedPreclaimNative(result),false);assert.throws(()=>readPreclaimReportedStart(result));assert.throws(()=>readControllerReportedStart(result));assert.ok(Object.isFrozen(result));assert.equal(f.calls.length,14);
  await assert.rejects(()=>run(f));
  f.env.TALLYMAN_STAGING_GATE_HOLD='held-v1';await assert.rejects(()=>run(f));
 });
@@ -208,4 +214,47 @@ test('prospective preclaim rejects repeat branch/environment/run identity or eve
  ]){const f=await preclaimFixture(t);let n=0;const fetcher=async(...args)=>{const r=await f.fetcher(...args);if(++n===7)change(f);return r;};await assert.rejects(verifyPreclaimNative({env:f.env,fetcher}));}
  const f=await preclaimFixture(t);await assert.rejects(verifyPreclaimNative({env:f.env,fetcher:async(...args)=>{const r=await f.fetcher(...args);if(args[0].endsWith('/branches/main')){f.event.inputs={arbitrary:'other'};await f.write();}return r;}}));
  const gate=await fixture(t,'epoch-claim');await assert.rejects(preclaim(gate));assert.equal(gate.calls.length,0);
+});
+
+test('strict qualification requires four complete native reported starts and unique step; failure is categorical',async t=>{
+ const f=await fixture(t,'controller-qualification'),r=f.routes['/actions/runs/12/attempts/1'],j=f.routes['/actions/runs/12/attempts/1/jobs?per_page=100'].jobs[0],s=j.steps[0];
+ const refused=async code=>{let e;try{await qualify(f);}catch(error){e=error;}assert.deepEqual(qualificationFailure(e),{controllerQualification:'failed',reason:code,gateAdmission:false});};
+ delete r.created_at;await refused('gate_controller_reported_start_unverified');
+ delete r.run_started_at;delete j.started_at;delete s.started_at;await refused('gate_controller_reported_start_unavailable');
+ Object.assign(r,{created_at:'2026-12-30T00:00:00Z',run_started_at:'2026-12-30T00:00:01Z'});
+ Object.assign(j,{started_at:'2026-12-30T00:00:02Z'});
+ for(const bad of ['2026-02-30T00:00:03Z','2026-12-30T00:00:01Z',null]){
+  s.started_at=bad;await refused('gate_controller_reported_start_unverified');
+ }
+ s.started_at='2026-12-30T00:00:03Z';s.number=0;await refused('gate_controller_reported_start_unverified');
+ s.number=4;s.completed_at='2026-12-30T00:00:04Z';await refused('gate_controller_reported_start_unverified');
+ assert.equal(qualificationFailure({code:'private arbitrary error details'}).reason,'unverified');
+});
+test('strict qualification independently rejects ambiguous event/API wire, redirection and pagination',async t=>{
+ for(const invalid of [
+  e=>JSON.stringify(e).replace('{','{"ref":"other",'),
+  e=>'\uFEFF'+JSON.stringify(e),
+ ]){const f=await fixture(t,'controller-qualification');await writeFile(f.path,invalid(f.event));await assert.rejects(qualify(f),{code:'gate_controller_event_invalid'});assert.equal(f.calls.length,0);}
+ for(const bad of [
+  ()=>new Response('{"id":45,"\\u0069d":45}'),
+  ()=>new Response('\uFEFF{}'),
+  ()=>new Response(new Uint8Array([0xff])),
+  ()=>new Response('x'.repeat(1024**2+1)),
+  ()=>new Response(null,{status:302,headers:{location:'https://example.test'}}),
+  ()=>new Response('{}',{headers:{link:'<other>; rel="next"'}}),
+  ()=>{throw Error('private native detail');},
+ ]){const f=await fixture(t,'controller-qualification');await assert.rejects(qualifyGateController({env:f.env,fetcher:async()=>bad()}),{code:'gate_controller_native_unavailable'});}
+});
+test('strict qualification repeats its own exact native context and rejects branch/env/job/timing drift without any brand',async t=>{
+ for(const change of [
+  f=>f.routes['/environments/staging'].id++,
+  f=>f.routes['/environments/staging'].protection_rules=[],
+  f=>f.routes['/actions/runs/12/attempts/1/jobs?per_page=100'].jobs[0].id++,
+  f=>f.routes['/actions/runs/12/attempts/1/jobs?per_page=100'].jobs[0].steps[0].started_at='2026-12-30T00:00:04Z',
+ ]){const f=await fixture(t,'controller-qualification');let n=0;await assert.rejects(qualifyGateController({env:f.env,fetcher:async(...args)=>{const r=await f.fetcher(...args);if(++n===7)change(f);return r;}}),{code:'gate_controller_qualification_drift'});}
+ for(const change of [f=>f.routes['/branches/main'].protected=false,f=>f.env.TALLYMAN_STAGING_GATE_HOLD='held-v1',f=>f.env.GH_TOKEN='other-fictional']){
+  const f=await fixture(t,'controller-qualification');let n=0;await assert.rejects(qualifyGateController({env:f.env,fetcher:async(...args)=>{const r=await f.fetcher(...args);if(++n===7)change(f);return r;}}));
+ }
+ const f=await fixture(t,'controller-qualification');await assert.rejects(qualifyGateController({env:f.env,fetcher:f.fetcher,mode:'preclaim'}));assert.equal(f.calls.length,0);
+ const pre=await fixture(t,'preclaim');await assert.rejects(qualify(pre));assert.equal(pre.calls.length,0);
 });

@@ -67,9 +67,22 @@ and fixed staging marker, pinned checkout/setup actions and one fixed
 Cloudflare or Access credentials, private evidence token/pins, monitoring or
 provider credentials are injected or admitted. No artifacts are created.
 
-Qualification reuses the same native file and workflow/run/job/protection
-checks while requiring its separate exact workflow identity. It cannot
-produce a real gate controller brand or authorize any subsequent effect.
+Qualification reuses the same strict prospective metadata parser, bounded
+native GETs, token form, complete four reported start clocks and unique step
+number, and repeated native identity/timing/environment projection checks
+while requiring only its own exact qualification workflow/job/title/step.
+Two complete matching observations and an unchanged synchronous environment
+snapshot are required. Missing, partial or malformed reported start clocks,
+ambiguous native/event JSON, or changing metadata refuse. The existing
+workflow and credential boundary are unchanged. Success establishes the
+availability and consistency of those reported metadata fields for this
+actual qualification job only; a prior completed job's historical timestamps
+do not establish their current in-progress availability.
+
+It cannot produce a real held gate controller or prospective preclaim native
+brand, establish the future preclaim retention step, or authorize any
+subsequent effect. Actual retention, empty marker rows, owner review, metered
+headroom, ingestion, physical quiet and admission remain separate.
 Its success output is exactly
 `{"controllerQualification":"passed","gateAdmission":false}`; failures
 report only a fixed categorical reason. File path, file read, payload, native
