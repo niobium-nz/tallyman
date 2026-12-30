@@ -120,6 +120,16 @@ test('pilot start, terminal accounting, stop, same-artifact restore and next-day
   assert.equal(s.db.prepare('SELECT details_json FROM audit_events WHERE id=?').get(s.originalId).details_json, s.originalRaw);
 });
 
+test('known API-origin restoration refuses without journal, pause mutation or CLI attempt', async t => {
+  const s = await setup(t), events = [...s.remote.events];
+  s.remote.uploadOrigin = 'api';
+  await assert.rejects(restoreArtifact(s.restoreOptions), { code: 'worker_upload_native_confirmation_required' });
+  assert.deepEqual(s.remote.events, events);
+  assert.equal(s.restore.cliCalls, 0); assert.equal(s.restore.smokeCalls, 0);
+  assert.equal(s.db.prepare('SELECT details_json FROM audit_events WHERE id=?').get(s.originalId).details_json, s.originalRaw);
+  paused(s);
+});
+
 test('required reviews and provider credentials fail before restoration writes', async t => {
   const s = await setup(t), events = [...s.remote.events];
   for (const change of [{ quiescenceVerified: false }, { headroomReviewed: false },
