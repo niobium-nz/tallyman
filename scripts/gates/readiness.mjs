@@ -5,10 +5,12 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readdir } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
+import { verifyStatusDiagnosticNative } from './status-diagnostic-native.mjs';
+import { validateManifest } from '../infra/reconcile.mjs';
 import { CloudflareAPI } from '../infra/cloudflare.mjs';
 import { loadManifests } from '../release/artifact.mjs';
 import { deploymentCredentials, inspectDeployment } from '../release/deploy.mjs';
-import { verifyProtection, stagingReadinessContext, initialPauseContext } from '../release/protection.mjs';
+import { verifyProtection, stagingReadinessContext, stagingStatusDiagnosticContext, initialPauseContext } from '../release/protection.mjs';
 import { isMain } from '../release/common.mjs';
 import { inspectFixtureQueue } from './queue-readonly.mjs';
 import { expectedSchema } from './schema-readonly.mjs';
@@ -54,15 +56,45 @@ const SQL = Object.freeze({
   release: `SELECT id,details_json FROM audit_events WHERE event_type='release_record' AND subject_id='release'
     AND json_extract(details_json,'$.deployedVersion')=? LIMIT 2`,
 });
-async function fixedRead(api, accountId, state, key, params = []) {
+async function fixedRead(api, accountId, state, key, params = [], diagnostic = false) {
   check(state.environment === 'staging' && Object.hasOwn(SQL,key) &&
     (key === 'release' ? params.length === 1 && /^[A-Za-z0-9-]{8,128}$/.test(params[0]) : params.length === 0), 'database_inventory');
   // Never pass a caller-supplied SQL string or remote database ID.
-  const result = (await api.request('POST', `/accounts/${accountId}/d1/database/${state.database.id}/query`,
-    { sql: SQL[key], params })).result;
+  const envelope = await api.request('POST', `/accounts/${accountId}/d1/database/${state.database.id}/query`,
+    { sql: SQL[key], params });
+  if(diagnostic)return diagnosticRows(envelope);
+  const result=envelope.result;
   check(Array.isArray(result) && result.length === 1 && result[0].success === true &&
     Array.isArray(result[0].results), 'database_inventory');
   return result[0].results;
+}
+
+// The diagnostic never normalizes failed, paginated or write-bearing D1 readbacks.
+function diagnosticRows(e){
+  const flags=['success','errors','messages','error','truncated','count','total_count','page','total_pages'];
+  const zero=v=>v===0&&!Object.is(v,-0);
+  const complete=(v,n,allowed=[])=>{
+    check(object(v)&&Object.keys(v).every(k=>[...flags,...allowed].includes(k))&&
+      (!Object.hasOwn(v,'success')||v.success===true)&&
+      ['errors','messages'].every(k=>!Object.hasOwn(v,k)||Array.isArray(v[k])&&v[k].length===0)&&
+      (!Object.hasOwn(v,'error')||v.error===null)&&(!Object.hasOwn(v,'truncated')||v.truncated===false)&&
+      ['count','total_count'].every(k=>!Object.hasOwn(v,k)||v[k]===n&&!Object.is(v[k],-0))&&
+      (!Object.hasOwn(v,'page')||v.page===1)&&(!Object.hasOwn(v,'total_pages')||v.total_pages===1||n===0&&zero(v.total_pages)),'database_inventory');
+  };
+  complete(e,1,['result','result_info','meta']);
+  check(e.success===true&&Array.isArray(e.result)&&e.result.length===1,'database_inventory');
+  const r=e.result[0];
+  check(object(r)&&r.success===true&&Array.isArray(r.results),'database_inventory');
+  complete(r,r.results.length,['results','result_info','meta']);
+  for(const [v,n] of [[e,1],[r,r.results.length]]){
+    if(Object.hasOwn(v,'result_info'))complete(v.result_info,n);
+    if(Object.hasOwn(v,'meta')){
+      const m=v.meta;
+      complete(m,n,['served_by','served_by_region','served_by_primary','timings','duration','changes','last_row_id','changed_db','size_after','rows_read','rows_written','total_attempts']);
+      check(['changes','rows_written'].every(k=>!Object.hasOwn(m,k)||zero(m[k]))&&(!Object.hasOwn(m,'changed_db')||m.changed_db===false),'database_inventory');
+    }
+  }
+  return r.results;
 }
 
 async function schemaInventory() {
@@ -165,22 +197,37 @@ function summarizeUsage(observation) {
 
 /** Synthetic adapter injection for tests only; CLI accepts no arguments except readiness. */
 async function observeReadiness({ env=process.env, api, ghFetch=fetch, statusFetch=fetch, analyticsFetch=fetch,
-  now=()=>Math.floor(Date.now()/1000), load=()=>loadManifests(join(root,'infra/environments'),'staging') }={}, initialPause = false, custody = false, qualification=false) {
-  const strict=initialPause||custody;
+  now=()=>Math.floor(Date.now()/1000), load=()=>loadManifests(join(root,'infra/environments'),'staging') }={}, initialPause = false, custody = false, qualification=false, diagnostic=null) {
+  const strict=initialPause||custody||diagnostic!==null;
   const protectOriginal=qualification?verifyArchiveQualificationProtection:verifyCustodyProtection;
-  const operation=initialPause?'initial-pause':'staging-readiness';
+  const operation=diagnostic?'staging-status-diagnostic':initialPause?'initial-pause':'staging-readiness';
+  // This private mode is reachable only from diagnosticReadiness, never
+  // from arbitrary option properties passed to existing public wrappers.
+  const protectedMain=async(commit)=>{
+    const response=await ghFetch('https://api.github.com/repos/niobium-nz/tallyman/branches/main',{
+      method:'GET',redirect:'error',signal:AbortSignal.timeout(15000),
+      headers:{Authorization:`Bearer ${env.GH_TOKEN}`,Accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'},
+    });
+    check(response.status===200&&!response.redirected,'source');
+    const main=await response.json();
+    check(main?.name==='main'&&main.protected===true&&main.commit?.sha===commit,'source');
+  };
   const identity=await phase('source',async()=>{
     if(custody)return protectOriginal(env,ghFetch);
-    const id=initialPause?initialPauseContext(env):stagingReadinessContext(env);
+    const id=diagnostic?stagingStatusDiagnosticContext(env):initialPause?initialPauseContext(env):stagingReadinessContext(env);
     await verifyProtection({environment:'staging',token:env.GH_TOKEN,fetcher:ghFetch,context:env,operation});
+    if(diagnostic){await protectedMain(id.commit);await verifyStatusDiagnosticNative(env,ghFetch,'diagnostic');}
     return id;
   });
   const {state,peer,accountId,token,ownerEmail,clientId,clientSecret}=await phase('configuration',async()=>{
     check(!Object.keys(env).some(k=>k.toUpperCase().startsWith('DATAFORSEO')), 'configuration');
-    const credential=deploymentCredentials(env), {state,peer}=await load();
+    const credential=deploymentCredentials(env), loaded=await load();
+    const {state,peer}=diagnostic?structuredClone(loaded):loaded;
     check(state.environment==='staging' && peer.environment==='production' &&
       typeof env.ACCESS_SERVICE_TOKEN_ID==='string' && env.ACCESS_SERVICE_TOKEN_ID.trim() &&
       typeof env.ACCESS_SERVICE_TOKEN_SECRET==='string' && env.ACCESS_SERVICE_TOKEN_SECRET.trim(), 'configuration');
+    if(diagnostic){validateManifest(state,'staging',peer);validateManifest(peer,'production',state);}
+    if(diagnostic) check(state.hostname==='staging.tallyman.niobium.co.nz' && state.workerName==='tallyman-staging' && env.TALLYMAN_STAGING_GATE_HOLD==='unclaimed-v1', 'configuration');
     return {...credential,state,peer,clientId:env.ACCESS_SERVICE_TOKEN_ID,clientSecret:env.ACCESS_SERVICE_TOKEN_SECRET};
   });
   const connection=api??new CloudflareAPI(token);
@@ -199,27 +246,39 @@ async function observeReadiness({ env=process.env, api, ghFetch=fetch, statusFet
     const settings=await reads.get(`/accounts/${accountId}/workers/scripts/${state.workerName}/settings`);
     check(Array.isArray(settings.bindings) && !settings.bindings.some(b=>
       b.name.toUpperCase().startsWith('DATAFORSEO') || b.name==='STAGING_BENCHMARK_UNTIL' || b.name==='FIXTURE_SCENARIO'), 'deployment');
+    if(diagnostic){
+      const db=await reads.get(`/accounts/${accountId}/d1/database/${state.database.id}`);
+      check(db?.uuid===state.database.id&&db.name===state.database.name,'database_inventory');
+    }
     return result.version;
   };
   const version=await phase('deployment',inspect);
   const queue=await phase('queue_inventory',()=>inspectFixtureQueue({api:reads,accountId,state,allowUnknownPause:true}));
   if(initialPause) check(queue.currentPaused===null,'queue_inventory');
-  if(custody)check(queue.currentPaused===true,'queue_inventory');
+  if(custody||diagnostic)check(queue.currentPaused===true,'queue_inventory');
   const inventory=await phase('database_inventory',async()=>{
     const expected=await schemaInventory();
-    const objects=normalizeInventory(await fixedRead(connection,accountId,state,'schema'));
-    const migrations=await fixedRead(connection,accountId,state,'migrations');
+    const objects=normalizeInventory(await fixedRead(connection,accountId,state,'schema',[],!!diagnostic));
+    const migrations=await fixedRead(connection,accountId,state,'migrations',[],!!diagnostic);
     check(same(objects,expected.objects) && same(migrations.map(row=>row.name),expected.paths),'database_inventory');
     return { migrationCount:expected.paths.length,indexCount:objects.filter(row=>row.type==='index').length };
   });
-  const controls=await phase('database_controls',async()=>validateControls(await fixedRead(connection,accountId,state,'controls')));
+  const readControls=async()=>{
+    const rows=await fixedRead(connection,accountId,state,'controls',[],!!diagnostic), summary=validateControls(rows);
+    if(diagnostic)check(Object.keys(rows[0]).length===11&&Object.values(rows[0]).every(v=>integer(v)&&!Object.is(v,-0)),'database_controls');
+    return diagnostic?{...summary,raw:structuredClone(rows)}:summary;
+  };
+  const controls=await phase('database_controls',readControls);
   if(strict) check(controls.unknownJobs===0 && controls.unreviewedRecoveryJobs===0,'database_controls');
-  const record=await phase('release_record',async()=>releaseRecord(await fixedRead(connection,accountId,state,'release',[version]),version,identity.commit));
+  const record=await phase('release_record',async()=>releaseRecord(await fixedRead(connection,accountId,state,'release',[version],!!diagnostic),version,identity.commit));
   await phase('release_artifacts',()=>verifyReleaseMetadata(record,env.GH_TOKEN,ghFetch,strict));
-  const health=await phase('authenticated_status',()=>checkHealth({
+  let health;
+  if(!diagnostic){
+    health=await phase('authenticated_status',()=>checkHealth({
     TALLYMAN_ENVIRONMENT:'staging', ACCESS_SERVICE_TOKEN_ID:clientId, ACCESS_SERVICE_TOKEN_SECRET:clientSecret,
   },statusFetch,now()*1000,{commit:identity.commit,schemaVersion:String(inventory.migrationCount)}));
-  if(strict) check(health.ok===true && health.alerts.length===0,'authenticated_status');
+    if(strict) check(health.ok===true && health.alerts.length===0,'authenticated_status');
+  }
   const epochTarget=async()=>{
     const service=await reads.get(`/accounts/${accountId}/workers/services/${state.workerName}`);
     const script=service?.default_environment?.script;
@@ -229,12 +288,18 @@ async function observeReadiness({ env=process.env, api, ghFetch=fetch, statusFet
     check(env.TALLYMAN_STAGING_GATE_HOLD==='unclaimed-v1','database_controls');
     await verifyOrdinaryEpochGuard({hold:env.TALLYMAN_STAGING_GATE_HOLD,target,query:async(sql,params)=>{
       const r=await connection.request('POST',`/accounts/${accountId}/d1/database/${state.database.id}/query`,{sql,params});
+      if(diagnostic)return diagnosticRows(r);
       check(r?.success===true&&Array.isArray(r.result)&&r.result.length===1&&r.result[0].success===true&&Array.isArray(r.result[0].results),'database_inventory');
       return r.result[0].results;
     }});
     return {target,targetDigest};
   };
-  const epoch=custody?await phase('database_controls',epochTarget):null;
+  const epoch=custody||diagnostic?await phase('database_controls',epochTarget):null;
+  if(diagnostic){
+    await phase('authenticated_status',async()=>{
+      for(let i=0;i<11;i++)await diagnosticStatus({statusFetch,clientId,clientSecret,commit:identity.commit,schemaVersion:String(inventory.migrationCount),clock:diagnostic});
+    });
+  }
   const observation=strict?null:await phase('usage',()=>captureUsage({
     api:reads,accountId,manifest:state,peer,now,queueAnalytics:{token,fetcher:analyticsFetch},
   }));
@@ -242,13 +307,19 @@ async function observeReadiness({ env=process.env, api, ghFetch=fetch, statusFet
     check(await inspect()===version,'final_readback');
     const finalQueue=await inspectFixtureQueue({api:reads,accountId,state,allowUnknownPause:true});
     check(same(finalQueue,queue),'final_readback');
-    check(same(validateControls(await fixedRead(connection,accountId,state,'controls')),controls),'final_readback');
-    check(same(releaseRecord(await fixedRead(connection,accountId,state,'release',[version]),version,identity.commit),record),'final_readback');
+    check(same(await readControls(),controls),'final_readback');
+    check(same(releaseRecord(await fixedRead(connection,accountId,state,'release',[version],!!diagnostic),version,identity.commit),record),'final_readback');
+    if(diagnostic)check(same(await epochTarget(),epoch),'database_controls');
     if(custody){
       check(same(await epochTarget(),epoch),'database_controls');
       check(same(await protectOriginal(env,ghFetch),identity),'source');
     }else await verifyProtection({environment:'staging',token:env.GH_TOKEN,fetcher:ghFetch,context:env,operation});
+    if(diagnostic){await verifyStatusDiagnosticNative(env,ghFetch,'diagnostic');await protectedMain(identity.commit);}
   });
+  if(diagnostic){
+    diagnostic();
+    return Object.freeze({ok:true,operation:'staging_status_diagnostic',baselineReads:1,additionalReads:10,activationReady:false,quotaHeadroom:'not_qualified',deployedAcceptance:'not_evaluated',physicalQuiescence:'not_evaluated'});
+  }
   if(strict) return {
     ...(custody?{...epoch,repositoryId:identity.repositoryId}:{}),
     source:{ commit:record.commit,runId:record.runId,runAttempt:record.runAttempt,artifactDigest:record.artifactDigest,versionId:version },
@@ -263,12 +334,73 @@ async function observeReadiness({ env=process.env, api, ghFetch=fetch, statusFet
     usage:summarizeUsage(observation), durableEvidence:'not_created', deployedAcceptance:'not_evaluated',
   };
 }
+// Diagnostic helper: the dedicated native status-diagnostic context is checked
+// internally. Only the separate fixed wrapper supplies the real adapters;
+// this helper has no CLI route, default credentials or transport.
+// The supplied adapters must cooperate with AbortSignal; the elapsed clock is
+// a further refusal fence, not a guarantee against an uncooperative adapter.
+async function diagnosticStatus({statusFetch,clientId,clientSecret,commit,schemaVersion,clock}) {
+  const before=clock(), controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),10000);
+  let reader;
+  try {
+    const r=await statusFetch('https://staging.tallyman.niobium.co.nz/api/v1/status',{
+      method:'GET',redirect:'manual',credentials:'omit',referrerPolicy:'no-referrer',signal:controller.signal,
+      headers:{'CF-Access-Client-Id':clientId,'CF-Access-Client-Secret':clientSecret,Accept:'application/json'},
+    });
+    check(r.status===200&&!r.redirected&&r.headers.get('content-type')?.split(';')[0].trim().toLowerCase()==='application/json'&&r.body,'authenticated_status');
+    const length=r.headers.get('content-length');
+    check(length===null||(/^[0-9]+$/.test(length)&&Number(length)<=16384),'authenticated_status');
+    reader=r.body.getReader();
+    let size=0;const chunks=[];
+    for(;;){
+      const {value,done}=await reader.read();if(done)break;
+      check(value instanceof Uint8Array&&value.length>0&&(size+=value.length)<=16384,'authenticated_status');
+      chunks.push(Buffer.from(value));clock();
+    }
+    const after=clock();
+    check(!controller.signal.aborted&&after-before<=10000&&(length===null||Number(length)===size),'authenticated_status');
+    const raw=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(Buffer.concat(chunks));
+    check(!raw.startsWith('\uFEFF'),'authenticated_status');
+    const status=JSON.parse(raw);
+    // The Worker produces compact JSON. Byte-exact reserialization rejects
+    // duplicate/escaped-equivalent keys, aliases, signed zero and truncation.
+    const keys=['service','scansEnabled','applicationVersion','schemaVersion','checkedAt','unknownJobs','unfinishedScans','staleBusinesses','lastDispatcherAt'];
+    const utc=t=>typeof t==='string'&&Number.isFinite(Date.parse(t))&&new Date(t).toISOString()===t;
+    check(object(status)&&Object.keys(status).length===keys.length&&keys.every(k=>Object.hasOwn(status,k))&&JSON.stringify(status)===raw&&
+      status.service==='paused'&&status.scansEnabled===false&&status.applicationVersion===commit&&status.schemaVersion===schemaVersion&&
+      ['unknownJobs','unfinishedScans','staleBusinesses'].every(k=>status[k]===0)&&utc(status.checkedAt)&&
+      Math.abs(Date.parse(status.checkedAt)-after)<=300000&&(status.lastDispatcherAt===null||utc(status.lastDispatcherAt)),'authenticated_status');
+  }finally{clearTimeout(timer);controller.abort();await reader?.cancel().catch(()=>{});}
+}
+export async function diagnosticReadiness({env,api,ghFetch,statusFetch,load,wall,monotonic,...extra}={}) {
+  check(Object.keys(extra).length===0&&object(env)&&object(api)&&['get','list','request'].every(k=>typeof api[k]==='function')&&
+    [ghFetch,statusFetch,load,wall,monotonic].every(v=>typeof v==='function'),'configuration');
+  const snapshot=Object.freeze({...env});
+  check(snapshot.TALLYMAN_STAGING_GATE_HOLD==='unclaimed-v1'&&!snapshot.MONITORING_ACCESS_SERVICE_TOKEN_ID,'configuration');
+  let firstWall,firstMono,previousWall,previousMono;
+  const clock=()=>{
+    check(same({...env},snapshot),'configuration');
+    let w,m;
+    try{w=wall();m=monotonic();}catch{check(false,'configuration');}
+    check(Number.isSafeInteger(w)&&w>0&&Number.isFinite(m)&&m>=0,'configuration');
+    if(firstWall===undefined){firstWall=w;firstMono=m;}
+    check((previousWall===undefined||w>=previousWall&&m>=previousMono)&&m-firstMono<=180000&&
+      Math.abs((w-firstWall)-(m-firstMono))<=1000,'configuration');
+    previousWall=w;previousMono=m;return w;
+  };
+  clock();
+  return observeReadiness({env:snapshot,api,ghFetch,statusFetch,load,now:()=>Math.floor(clock()/1000)},false,false,false,clock);
+}
+function refuseDiagnosticSelector(options){
+  check(options===undefined||options!==null&&!Object.hasOwn(options,'diagnostic'),'configuration');
+}
 // The public readiness entrypoint never returns private source or Queue fields.
-export async function readiness(options) { return observeReadiness(options, false); }
+export async function readiness(options) { refuseDiagnosticSelector(options); return observeReadiness(options, false); }
 // In-process protected initial-pause runner only; separate strict workflow context.
-export async function initialPauseReadiness(options) { return observeReadiness(options, true); }
-export async function custodyReadiness(options) { return observeReadiness(options, false, true); }
-export async function archiveQualificationReadiness(options) { return observeReadiness(options, false, true, true); }
+export async function initialPauseReadiness(options) { refuseDiagnosticSelector(options); return observeReadiness(options, true); }
+export async function custodyReadiness(options) { refuseDiagnosticSelector(options); return observeReadiness(options, false, true); }
+export async function archiveQualificationReadiness(options) { refuseDiagnosticSelector(options); return observeReadiness(options, false, true, true); }
 export async function main(argv=process.argv.slice(2),env=process.env) {
   check(argv.length===1 && argv[0]==='readiness','source');
   return readiness({env});

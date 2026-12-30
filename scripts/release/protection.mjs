@@ -8,6 +8,16 @@ export function stagingReadinessContext(context = process.env) {
   return identity;
 }
 
+export function stagingStatusDiagnosticContext(context = process.env) {
+  const identity=trustedContext(context);
+  check(context.GITHUB_EVENT_NAME==='workflow_dispatch'&&
+    context.GITHUB_WORKFLOW_REF==='niobium-nz/tallyman/.github/workflows/staging-status-diagnostic.yml@refs/heads/main'&&
+    context.GITHUB_JOB==='status-diagnostic'&&identity.runAttempt==='1'&&
+    /^[1-9][0-9]{0,29}$/.test(identity.runId)&&context.TALLYMAN_STAGING_GATE_HOLD==='unclaimed-v1',
+    'status_diagnostic_untrusted_context');
+  return identity;
+}
+
 export function evidenceProofContext(context = process.env) {
   const identity = trustedContext(context);
   check(context.GITHUB_EVENT_NAME === 'workflow_dispatch' &&
@@ -54,13 +64,14 @@ export function productionInfrastructureContext(context = process.env) {
 }
 
 export async function verifyProtection({ environment, token, fetcher = fetch, context = process.env, operation }) {
-  const identity = operation === 'staging-readiness' ? stagingReadinessContext(context) :
+  const identity = operation === 'staging-status-diagnostic' ? stagingStatusDiagnosticContext(context) :
+    operation === 'staging-readiness' ? stagingReadinessContext(context) :
     operation === 'evidence-proof' ? evidenceProofContext(context) :
     operation === 'evidence-assets-proof' ? evidenceAssetsProofContext(context) :
     operation === 'initial-pause' ? initialPauseContext(context) :
     operation === 'production-monitoring' ? monitoringContext(context) :
     operation === 'production-infrastructure' ? productionInfrastructureContext(context) : trustedContext(context);
-  const stagingScoped = ['staging-readiness', 'evidence-proof', 'evidence-assets-proof', 'initial-pause'].includes(operation);
+  const stagingScoped = ['staging-status-diagnostic','staging-readiness', 'evidence-proof', 'evidence-assets-proof', 'initial-pause'].includes(operation);
   check(operation === undefined || (stagingScoped && environment === 'staging') ||
     (operation === 'production-monitoring' && environment === 'monitoring') ||
     (operation === 'production-infrastructure' && environment === 'production'), 'invalid_protection_operation');
@@ -93,6 +104,7 @@ export async function verifyProtection({ environment, token, fetcher = fetch, co
       operation === 'evidence-assets-proof' ? 'evidence_assets_proof_requires_exact_main_policy' :
       operation === 'evidence-proof' ? 'evidence_proof_requires_exact_main_policy' : 'readiness_requires_exact_main_policy');
   if (operation === 'initial-pause') check(config.deployment_branch_policy.protected_branches === false, 'initial_pause_requires_exact_main_policy');
+  if(operation==='staging-status-diagnostic')check(config.deployment_branch_policy.protected_branches===false,'status_diagnostic_environment_policy');
   if (environment === 'sandbox-integration') check(context.GITHUB_EVENT_NAME === 'workflow_dispatch' &&
     config.deployment_branch_policy.custom_branch_policies === true, 'sandbox_environment_policy');
   if (config.deployment_branch_policy.custom_branch_policies === true) {
@@ -105,6 +117,7 @@ export async function verifyProtection({ environment, token, fetcher = fetch, co
   }
   if (stagingScoped) {
     const main = await get('branches/main');
+    if(operation==='staging-status-diagnostic')check(main.protected===true,'status_diagnostic_main_unprotected');
     check(main.name === 'main' && main.commit?.sha === identity.commit,
       operation === 'initial-pause' ? 'initial_pause_source_not_current_main' :
       operation === 'evidence-assets-proof' ? 'evidence_assets_proof_source_not_current_main' :
