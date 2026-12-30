@@ -132,3 +132,14 @@ test('production infrastructure protected exact current main, branch and reviewe
   main=s.context.GITHUB_SHA;s.context.GITHUB_JOB='wrong';
   await assert.rejects(verifyProtection(s),{code:'production_infrastructure_untrusted_context'});
 });
+
+test('initial pause native workflow exact manual first attempt, staging main-only and current source',async()=>{
+  const s=setup('staging');s.operation='initial-pause';s.context={...github,GITHUB_EVENT_NAME:'workflow_dispatch',
+    GITHUB_WORKFLOW_REF:'niobium-nz/tallyman/.github/workflows/initial-pause.yml@refs/heads/main',GITHUB_JOB:'initial-pause',GITHUB_RUN_ATTEMPT:'1'};
+  const original=s.fetcher;let main=s.context.GITHUB_SHA;
+  s.fetcher=async(url,options)=>url.endsWith('/branches/main')?Response.json({name:'main',commit:{sha:main}}):original(url,options);
+  assert.equal(await verifyProtection(s),true);
+  main='0'.repeat(40);await assert.rejects(verifyProtection(s),{code:'initial_pause_source_not_current_main'});
+  main=s.context.GITHUB_SHA;s.context.GITHUB_RUN_ATTEMPT='2';await assert.rejects(verifyProtection(s),{code:'initial_pause_untrusted_context'});
+  s.context.GITHUB_RUN_ATTEMPT='1';s.context.GITHUB_EVENT_NAME='schedule';await assert.rejects(verifyProtection(s));
+});

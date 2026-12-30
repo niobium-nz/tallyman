@@ -77,7 +77,9 @@ incomplete starter asset. [GitHub release limits](https://docs.github.com/en/rep
 permit individual assets under 2 GiB. It is a possible alternative for large
 evidence with separately reviewed fixed release identity, size/digest/readback,
 and an audited first-party redirect strategy that never forwards the token
-to the storage URL. This proof uses neither release assets nor redirects.
+to the storage URL. This proof uses neither release assets nor redirects. The separate
+[large evidence proof](PRIVATE-LARGE-EVIDENCE.md) is source-only until
+explicitly qualified; it does not wire any gate or alter this proof.
 
 A large object cannot be silently truncated or reported as durable by this
 small-file proof. Current sealed artifact allows up to 100 MiB across 2,000
@@ -131,3 +133,31 @@ and ordering, not trust directory names or automatically mark an existing
 remote object successful. The runner must retain the prior original commit
 and verified receipt chain via an independently reviewed cross-run protocol.
 The isolated proof leaves all gate prerequisites and acceptance **open**.
+
+## One-time initial Queue pause journal: source-only foundation
+
+The new initial-pause journal builds on the Contents adapter, explicitly pins
+repository and owner numeric IDs from independently verified storage proof, and
+uses fixed target-derived paths `cohort-<sha256(target)[0:32]>/initial-queue-pause/intent.json`
+and `result.json`. The private target envelope includes the owned staging account,
+Worker and Queue identities. The path is independent of checkout, source release,
+runner attempt, date, local directory and cohort name, so another release cannot
+choose a fresh path after an ambiguous one-time initialization. The source
+release/version and exact original private intent bytes are bound into each
+record; a verified immutable intent receipt is linked in the result.
+
+The existing local CLI has no new option and now refuses omitted Queue
+metadata without this future protected runner. Only module-branded, frozen journal instances produced by the exact constructor are accepted; arbitrary/no-op callbacks or wrappers do not qualify. The constructor requires an actual verifier-branded, frozen small-proof result for the exact current source commit and a mandatory pre-effect verification hook. The repository/owner IDs derive from that verified proof, not free caller metadata. The brand is a local provenance check, not a substitute for actual retained proof, native protected context, exact current active release, or independent pre-effect readback. The in-process initializer
+awaits exclusive local intent and remote create/readback from separate adapter
+instances then rechecks result-slot absence, runs any explicit trusted pre-effect verification hook, and rechecks absence again before proceeding to fresh unchanged Worker/Queue checks and at
+most one restrictive PATCH. After independently verified explicit true and
+unchanged controls, remote result is retained before its local convenience
+copy. A storage conflict/denial/ambiguous response or invalid receipt stops;
+no second write, automatic retry or replay is allowed. It does not authorize
+resume, adoption, other phases, quiescence or fixture activation.
+
+The narrow fixed initial-pause workflow is a separate manual protected operation, disabled in practice until the independently verified pin exists. It must verify the actual small storage proof, original exact passed release and
+private repo/owner IDs, canonical source, serialized staging operation,
+protected credentials, private access and all current safety checks. Only then
+may it construct this journal and call the one-time initializer. The private readiness collector checks exact current main and the active passed staging release, successful same-run build/staging/production jobs, the original artifact metadata, omitted Queue pause, paused/idle and zero unreviewed/unknown/alert state. The post-intent hook verifies the same exact protected source, retained proof bytes and pins, private source/target/Queue snapshot, and the durable intent itself before the sole effect. If current main changes only after an effect, the actual durable result is retained subject to exact Queue/Worker/control readback; no new source operation or retry is inferred. Existing
+ordinary explicit-boolean pause/resume remains strict and unmodified.

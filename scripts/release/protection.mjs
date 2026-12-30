@@ -17,6 +17,24 @@ export function evidenceProofContext(context = process.env) {
   return identity;
 }
 
+export function evidenceAssetsProofContext(context = process.env) {
+  const identity = trustedContext(context);
+  check(context.GITHUB_EVENT_NAME === 'workflow_dispatch' &&
+    context.GITHUB_WORKFLOW_REF === 'niobium-nz/tallyman/.github/workflows/evidence-assets-proof.yml@refs/heads/main' &&
+    context.GITHUB_JOB === 'evidence-assets-proof' && identity.runAttempt === '1',
+    'evidence_assets_proof_untrusted_context');
+  return identity;
+}
+
+export function initialPauseContext(context = process.env) {
+  const identity = trustedContext(context);
+  check(context.GITHUB_EVENT_NAME === 'workflow_dispatch' &&
+    context.GITHUB_WORKFLOW_REF === 'niobium-nz/tallyman/.github/workflows/initial-pause.yml@refs/heads/main' &&
+    context.GITHUB_JOB === 'initial-pause' && identity.runAttempt === '1',
+    'initial_pause_untrusted_context');
+  return identity;
+}
+
 export function monitoringContext(context = process.env) {
   check(['workflow_dispatch', 'schedule'].includes(context.GITHUB_EVENT_NAME) &&
     (context.GITHUB_EVENT_NAME !== 'schedule' || context.TALLYMAN_RELEASED === 'true') &&
@@ -38,9 +56,11 @@ export function productionInfrastructureContext(context = process.env) {
 export async function verifyProtection({ environment, token, fetcher = fetch, context = process.env, operation }) {
   const identity = operation === 'staging-readiness' ? stagingReadinessContext(context) :
     operation === 'evidence-proof' ? evidenceProofContext(context) :
+    operation === 'evidence-assets-proof' ? evidenceAssetsProofContext(context) :
+    operation === 'initial-pause' ? initialPauseContext(context) :
     operation === 'production-monitoring' ? monitoringContext(context) :
     operation === 'production-infrastructure' ? productionInfrastructureContext(context) : trustedContext(context);
-  const stagingScoped = ['staging-readiness', 'evidence-proof'].includes(operation);
+  const stagingScoped = ['staging-readiness', 'evidence-proof', 'evidence-assets-proof', 'initial-pause'].includes(operation);
   check(operation === undefined || (stagingScoped && environment === 'staging') ||
     (operation === 'production-monitoring' && environment === 'monitoring') ||
     (operation === 'production-infrastructure' && environment === 'production'), 'invalid_protection_operation');
@@ -69,7 +89,10 @@ export async function verifyProtection({ environment, token, fetcher = fetch, co
       Array.isArray(rules) && (rules.length === 0 || branchRule), 'monitoring_environment_policy');
   }
   if (stagingScoped) check(config.deployment_branch_policy.custom_branch_policies === true,
-    operation === 'evidence-proof' ? 'evidence_proof_requires_exact_main_policy' : 'readiness_requires_exact_main_policy');
+    operation === 'initial-pause' ? 'initial_pause_requires_exact_main_policy' :
+      operation === 'evidence-assets-proof' ? 'evidence_assets_proof_requires_exact_main_policy' :
+      operation === 'evidence-proof' ? 'evidence_proof_requires_exact_main_policy' : 'readiness_requires_exact_main_policy');
+  if (operation === 'initial-pause') check(config.deployment_branch_policy.protected_branches === false, 'initial_pause_requires_exact_main_policy');
   if (environment === 'sandbox-integration') check(context.GITHUB_EVENT_NAME === 'workflow_dispatch' &&
     config.deployment_branch_policy.custom_branch_policies === true, 'sandbox_environment_policy');
   if (config.deployment_branch_policy.custom_branch_policies === true) {
@@ -83,6 +106,8 @@ export async function verifyProtection({ environment, token, fetcher = fetch, co
   if (stagingScoped) {
     const main = await get('branches/main');
     check(main.name === 'main' && main.commit?.sha === identity.commit,
+      operation === 'initial-pause' ? 'initial_pause_source_not_current_main' :
+      operation === 'evidence-assets-proof' ? 'evidence_assets_proof_source_not_current_main' :
       operation === 'evidence-proof' ? 'evidence_proof_source_not_current_main' : 'readiness_source_not_current_main');
   }
   if (environment === 'monitoring') {

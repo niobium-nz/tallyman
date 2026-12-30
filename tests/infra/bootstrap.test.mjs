@@ -464,3 +464,76 @@ test('enrollment cannot mutate without immediate exact protected context recheck
   await assert.rejects(f.run('apply',{config,verifyMonitoring:async()=>{throw new Error('source changed');}}),/source changed/);
   assert.equal(f.api.calls.length,0);
 });
+
+// The actual Cloudflare application inventory mirrors the full policies array.
+// Only the existing machine entry's include and its updated timestamp change.
+async function mirroredMonitorFixture(transform = (_, entries) => entries, referenceOnly = false) {
+  const f = await fixture('production');
+  const monitor = { ...machineToken, id:'monitor-synthetic', client_id:'monitor.access.example.test', name:'tallyman-production-monitor' };
+  const pair = { ...machineConfig, monitoringClientId:monitor.client_id };
+  f.api.serviceTokens = [copy(machineToken), monitor];
+  await f.run('apply',{config:machineConfig});
+  f.api.calls=[];
+  const list = f.api.list.bind(f.api);
+  f.api.list=async(path)=>{
+    const result=await list(path);
+    if(!path.endsWith('/access/apps')) return result;
+    return result.map(app=>{
+      const policies=copy(f.api.policies[app.id]);
+      const after=policies.find(p=>p.id===f.state.access.servicePolicyId).include.length===2;
+      const mirror=policies.map(p=>referenceOnly ? {id:p.id,precedence:p.precedence}:
+        {...p,updated_at:p.id===f.state.access.servicePolicyId&&after?'new-fictional-time':'old-fictional-time'});
+      return {...app,policies:transform(after,mirror)};
+    });
+  };
+  return {f,pair,monitor};
+}
+test('actual mirrored policy include and update timestamp admit only exact singleton-to-pair result', async () => {
+  const {f,pair,monitor}=await mirroredMonitorFixture();
+  const checkpoints=f.checkpoints.length;
+  let readiness=0;
+  assert.deepEqual((await f.run('plan',{config:pair})).actions,['reconcile exact-token Service Auth policy']);
+  assert.equal(f.api.calls.length,0);
+  const report=await f.run('apply',{config:pair,ready:async()=>{readiness++;}});
+  assert.deepEqual(report.actions,['reconcile exact-token Service Auth policy']);
+  assert.equal(f.api.calls.length,1);
+  assert.deepEqual(f.api.calls[0].body.include,[{service_token:{token_id:machineToken.id}},{service_token:{token_id:monitor.id}}]);
+  assert.equal(f.checkpoints.length,checkpoints);assert.equal(readiness,1);
+  f.api.calls=[];
+  assert.deepEqual((await f.run('plan',{config:pair})).actions,[]);
+  assert.equal(f.api.calls.length,0);
+});
+test('reference-only unchanged application policy mirror remains compatible', async () => {
+  const {f,pair}=await mirroredMonitorFixture(undefined,true);
+  assert.deepEqual((await f.run('apply',{config:pair})).actions,['reconcile exact-token Service Auth policy']);
+  assert.equal(f.api.calls.length,1);
+});
+test('malformed preflight mirror stops before the sole PUT', async () => {
+  for(const transform of [
+    (_,p)=>[...p,{id:'foreign'}],
+    (_,p)=>[p[0],p[0]],
+    (_,p)=>[p[0],{...p[1],include:[{service_token:{token_id:'foreign'}}]}],
+    (_,p)=>[{...p[0],include:[{email:{email:'other@example.test'}}]},p[1]],
+    (_,p)=>[{id:p[0].id,precedence:1,extra:'not-a-reference'},p[1]],
+    (_,p)=>[p[0],{id:p[1].id,precedence:2,extra:'not-a-reference'}],
+  ]){
+    const {f,pair}=await mirroredMonitorFixture(transform);
+    await assert.rejects(f.run('apply',{config:pair,ready:async()=>assert.fail('unexpected readiness')}),{code:'access_conflict'});
+    assert.equal(f.api.calls.length,0);
+  }
+});
+test('mirrored owner/foreign policy, non-include machine drift or changed shape after PUT refuses without replay', async () => {
+  for(const transform of [
+    (after,p)=>after?[{...p[0],include:[{email:{email:'changed@example.test'}}]},p[1]]:p,
+    (after,p)=>after?[p[0],{...p[1],session_duration:'1h'}]:p,
+    (after,p)=>after?[p[0],{...p[1],include:[{service_token:{token_id:machineToken.id}},{service_token:{token_id:'foreign'}}]}]:p,
+    (after,p)=>after?[p[0],p[1],{id:'foreign'}]:p,
+    (after,p)=>after?p.map(v=>({id:v.id,precedence:v.precedence})):p,
+    (after,p)=>after?p.slice().reverse():p,
+  ]){
+    const {f,pair}=await mirroredMonitorFixture(transform);
+    const checkpoints=f.checkpoints.length;
+    await assert.rejects(f.run('apply',{config:pair,ready:async()=>assert.fail('unexpected readiness')}),{code:'readback_failed'});
+    assert.equal(f.api.calls.length,1);assert.equal(f.checkpoints.length,checkpoints);
+  }
+});

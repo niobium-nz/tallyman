@@ -223,3 +223,17 @@ test('same store permits only one in-flight operation', async () => {
   release(); await first;
   assert.equal(f.puts().length, 1);
 });
+
+test('independently pinned repository identity is required before write and conflicting restore', async () => {
+  const f = fixture();
+  const pinned = { repositoryId:f.repo.id, ownerId:f.repo.owner.id };
+  const store = createEvidenceStore({token,fetcher:f.fetcher,expectedIdentity:pinned});
+  const receipt = await store.put(SCOPE,NAME,BYTES);
+  f.repo.id++;
+  await assert.rejects(createEvidenceStore({token,fetcher:f.fetcher,expectedIdentity:pinned}).get(SCOPE,NAME,{...receipt,repositoryId:f.repo.id}),
+    {code:'evidence_repository_changed'});
+  assert.equal(f.puts().length,1);
+  await assert.rejects(createEvidenceStore({token,fetcher:f.fetcher,expectedIdentity:pinned}).put(SCOPE,NAME,BYTES),
+    {code:'evidence_repository_changed'});
+  assert.equal(f.puts().length,1);
+});

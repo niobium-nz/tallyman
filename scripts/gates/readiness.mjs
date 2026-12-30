@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { CloudflareAPI } from '../infra/cloudflare.mjs';
 import { loadManifests } from '../release/artifact.mjs';
 import { deploymentCredentials, inspectDeployment } from '../release/deploy.mjs';
-import { verifyProtection, stagingReadinessContext } from '../release/protection.mjs';
+import { verifyProtection, stagingReadinessContext, initialPauseContext } from '../release/protection.mjs';
 import { isMain } from '../release/common.mjs';
 import { inspectFixtureQueue } from './queue-control.mjs';
 import { expectedSchema } from './restore-artifact.mjs';
@@ -100,11 +100,11 @@ function releaseRecord(rows, version, commit) {
     naturalId(r.runId) && naturalId(r.runAttempt) && sha(r.artifactDigest) &&
     !Object.hasOwn(r,'restoration') && ['empty','grid','selectors'].includes(r.smokeCoverage) &&
     rows[0].id===`release-${r.runId}-${r.runAttempt}-staging`, 'release_record');
-  return { runId:r.runId, runAttempt:r.runAttempt, commit:r.commit, smokeCoverage:r.smokeCoverage,
+  return { runId:r.runId, runAttempt:r.runAttempt, commit:r.commit, artifactDigest:r.artifactDigest, smokeCoverage:r.smokeCoverage,
     // Private comparison only: final readback must detect any journal drift.
     recordDigest:createHash('sha256').update(rows[0].details_json).digest('hex') };
 }
-async function verifyReleaseMetadata(record, token, fetcher) {
+async function verifyReleaseMetadata(record, token, fetcher, initialPause = false) {
   const get = async path => {
     const response=await fetcher(`https://api.github.com/repos/${repository}/${path}`, {
       method:'GET', redirect:'error', signal:AbortSignal.timeout(15000),
@@ -121,11 +121,26 @@ async function verifyReleaseMetadata(record, token, fetcher) {
     run.status==='completed' && run.conclusion==='success' && run.head_branch==='main' &&
     run.head_sha===record.commit && ['push','workflow_dispatch'].includes(run.event) &&
     run.repository?.full_name===repository && run.head_repository?.full_name===repository,'release_artifacts');
+  if (initialPause) {
+    const jobs = await get(`actions/runs/${record.runId}/attempts/${record.runAttempt}/jobs?per_page=100`);
+    check(jobs.total_count === 3 && Array.isArray(jobs.jobs) && jobs.jobs.length === 3 &&
+      ['build','staging','production'].every(name => jobs.jobs.filter(job => job.name === name &&
+        integer(job.id) && job.id>0 && matchesId(job.run_id,record.runId) && job.head_sha===record.commit &&
+        (job.run_attempt===undefined || matchesId(job.run_attempt,record.runAttempt)) &&
+        job.status === 'completed' && job.conclusion === 'success').length === 1), 'release_artifacts');
+    check(new Set(jobs.jobs.map(job=>job.id)).size===3,'release_artifacts');
+  }
   // Only metadata. Exact sealed artifact/receipt bytes are not downloaded or
   // claimed as evidence by this readiness path.
   const list=await get(`actions/runs/${record.runId}/artifacts?per_page=100`);
   check(integer(list.total_count) && list.total_count>0 && list.total_count<=100 &&
     Array.isArray(list.artifacts) && list.artifacts.length===list.total_count,'release_artifacts');
+  if(initialPause) check(list.total_count===3 && new Set(list.artifacts.map(item=>item.id)).size===3 &&
+    integer(run.repository?.id) && run.repository.id>0 && run.head_repository?.id===run.repository.id &&
+    list.artifacts.every(item=>matchesId(item.workflow_run?.id,record.runId) &&
+      item.workflow_run.head_branch==='main' && item.workflow_run.head_sha===record.commit &&
+      item.workflow_run.repository_id===run.repository.id && item.workflow_run.head_repository_id===run.repository.id),
+    'release_artifacts');
   for(const kind of ['release','staging','production']) {
     const name=`tallyman-${kind}-${record.commit}-${record.runAttempt}`;
     const matches=list.artifacts.filter(item=>item.name===name);
@@ -147,11 +162,12 @@ function summarizeUsage(observation) {
 }
 
 /** Synthetic adapter injection for tests only; CLI accepts no arguments except readiness. */
-export async function readiness({ env=process.env, api, ghFetch=fetch, statusFetch=fetch, analyticsFetch=fetch,
-  now=()=>Math.floor(Date.now()/1000), load=()=>loadManifests(join(root,'infra/environments'),'staging') }={}) {
+async function observeReadiness({ env=process.env, api, ghFetch=fetch, statusFetch=fetch, analyticsFetch=fetch,
+  now=()=>Math.floor(Date.now()/1000), load=()=>loadManifests(join(root,'infra/environments'),'staging') }={}, initialPause = false) {
+  const operation=initialPause?'initial-pause':'staging-readiness';
   const identity=await phase('source',async()=>{
-    const id=stagingReadinessContext(env);
-    await verifyProtection({environment:'staging',token:env.GH_TOKEN,fetcher:ghFetch,context:env,operation:'staging-readiness'});
+    const id=initialPause?initialPauseContext(env):stagingReadinessContext(env);
+    await verifyProtection({environment:'staging',token:env.GH_TOKEN,fetcher:ghFetch,context:env,operation});
     return id;
   });
   const {state,peer,accountId,token,ownerEmail,clientId,clientSecret}=await phase('configuration',async()=>{
@@ -182,6 +198,7 @@ export async function readiness({ env=process.env, api, ghFetch=fetch, statusFet
   };
   const version=await phase('deployment',inspect);
   const queue=await phase('queue_inventory',()=>inspectFixtureQueue({api:reads,accountId,state,allowUnknownPause:true}));
+  if(initialPause) check(queue.currentPaused===null,'queue_inventory');
   const inventory=await phase('database_inventory',async()=>{
     const expected=await schemaInventory();
     const objects=normalizeInventory(await fixedRead(connection,accountId,state,'schema'));
@@ -190,12 +207,14 @@ export async function readiness({ env=process.env, api, ghFetch=fetch, statusFet
     return { migrationCount:expected.paths.length,indexCount:objects.filter(row=>row.type==='index').length };
   });
   const controls=await phase('database_controls',async()=>validateControls(await fixedRead(connection,accountId,state,'controls')));
+  if(initialPause) check(controls.unknownJobs===0 && controls.unreviewedRecoveryJobs===0,'database_controls');
   const record=await phase('release_record',async()=>releaseRecord(await fixedRead(connection,accountId,state,'release',[version]),version,identity.commit));
-  await phase('release_artifacts',()=>verifyReleaseMetadata(record,env.GH_TOKEN,ghFetch));
+  await phase('release_artifacts',()=>verifyReleaseMetadata(record,env.GH_TOKEN,ghFetch,initialPause));
   const health=await phase('authenticated_status',()=>checkHealth({
     TALLYMAN_ENVIRONMENT:'staging', ACCESS_SERVICE_TOKEN_ID:clientId, ACCESS_SERVICE_TOKEN_SECRET:clientSecret,
   },statusFetch,now()*1000,{commit:identity.commit,schemaVersion:String(inventory.migrationCount)}));
-  const observation=await phase('usage',()=>captureUsage({
+  if(initialPause) check(health.ok===true && health.alerts.length===0,'authenticated_status');
+  const observation=initialPause?null:await phase('usage',()=>captureUsage({
     api:reads,accountId,manifest:state,peer,now,queueAnalytics:{token,fetcher:analyticsFetch},
   }));
   await phase('final_readback',async()=>{
@@ -204,8 +223,12 @@ export async function readiness({ env=process.env, api, ghFetch=fetch, statusFet
     check(same(finalQueue,queue),'final_readback');
     check(same(validateControls(await fixedRead(connection,accountId,state,'controls')),controls),'final_readback');
     check(same(releaseRecord(await fixedRead(connection,accountId,state,'release',[version]),version,identity.commit),record),'final_readback');
-    await verifyProtection({environment:'staging',token:env.GH_TOKEN,fetcher:ghFetch,context:env,operation:'staging-readiness'});
+    await verifyProtection({environment:'staging',token:env.GH_TOKEN,fetcher:ghFetch,context:env,operation});
   });
+  if(initialPause) return {
+    source:{ commit:record.commit,runId:record.runId,runAttempt:record.runAttempt,artifactDigest:record.artifactDigest,versionId:version },
+    recordDigest:record.recordDigest, state, peer, accountId, queue:queue.stableConfig, controls,
+  };
   return {
     ok:true, operation:'staging_readiness', activationReady:false, source:'current_main_verified',
     deployment:'paused_original_release', releaseArtifacts:'metadata_available_not_downloaded',
@@ -215,6 +238,10 @@ export async function readiness({ env=process.env, api, ghFetch=fetch, statusFet
     usage:summarizeUsage(observation), durableEvidence:'not_created', deployedAcceptance:'not_evaluated',
   };
 }
+// The public readiness entrypoint never returns private source or Queue fields.
+export async function readiness(options) { return observeReadiness(options, false); }
+// In-process protected initial-pause runner only; separate strict workflow context.
+export async function initialPauseReadiness(options) { return observeReadiness(options, true); }
 export async function main(argv=process.argv.slice(2),env=process.env) {
   check(argv.length===1 && argv[0]==='readiness','source');
   return readiness({env});
