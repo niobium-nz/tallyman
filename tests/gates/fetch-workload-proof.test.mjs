@@ -76,3 +76,69 @@ test('unassociated native series errors suppress candidate attribution while pre
  const r=fixture();r.pages[0].result.events.series=[{data:[{sampleInterval:1,interval:1,count:100,errors:1}]}];
  const v=derive(r);assert.equal(v.summary.reportedModuleFirstEvents,1);assert.equal(v.summary.reportedJwks200Observations,1);assert.equal(v.summary.correlatedJwks200Observations,0);assert.equal(v.summary.moduleFirstJwksCandidates,0);assert.equal(v.summary.seriesErrorReported,true);assert.equal(v.coverage,'incomplete_observation');assert.equal(v.invocations.length,100);
 });
+
+const omitted=['gridSize','gridPoints','gridMeasured','historyRows'];
+function nativeStructured(e,value){
+ e.$metadata.type='cf-worker';e.source={...value};for(const k of omitted)delete e.source[k];
+}
+test('observed structured native cf-worker custom shape joins all exact request IDs and restores only four route-inapplicable nulls',()=>{
+ const r=fixture(),variants=[
+  payload({firstHandledEvent:true,remoteJwks:'response_200_observed',route:'status',d1RowsRead:97}),
+  payload({route:'businesses',d1RowsRead:4}),
+  payload({route:'api_other',responseStatus:404,d1Statements:0,d1RowsRead:0}),
+  payload({route:'asset',assetBindingCompleted:true,assetCache:'unknown',d1Statements:0,d1RowsRead:0})
+ ];
+ for(let i=0;i<100;i++){const v=variants[i%variants.length];nativeStructured(all(r)[2*i+1],v);all(r)[2*i].$workers.event.response.status=v.responseStatus;}
+ all(r)[0].$workers.cpuTimeMs=11;
+ const b=bytes(r),v=derive(r);assert.equal(v.invocations.length,100);
+ assert.equal(v.summary.missingWorkload,0);assert.equal(v.summary.failedInvocations,25);assert.equal(v.summary.reportedJwks200Observations,25);
+ assert.equal(v.summary.moduleFirstJwksCandidates,25);assert.equal(v.coverage,'incomplete_observation');assert.equal(v.gateAcceptance,'not_evaluated');
+ const row=v.invocations.find(x=>x.id===sha256('fictional-request-0'));assert.equal(row.cpuMs,11);assert.equal(row.observation.d1RowsRead,97);assert.equal(row.observation.remoteJwks,'response_200_observed');assert.equal(row.platformCold,'not_evaluated');
+ for(const x of v.invocations)for(const k of omitted)assert.equal(x.observation[k],null);
+ assert.ok(all(r).filter(e=>e.$metadata.type==='cf-worker').every(e=>omitted.every(k=>!Object.hasOwn(e.source,k))));
+ assert.equal(v.rawProofSha256,sha256(b));assert.equal(verifyFetchWorkload(b,v,{rawProofSha256:sha256(b),now:NOW}),true);
+});
+test('native classifier supports complete explicit producer records but never infers omitted grid/history/keywords or D1 values',()=>{
+ const full=fixture('fetch_max_grid');
+ for(let i=0;i<100;i++){
+  const e=all(full)[i*2+1];e.$metadata.type='cf-worker';e.source=payload(i%2?{route:'history',historyRows:50,d1Statements:2}:{route:'grid',gridSize:9,gridPoints:81,gridMeasured:0,d1Statements:3});
+ }
+ const v=derive(full);assert.equal(v.summary.grid9x9Candidates,50);assert.equal(v.summary.boundedHistoryCandidates,50);
+ for(const route of ['grid','history','keywords']){
+  const r=fixture();nativeStructured(log(r),payload({route}));assert.throws(()=>derive(r));
+ }
+ for(const change of [
+  e=>e.source.gridSize=null, // partial all-four omission
+  e=>e.source.historyRows=0,
+  e=>delete e.source.d1RowsRead,
+  e=>delete e.source.d1RowsWritten,
+  e=>delete e.source.d1Statements,
+  e=>delete e.source.remoteJwks,
+  e=>e.source.extra='fictional',
+  e=>e.source.route='unknown',
+  e=>e.source=JSON.stringify(e.source),
+  e=>e.source={message:JSON.stringify(e.source)},
+  e=>e.$metadata.type='cf-worker-log',
+  e=>e.$metadata.type='other',
+  e=>e.$metadata.requestId='orphan',
+  e=>e.$workers.requestId='different',
+  e=>e.$workers.eventType='scheduled',
+  e=>e.$workers.scriptVersion.id='other-version',
+  e=>e.$workers.truncated=true
+ ]){
+  const r=fixture();nativeStructured(log(r),payload());change(log(r));assert.throws(()=>derive(r));
+ }
+});
+test('actual custom type keeps duplicate, error, incomplete count and timestamp refusals or diagnostics unchanged',()=>{
+ const r=fixture();nativeStructured(log(r),payload({firstHandledEvent:true,remoteJwks:'response_200_observed'}));log(r).$metadata.error='fictional-secret';
+ const v=derive(r);assert.equal(v.summary.failedInvocations,1);assert.equal(v.summary.reportedJwks200Observations,1);assert.equal(v.summary.correlatedJwks200Observations,0);assert.equal(v.summary.moduleFirstJwksCandidates,0);
+ assert.ok(!JSON.stringify(v).includes('fictional-secret'));
+ for(const change of [
+  x=>{const e=structuredClone(log(x));e.$metadata.id='duplicate-native';append(x,e);},
+  x=>{const e=structuredClone(log(x));e.$metadata.id='mixed-duplicate';e.$metadata.type='cf-worker-log';e.source=payload();append(x,e);},
+  x=>x.pages[0].result.events.count++,
+  x=>log(x).timestamp=x.scenario.to+1,
+  x=>log(x).$metadata.id=inv(x).$metadata.id,
+  x=>x.pages[0].result.statistics={abr_level:2}
+ ]){const q=fixture();nativeStructured(log(q),payload());change(q);assert.throws(()=>derive(q));}
+});

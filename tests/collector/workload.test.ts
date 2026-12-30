@@ -30,7 +30,7 @@ async function setup(points = 27) {
 }
 const controller = (cron = CRON) => ({ cron } as ScheduledController);
 const logs = () => vi.spyOn(console, 'log').mockImplementation(() => {});
-const event = (log: ReturnType<typeof logs>, index: number): ScheduledWorkloadEvent => JSON.parse(String(log.mock.calls[index]![0])) as ScheduledWorkloadEvent;
+const event = (log: ReturnType<typeof logs>, index: number): ScheduledWorkloadEvent => log.mock.calls.map(call=>JSON.parse(String(call[0]))).filter(v=>v.event==='tallyman_scheduled_workload')[index] as ScheduledWorkloadEvent;
 function staging(env: Env): Env {
   return { ...env, ENVIRONMENT: 'staging', LOCAL_IDENTITY: 'false', ACCESS_ISSUER: 'https://private.cloudflareaccess.com',
     ACCESS_AUDIENCE: 'private-audience', STAGING_BENCHMARK_UNTIL: String(NOW + 600) };
@@ -156,4 +156,34 @@ it('reports actual 25-job and 25-summary operation batches, then honest idle, fr
   ]);
   expect(event(log, 2)).toMatchObject({ status: 'idle', completed: true });
   expect(db.sqlite.prepare('SELECT SUM(reserved_microusd) AS n FROM scans').get()!.n).toBe(125000);
+});
+
+it('staging scheduled Queue API observation reports resolved and ambiguous sends without changing publication journal or handler result', async () => {
+  const wall = vi.spyOn(Date,'now').mockReturnValue(NOW*1000), f=await setup(2), log=logs();
+  await worker.scheduled(controller(),staging(f.env));
+  let rows=log.mock.calls.map(c=>JSON.parse(String(c[0])));
+  expect(rows).toHaveLength(2);expect(rows[0]).toMatchObject({event:'tallyman_scheduled_workload',counts:{...emptyWorkloadCounts(),publishedJobs:2}});
+  expect(rows[1]).toMatchObject({event:'tallyman_queue_api_observation',schemaVersion:1,handler:'scheduled',handlerResult:'returned',receivedMessages:null,
+    sendBatchAttempted:1,sendBatchResolved:1,sendBatchAmbiguous:0,sendMessagesAttempted:2,sendMessagesResolved:2,sendMessagesAmbiguous:0,
+    ackAttempted:0,retryAttempted:0,remoteReceipt:'not_observed',nativeOutcome:'not_evaluated',billableOperations:'not_evaluated',accountCoverage:'not_evaluated'});
+  expect(f.env.JOBS.sendBatch).toHaveBeenCalledTimes(1);
+  expect(f.db.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE event_type='queue_publication' AND json_extract(details_json,'$.status')='published'").get()!.n).toBe(2);
+  const failed=await setup(2);log.mockClear();wall.mockReturnValue(NOW*1000);
+  const problem=new Error('fictional secret error');vi.mocked(failed.env.JOBS.sendBatch).mockRejectedValueOnce(problem);
+  await expect(worker.scheduled(controller(),staging(failed.env))).rejects.toBe(problem);
+  rows=log.mock.calls.map(c=>JSON.parse(String(c[0])));expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({event:'tallyman_queue_api_observation',handlerResult:'threw',sendBatchAttempted:1,sendBatchResolved:0,sendBatchAmbiguous:1,sendMessagesAttempted:2,sendMessagesResolved:0,sendMessagesAmbiguous:2});
+  expect(failed.env.JOBS.sendBatch).toHaveBeenCalledTimes(1);
+  expect(failed.db.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE event_type='queue_publication' AND json_extract(details_json,'$.status')='intent'").get()!.n).toBe(2);
+  expect(JSON.stringify(rows)).not.toContain('fictional secret error');
+});
+
+it('staging scheduled resolved send before expiry retains returned API observation but workload remains incomplete', async () => {
+  const wall=vi.spyOn(Date,'now').mockReturnValue(NOW*1000),f=await setup(2),log=logs();
+  vi.mocked(f.env.JOBS.sendBatch).mockImplementation(async()=>{wall.mockReturnValue((NOW+600)*1000);return {metadata:{metrics:{backlogCount:2,backlogBytes:0}}};});
+  await worker.scheduled(controller(),staging(f.env));
+  const rows=log.mock.calls.map(c=>JSON.parse(String(c[0])));
+  expect(rows[0]).toMatchObject({event:'tallyman_scheduled_workload',status:'benchmark_expired',completed:false,counts:{...emptyWorkloadCounts(),publishedJobs:2}});
+  expect(rows[1]).toMatchObject({event:'tallyman_queue_api_observation',handlerResult:'returned',sendBatchResolved:1,sendMessagesResolved:2});
+  expect(f.db.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE event_type='queue_publication' AND json_extract(details_json,'$.status')='intent'").get()!.n).toBe(2);
 });

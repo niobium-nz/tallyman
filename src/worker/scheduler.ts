@@ -1,5 +1,7 @@
 import { TallymanRepository } from '../db/repository';
 import { dispatchPending } from './dispatcher';
+import type { QueueApiObservation } from './queue-api-observation';
+import { observesFetch } from './fetch-workload';
 import { recoveryLocked, stagingBenchmarkExpired, validateEnvironment, type Env } from './env';
 import { maintainCollector } from './maintenance';
 import { runOperations } from './operations';
@@ -71,7 +73,7 @@ export function nextWeeklySlot(after: number): { slot: string; dueAt: number } {
   return { slot: date.toISOString().slice(0, 10), dueAt };
 }
 
-export interface ScheduledOptions { now?: number; repository?: TallymanRepository; workload?: ScheduledWorkloadCounts }
+export interface ScheduledOptions { now?: number; repository?: TallymanRepository; workload?: ScheduledWorkloadCounts; queueObservation?: QueueApiObservation }
 export interface ScheduledResult { admission: string; published: number }
 
 /** A scheduled event never backfills old weeks or performs provider network calls. */
@@ -145,5 +147,5 @@ async function runScheduledActive(env: Env, options: ScheduledOptions, beforeOpe
   if (recovery?.active !== 0) return { admission: 'recovery_locked', published: 0 };
   return { admission, published: await dispatchPending(repository, env, now, beforeOperation, count => {
     if (options.workload) addCompletedWork(options.workload, 'publishedJobs', count);
-  }) };
+  }, observesFetch(env) ? options.queueObservation : undefined) };
 }

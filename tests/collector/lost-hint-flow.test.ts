@@ -69,8 +69,9 @@ it('republishes a discarded hint after one hour with 100 actual fixture outcomes
     const count = logged.length;
     await worker.queue({ messages: [message] } as unknown as MessageBatch<JobMessage>, env);
     expect(message.ack).toHaveBeenCalledOnce(); expect(message.retry).not.toHaveBeenCalled();
-    expect(logged).toHaveLength(count + 1);
-    return logged.at(-1)!;
+    expect(logged).toHaveLength(count + 2);
+    expect(logged.at(-1)).toMatchObject({event:'tallyman_queue_api_observation',handler:'queue',handlerResult:'returned',receivedMessages:1,ackAttempted:1,ackReturned:1,retryAttempted:0});
+    return logged.at(-2)!;
   };
   expect(await deliver(original)).toMatchObject({ kind: 'loss_probe_ack', providerCalls: 0, outcomeSaved: false });
   expect(await repository.getJob(original.jobId)).toMatchObject({ state: 'pending', paid_attempts: 0, claim_token: null, started_at: null });
@@ -92,7 +93,8 @@ it('republishes a discarded hint after one hour with 100 actual fixture outcomes
     outcomeSaved: true, resultState: 'unknown', errorCode: 'response_too_large' });
   expect(await deliver(original)).toMatchObject({ kind: 'suppressed_original_ack', providerCalls: 0 });
   expect(await deliver(repaired)).toMatchObject({ kind: 'terminal_ack', providerCalls: 0 });
-  expect(logged).toHaveLength(105);
+  expect(logged.filter(event=>event.event==='tallyman_queue_workload')).toHaveLength(105);
+  expect(logged.filter(event=>event.event==='tallyman_queue_api_observation')).toHaveLength(105);
   const full = logged.filter(event => event.kind === 'provider_result');
   expect(full).toHaveLength(100); expect(new Set(full.map(event => event.jobId)).size).toBe(100);
   expect(db.sqlite.prepare("SELECT COUNT(*) AS count FROM jobs WHERE paid_attempts=1 AND state='unknown' AND error_code='response_too_large'").get()!.count).toBe(100);
