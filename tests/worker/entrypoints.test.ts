@@ -28,3 +28,22 @@ describe('foundation Worker', () => {
     expect(response.headers.get('Content-Type')).toContain('application/json');
   });
 });
+
+
+it('records a fictional staging intended tick while preserving a stopped collector result', async () => {
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  try {
+    const stage = { ...env, ENVIRONMENT: 'staging', LOCAL_IDENTITY: 'false',
+      ACCESS_ISSUER: 'https://fictional.cloudflareaccess.com', ACCESS_AUDIENCE: 'fixture',
+      RECOVERY_LOCK: 'fictional-held', SCANS_ENABLED: 'false' } as Env;
+    const scheduledTime = 1_800_000_000_000;
+    await worker.scheduled({ cron: '*/15 * * * *', scheduledTime } as ScheduledController, stage);
+    const rows = log.mock.calls.map(args => JSON.parse(String(args[0])));
+    expect(rows.filter(r => r.event === 'tallyman_scheduled_tick')).toEqual([
+      { event: 'tallyman_scheduled_tick', schemaVersion: 1, cron: 'quarter_hour', scheduledTimeMs: scheduledTime },
+    ]);
+    expect(rows.find(r => r.event === 'tallyman_scheduled_workload')).toMatchObject({
+      status: 'recovery_locked', completed: false,
+    });
+  } finally { log.mockRestore(); }
+});

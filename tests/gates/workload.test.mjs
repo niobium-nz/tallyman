@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { deriveScheduledWorkload, verifyScheduledWorkload } from '../../scripts/gates/workload.mjs';
+import { deriveScheduledTickWitness } from '../../scripts/gates/scheduled-tick-witness.mjs';
 import { normalizeInvocations } from '../../scripts/gates/collect.mjs';
 import { sha256 } from '../../scripts/gates/evaluate.mjs';
 import { NOW } from './fixtures.mjs';
@@ -216,4 +217,74 @@ test('verification re-derives exact receipts, raw hash associations, normalized 
   assert.throws(() => deriveScheduledWorkload(raw, { now: NOW }), error => error.code === 'invalid_workload_raw_hash');
   const nonscheduled = capture(); nonscheduled.scenario.id = 'queue_near_limit';
   assert.throws(() => derive(nonscheduled), error => error.code === 'scheduled_workload_scenario_required');
+});
+
+
+const FIRST_TICK = Math.floor((NOW - 100 * 900_000) / 900_000) * 900_000;
+function tickCapture(id='scheduled_dispatch_25') {
+  const raw = capture(id);
+  raw.scenario.from = FIRST_TICK;
+  raw.scenario.to = FIRST_TICK + 100 * 900_000 - 1;
+  // Invented delivery times need not equal the intended instant.
+  const original = [...events(raw)];
+  for (let i = 0; i < 100; i++) {
+    const scheduledTimeMs = FIRST_TICK + i * 900_000;
+    const [event, workload] = original.slice(i * 2, i * 2 + 2);
+    event.timestamp = scheduledTimeMs + 10; workload.timestamp = scheduledTimeMs + 30;
+    const marker = structuredClone(workload);
+    marker.timestamp = scheduledTimeMs + 20;
+    marker.$metadata.id = 'synthetic-tick-'+i;
+    const value = { event:'tallyman_scheduled_tick', schemaVersion:1, cron:'quarter_hour', scheduledTimeMs };
+    marker.source = i % 2 ? JSON.stringify(value) : value;
+    append(raw, marker);
+  }
+  return raw;
+}
+const tickReceipt = (raw, overrides = {}) => deriveScheduledTickWitness({
+  rawBytes: Buffer.from(JSON.stringify(raw, null, 2)+'\n'), rawProofSha256: hash(raw), firstScheduledTimeMs: FIRST_TICK, now: NOW,
+  ...overrides,
+});
+const markers = raw => events(raw).filter(event=>event.$metadata.id.startsWith('synthetic-tick-'));
+test('associates 100 fictional tick markers by exact invocation identity; conveys no actual timing or authority', () => {
+  for (const id of ['scheduled_dispatch_25','scheduled_repair_25']) {
+    const raw = tickCapture(id), v=tickReceipt(raw);
+    assert.equal(v.observations.length,100);
+    assert.equal(v.firstScheduledTimeMs,FIRST_TICK); assert.equal(v.lastScheduledTimeMs,FIRST_TICK+99*900_000);
+    assert.deepEqual(v.observations[9],{id:sha256('synthetic-request-9'),scheduledTimeMs:FIRST_TICK+9*900_000,markerEventSha256:sha256('synthetic-tick-9')});
+    assert.equal(v.gateAcceptance,'not_evaluated'); assert.equal(v.actualWindow,'not_evaluated'); assert.equal(v.effectAuthority,false);
+    assert.equal(JSON.stringify(v).includes('synthetic-request-'),false);
+    // Existing tracked workload result remains valid without treating the separate markers as completion.
+    assert.equal(derive(raw).workload.maximumInvocations,1);
+  }
+});
+test('refuses missing, duplicate, shifted, foreign or malformed tick association without substituting the intended time for observation', () => {
+  const raw=tickCapture();
+  assert.throws(()=>tickReceipt(raw,{rawProofSha256:'a'.repeat(64)}));
+  assert.throws(()=>tickReceipt(raw,{firstScheduledTimeMs:FIRST_TICK+900_000}));
+  assert.throws(()=>tickReceipt(tickCapture('scheduled_operations')));
+  const missing=structuredClone(raw);
+  missing.pages[0].result.events.events=events(missing).filter(e=>e.$metadata.id!=='synthetic-tick-0');
+  missing.pages[0].result.events.count--;
+  assert.throws(()=>tickReceipt(missing));
+  for(const mutate of [
+    m=>{m[1].source=JSON.stringify({...JSON.parse(m[1].source),scheduledTimeMs:FIRST_TICK});},
+    m=>{m[0].$metadata.requestId='foreign-request';},
+    m=>{m[0].source={...m[0].source,scheduledTimeMs:FIRST_TICK+1};},
+    m=>{m[0].source={...m[0].source,actualStart:'invented'};},
+    m=>{m[0].source={...m[0].source,cron:'other'};},
+  ]) {
+    const invalid=structuredClone(raw); mutate(markers(invalid)); assert.throws(()=>tickReceipt(invalid));
+  }
+  const duplicate=structuredClone(raw), extra=structuredClone(markers(duplicate)[0]);
+  extra.$metadata.id='extra-marker'; append(duplicate,extra); assert.throws(()=>tickReceipt(duplicate));
+});
+
+test('a correlated intended tick does not hide or pass a high-CPU sample', () => {
+  const raw=tickCapture();
+  invocation(raw).$workers.cpuTimeMs=16;
+  const receipt=tickReceipt(raw);
+  assert.equal(receipt.observations.length,100);
+  assert.equal(receipt.rawProofSha256,hash(raw));
+  assert.equal(receipt.gateAcceptance,'not_evaluated');
+  assert.equal(normalizeInvocations(events(raw),raw.scenario).filter(s=>s.cpuMs===16).length,1);
 });

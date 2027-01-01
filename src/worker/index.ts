@@ -5,6 +5,7 @@ import { apiError, privateResponse } from './http';
 import { runCron } from './scheduler';
 import { consumeBatch } from './consumer';
 import { queueApiObservation } from './queue-api-observation';
+import { observeScheduledTick } from './scheduled-tick';
 import { categorize, FetchObservation, markHandledEvent, observesFetch } from './fetch-workload';
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -32,6 +33,7 @@ export default {
   },
   async scheduled(event, env): Promise<void> {
     markHandledEvent(env);
+    observeScheduledTick(env, event);
     const observation = queueApiObservation(env, 'scheduled');
     let returned = false;
     try {
