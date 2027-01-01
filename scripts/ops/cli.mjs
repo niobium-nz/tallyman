@@ -1,5 +1,5 @@
-import { readFile, writeFile, mkdir, stat, realpath } from 'node:fs/promises';
-import { dirname, resolve, sep } from 'node:path';
+import { readFile, writeFile, mkdir, stat, realpath, open } from 'node:fs/promises';
+import { basename, dirname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CloudflareAPI } from '../infra/cloudflare.mjs';
 import { validateManifest } from '../infra/reconcile.mjs';
@@ -40,6 +40,48 @@ async function savePrivate(value, content) {
   await privatePath(await realpath(dirname(path)));
   await writeFile(path, `${JSON.stringify(content, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
 }
+// Resolve existing ancestors before creating missing private directories.
+async function checkpointDirectory(value) {
+  try { return await privatePath(await realpath(value)); }
+  catch (error) {
+    const parent = dirname(value);
+    if (error.code !== 'ENOENT' || parent === value) throw error;
+    const directory = await privatePath(resolve(await checkpointDirectory(parent), basename(value)));
+    try { await mkdir(directory, { mode: 0o700 }); } catch (mkdirError) {
+      if (mkdirError.code !== 'EEXIST') throw mkdirError;
+    }
+    return privatePath(await realpath(directory));
+  }
+}
+
+/** Reserve the exact private checkpoint file before initiating any recovery
+ * effects. A failure after reservation retains the file, including an
+ * incomplete/empty one; the incident must be inspected, never auto-replayed. */
+export async function prepareRecoveryCheckpoint(operator, filename) {
+  const requested = await privatePath(filename);
+  const parent = await checkpointDirectory(dirname(requested));
+  const path = await privatePath(resolve(parent, basename(requested)));
+  const file = await open(path, 'wx', 0o600);
+  try {
+    const created = await file.stat();
+    if (!created.isFile() || created.size !== 0 || (created.mode & 0o077) !== 0)
+      throw new OperationError('private_checkpoint_unavailable');
+    const verifyReservedFile = async () => {
+      const currentPath = await privatePath(await realpath(path));
+      const current = await stat(currentPath);
+      if (currentPath !== path || !current.isFile() || current.dev !== created.dev || current.ino !== created.ino ||
+          current.size !== 0 || (current.mode & 0o077) !== 0)
+        throw new OperationError('private_checkpoint_changed');
+    };
+    await file.sync();
+    await verifyReservedFile();
+    const checkpoint = await operator.prepareRecovery();
+    await verifyReservedFile();
+    await file.writeFile(`${JSON.stringify(checkpoint, null, 2)}\n`);
+    await file.sync();
+    return checkpoint;
+  } finally { await file.close(); }
+}
 export async function main(argv = process.argv.slice(2), env = process.env) {
   const { command, options } = parse(argv);
   if (!env.CLOUDFLARE_API_TOKEN || !/^[a-f0-9]{32}$/i.test(env.CLOUDFLARE_ACCOUNT_ID ?? '')) throw new OperationError('missing_protected_credentials');
@@ -63,8 +105,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   } else if (command === 'resume') {
     await operator.resume({ phase: options.phase, approvalId: options['approval-id'], acknowledgeAlerts: options['acknowledge-alerts'] }); result = { resumed: true };
   } else if (command === 'recovery-prepare') {
-    await privatePath(options.checkpoint); // Validate destination before changing controls.
-    const checkpoint = await operator.prepareRecovery(); await savePrivate(options.checkpoint, checkpoint);
+    await prepareRecoveryCheckpoint(operator, options.checkpoint);
     result = { collectionPaused: true, privateCheckpointWritten: true, requiresDurableCopy: true };
   } else {
     const checkpoint = await loadPrivate(options.checkpoint); validateCheckpoint(checkpoint, manifest);
