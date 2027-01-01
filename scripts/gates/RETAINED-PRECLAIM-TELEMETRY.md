@@ -309,6 +309,35 @@ remain unresolved; no actual configuration, quiet, ingestion or authority
 is inferred. No new capture, query, storage, access, controller or effect
 path is implemented or authorized.
 
+### Six prospective quiescence candidate links (source only)
+
+The pure `verifyPreclaimQuiescenceCandidateLinks` closes a separate
+candidate consistency gap: the existing quiescence record contract
+names the external digest fields but its shape/link validation does not
+derive those individual candidate bytes. Given the genuine completed
+unclaimed fictional coordinator and exact canonical supplied quiescence
+candidate bytes/SHA-256, this helper checks the existing closed record
+shape, exact derived binding, marker digest and proposed before/final
+reference times. It independently hashes the six known candidate
+outputs (whole before/after receipts, raw first/second captures, Queue
+and Worker configuration receipts), requires distinct role digests
+and exact corresponding fields. No role selector or caller-supplied
+underlying projection is accepted.
+
+The remaining `ingestionWitnessDigest` and `ledgerDigest` are only
+required to be syntactic digest references, exactly as in the existing
+record contract. No byte origin, distinctness, semantics, actual
+measurements or claimed association is inferred for either. Scalar
+snapshot counts cannot establish a complete ledger or no paid replay;
+raw log candidates cannot establish ingestion finality. The result
+explicitly reports six candidate links only, both roles unresolved,
+all acceptance/authority false. Existing retained readers, five-record
+validator, epoch/controller and admission checks remain unchanged; no
+new retained association, writer, capture or operation is wired.
+Fictional regressions cover corrupt candidate/digest, role swap,
+binding/time drift, unknown-role syntax, forged/held coordinator or
+scope substitution and no additional adapter calls.
+
 ### Scope and open decisions
 
 These are prospective byte-role proposals, not a newly approved producer,

@@ -565,6 +565,41 @@ test('proposed Worker config receipt preserves only fixed fictional sorted bindi
  const held=await coordinatorFixture(t),hp=await coordinateHeldBackgroundCandidate(held.args);
  assert.throws(()=>derive({coordinator:hp}));
 });
+test('six exact proposed quiescence candidate links match the existing record shape without ledger, ingestion or actual proof',async t=>{
+ const {coordinateUnclaimedBackgroundCandidate,readUnclaimedBackgroundControlReceiptCandidates,coordinateHeldBackgroundCandidate}=await import('../../scripts/gates/held-background-coordinator.mjs');
+ const {derivePreclaimQueueConfigReceiptCandidate}=await import('../../scripts/gates/preclaim-queue-config-receipt-candidate.mjs');
+ const {derivePreclaimWorkerConfigReceiptCandidate}=await import('../../scripts/gates/preclaim-worker-config-receipt-candidate.mjs');
+ const {verifyPreclaimQuiescenceCandidateLinks:verify}=await import('../../scripts/gates/preclaim-quiescence-candidate-links.mjs');
+ const {x,args,state}=await unclaimedBackgroundFixture(t),p=await coordinateUnclaimedBackgroundCandidate(args),c=readUnclaimedBackgroundControlReceiptCandidates(p);
+ const queue=derivePreclaimQueueConfigReceiptCandidate({coordinator:p}),worker=derivePreclaimWorkerConfigReceiptCandidate({coordinator:p});
+ const calls=[x.f.calls.length,x.nativeCalls.length,state.queries.length,state.waits.length],binding=JSON.parse(c.beforeBytes).binding;
+ const pretty=v=>Buffer.from(JSON.stringify(v,null,2)+'\n'),hash=b=>createHash('sha256').update(b).digest('hex');
+ const q={schemaVersion:1,state:'candidate_retained',binding,observedAt:c.observedAt,capturedAt:c.capturedAt,markerRowsDigest:binding.markerRowsDigest,
+  beforeReceiptDigest:c.beforeDigest,afterReceiptDigest:c.afterDigest,firstRawDigest:p.observation.firstRawDigest,secondRawDigest:p.observation.secondRawDigest,
+  ingestionWitnessDigest:'e'.repeat(64),ledgerDigest:'f'.repeat(64),queueConfigDigest:queue.queueConfigReceiptDigest,workerConfigDigest:worker.workerConfigReceiptDigest};
+ const input=(value=q)=>{const quiescenceBytes=pretty(value);return {coordinator:p,quiescenceBytes,quiescenceSha256:hash(quiescenceBytes)};};
+ const params=input(),r=verify(params),known=['beforeReceiptDigest','afterReceiptDigest','firstRawDigest','secondRawDigest','queueConfigDigest','workerConfigDigest'];
+ assert.equal(r.disposition,'six_candidate_links_only');assert.equal(r.quiescenceSha256,params.quiescenceSha256);assert.equal(r.candidateLinkCount,6);
+ assert.deepEqual(r.candidateRoles,known);assert.deepEqual(r.unresolvedRoles,['ingestionWitnessDigest','ledgerDigest']);
+ for(const key of ['effectAuthority','quiescenceVerified','headroomQualified','ownerReviewVerified'])assert.equal(r[key],false);
+ for(const key of ['actualRoleAssociation','actualIngestionFinality','actualLedger','continuousHold','physicalBacklog'])assert.equal(r[key],'not_evaluated');
+ for(const key of known){const bad=structuredClone(q);bad[key]='a'.repeat(64);assert.throws(()=>verify(input(bad)),{code:'preclaim_quiescence_candidate_links_unverified'});}
+ for(const mutate of [
+  v=>[v.beforeReceiptDigest,v.afterReceiptDigest]=[v.afterReceiptDigest,v.beforeReceiptDigest],v=>v.observedAt++,v=>v.capturedAt--,
+  v=>v.binding.targetDigest='c'.repeat(64),v=>v.markerRowsDigest='c'.repeat(64),v=>v.state='verified',v=>v.schemaVersion=2,
+  v=>delete v.secondRawDigest,v=>v.extra=true,v=>v.ledgerDigest='not-a-digest',v=>delete v.ingestionWitnessDigest,
+ ]){const bad=structuredClone(q);mutate(bad);assert.throws(()=>verify(input(bad)),{code:'preclaim_quiescence_candidate_links_unverified'});}
+ // Valid-looking unknown references prove nothing, including whether they
+ // refer to the same or different bytes. Do not invent role semantics.
+ const unknown={...q,ledgerDigest:q.firstRawDigest,ingestionWitnessDigest:q.firstRawDigest};
+ assert.deepEqual(verify(input(unknown)).unresolvedRoles,r.unresolvedRoles);assert.equal(verify(input(unknown)).effectAuthority,false);
+ const duplicate=Buffer.from(params.quiescenceBytes.toString().replace('"schemaVersion": 1','"schemaVersion": 1, "schemaVersion": 1'));
+ assert.throws(()=>verify({...params,quiescenceBytes:duplicate,quiescenceSha256:hash(duplicate)}));
+ assert.throws(()=>verify({...params,quiescenceSha256:'a'.repeat(64)}));assert.throws(()=>verify({...params,coordinator:{...p}}));
+ assert.throws(()=>verify({...params,role:'ledger'}));assert.deepEqual([x.f.calls.length,x.nativeCalls.length,state.queries.length,state.waits.length],calls);
+ const held=await coordinatorFixture(t),hp=await coordinateHeldBackgroundCandidate(held.args);
+ assert.throws(()=>verify({...params,coordinator:hp}));
+});
 test('unclaimed background rejects wrong native hold/credential, arbitrary adapter flags, early/late wait and clock drift, no query',async t=>{
  const {coordinateUnclaimedBackgroundCandidate}=await import('../../scripts/gates/held-background-coordinator.mjs');
  for(const change of [
