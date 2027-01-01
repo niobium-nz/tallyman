@@ -262,6 +262,49 @@ review remain separate; all actual pause/quiet/ingestion/authority flags
 remain unevaluated/false. No new query, retention writer, access, actual
 record association, gate or effect path is implemented or authorized.
 
+### Proposed Worker configuration receipt (design only)
+
+A second concrete configuration projection already exists in
+`readClosedFacts`: `bindings` returns the exact sorted closed staging
+bindings (optional assets binding only) and
+`verifyStagingInvocationLogging` returns its bounded categorical logging
+result. All three genuine unclaimed readbacks must match these projections.
+The proposed prospective `workerConfigDigest` role binds exactly those
+two source fields and no additional provider metadata.
+
+Propose canonical private record fields: `schemaVersion:1`,
+`role:worker_config`, `binding`, `beforeReceiptDigest`,
+`afterReceiptDigest`, `bindings`, `logging`. The binding retains the
+existing target, source version/commit and original custody. The two
+digest links identify complete before and after candidate receipt bytes;
+the after receipt already includes the final recheck. Require equality
+of all three bindings and logging projections including optional assets
+binding presence and exact order. Maintain existing closed readback
+checks; no caller selection of Worker, version, binding, logging,
+identity or scope. The whole role receipt's SHA-256 (existing private
+`record` kind) is the proposed `workerConfigDigest`, not the digest of
+either underlying projection or a second independent native observation.
+
+The existing source separately checks actual readback response shape,
+ownership/tag, hard-off/secret-name inventory, current sole active version
+and latest version/binding equality before returning the projection. The
+receipt does not manufacture unretained raw settings, service metadata,
+version metadata or a new assertion that those conditions held continuously.
+The logging result explicitly says `acceptance:not_evaluated` and
+`externalSinkReadback:none_reported`; it is not measured ingestion
+completeness, actual CPU, traffic, quiescence or proof of never exporting
+logs. Binding text is limited to the already validated source fields;
+no credentials, owner/client context or other raw response.
+
+This is a prospective source-review choice only. An isolated candidate
+projection may use the genuine completed coordinator's fixed readback
+receipts and emit fresh bounded bytes with role-specific digest; tests
+should exercise optional asset binding presence, exact links and
+projection, and cloned/held or caller scope substitution refusal.
+Actual retained association, native evidence and owner review remain
+unresolved. No new capture, query, storage, access, controller or effect
+path is proposed or authorized.
+
 ### Scope and open decisions
 
 These are prospective byte-role proposals, not a newly approved producer,
