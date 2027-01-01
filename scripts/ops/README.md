@@ -118,6 +118,23 @@ D1 Free Time Travel can restore within the previous seven days. It does not prov
 
 Use an existing owner-controlled durable private directory. A Cloud task workspace or ephemeral CI runner alone is not a durable checkpoint destination. Retain the checkpoint on that existing private storage before invoking restoration. Its digest detects accidental changes, not a malicious replacement; protect its ownership and permissions. Do not upload it to public Actions artifacts, issues, source control, or chat. If no durable incident checkpoint can be retained, stop at pause/inspection and do not restore or resume automatically.
 
+Before any actual restore, a local-only check can compare the original
+checkpoint and the separately retained private copy without Cloudflare
+credentials, network access, or changing either file:
+
+```sh
+node scripts/ops/cli.mjs checkpoint-verify --environment staging \
+  --checkpoint /owner-private/tallyman/incident.json \
+  --retained-copy /owner-private/tallyman/retained/incident.json
+```
+
+This compares two read snapshots of distinct private regular files (at
+most 10 MB each) and checks the existing checkpoint digest, structure and
+selected environment/manifest. It prints only categorical results. It is not proof
+of physical storage independence, retention through failure, current cloud
+state, or approval; it cannot replace the existing durable-copy review,
+quiescence check, or other recovery gates.
+
 1. Pause, wait for recent in-flight requests to settle, and capture effective monthly/development reservations, permanent slot identities, and recent/unresolved paid-intent metadata:
 
    ```sh

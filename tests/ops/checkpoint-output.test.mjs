@@ -1,10 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, readFile, stat, rename, symlink, rm } from 'node:fs/promises';
+import { mkdtemp, writeFile, readFile, stat, rename, symlink, link, chmod, truncate, rm } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { prepareRecoveryCheckpoint } from '../../scripts/ops/cli.mjs';
+import { main, prepareRecoveryCheckpoint, verifyRecoveryCheckpointCopy } from '../../scripts/ops/cli.mjs';
 
 const checkout = fileURLToPath(new URL('../..', import.meta.url));
 const synthetic = { version: 1, payload: { fictional: true }, digest: 'invented' };
@@ -61,4 +62,59 @@ test('changed reserved destination refuses to write checkpoint and preserves the
   await assert.rejects(prepareRecoveryCheckpoint(operator, path), { code: 'private_checkpoint_changed' });
   assert.equal(calls, 1); assert.equal(await readFile(path, 'utf8'), 'unrelated');
   assert.equal((await stat(reserved)).size, 0);
+});
+
+function copyFixture() {
+  const manifest = { schemaVersion: 1, environment: 'staging', hostname: 'staging.tallyman.niobium.co.nz',
+    workerName: 'tallyman-staging', ownership: { marker: 'tallyman:v1:staging', workerCreated: true },
+    database: { name: 'tallyman-staging', id: 'fictional-db-id' }, queue: { name: 'tallyman-staging-jobs', id: null },
+    access: { applicationId: null, policyId: null, servicePolicyId: null, audience: null, issuer: null }, domain: { id: null } };
+  const payload = { environment: manifest.environment, databaseId: manifest.database.id, workerName: manifest.workerName,
+    recoveryId: 'fictional-incident', capturedAt: 1, totals: [], policies: [], evidence: [], slots: [], developmentCap: 1_000_000 };
+  const value = { version: 1, payload, digest: createHash('sha256').update(JSON.stringify(payload)).digest('hex') };
+  return { manifest, value, bytes: JSON.stringify(value, null, 2) + '\n' };
+}
+test('local copy check works without protected credentials and makes no admission claim', async t => {
+  const dir = await fixture(t), a = join(dir, 'original'), b = join(dir, 'copy'), m = join(dir, 'manifest');
+  const { manifest, bytes } = copyFixture();
+  await writeFile(a, bytes, { mode: 0o600 }); await writeFile(b, bytes, { mode: 0o600 });
+  await writeFile(m, JSON.stringify(manifest), { mode: 0o600 });
+  const expected = { checkpointCopiesMatch: true, checkpointStructureValid: true,
+    durabilityVerified: false, quiescenceVerified: false, recoveryAuthorized: false };
+  assert.deepEqual(await verifyRecoveryCheckpointCopy(manifest, a, b), expected);
+  const log = t.mock.method(console, 'log', () => {});
+  await main(['checkpoint-verify','--environment','staging','--manifest',m,'--checkpoint',a,'--retained-copy',b], {});
+  assert.deepEqual(JSON.parse(log.mock.calls[0].arguments[0]), { ok: true, operation: 'checkpoint-verify', ...expected });
+  await assert.rejects(main(['checkpoint-verify','--environment','staging','--manifest',m,'--checkpoint',a,'--retained-copy',b,'--apply'],{}), { code: 'invalid_cli_arguments' });
+  assert.equal(await readFile(a, 'utf8'), bytes); assert.equal(await readFile(b, 'utf8'), bytes);
+});
+test('copy check rejects mismatches, same file, nonprivate file and invalid checkpoint scope or digest', async t => {
+  const dir = await fixture(t), a = join(dir, 'original'), b = join(dir, 'copy'), alias = join(dir, 'alias');
+  const { manifest, value, bytes } = copyFixture();
+  await writeFile(a, bytes, { mode: 0o600 }); await writeFile(b, bytes + ' ', { mode: 0o600 });
+  await assert.rejects(verifyRecoveryCheckpointCopy(manifest, a, b), { code: 'checkpoint_copy_mismatch' });
+  await link(a, alias);
+  await assert.rejects(verifyRecoveryCheckpointCopy(manifest, a, alias), { code: 'distinct_checkpoint_copy_required' });
+  await writeFile(b, bytes); await chmod(b, 0o644);
+  await assert.rejects(verifyRecoveryCheckpointCopy(manifest, a, b), { code: 'private_file_permissions_or_size' });
+  await chmod(b, 0o600);
+  await assert.rejects(verifyRecoveryCheckpointCopy({ ...manifest, environment: 'production' }, a, b), { code: 'checkpoint_scope_mismatch' });
+  const invalid = JSON.stringify({ ...value, digest: 'invalid' });
+  await writeFile(a, invalid); await writeFile(b, invalid);
+  await assert.rejects(verifyRecoveryCheckpointCopy(manifest, a, b), { code: 'invalid_checkpoint' });
+});
+
+test('copy check rejects unavailable, empty, oversized or checkout files without performing any operation', async t => {
+  const dir = await fixture(t), a = join(dir, 'original'), b = join(dir, 'copy');
+  const { manifest, bytes } = copyFixture();
+  await writeFile(a, bytes, { mode: 0o600 }); await writeFile(b, '', { mode: 0o600 });
+  await assert.rejects(verifyRecoveryCheckpointCopy(manifest, a, b), { code: 'private_file_permissions_or_size' });
+  await truncate(b, 10_000_001);
+  await assert.rejects(verifyRecoveryCheckpointCopy(manifest, a, b), { code: 'private_file_permissions_or_size' });
+  await assert.rejects(verifyRecoveryCheckpointCopy(manifest, a, dir), { code: 'private_file_permissions_or_size' });
+  await assert.rejects(verifyRecoveryCheckpointCopy(manifest, a, join(dir, 'missing')), { code: 'ENOENT' });
+  await assert.rejects(verifyRecoveryCheckpointCopy(manifest, a, join(checkout, 'README.md')), { code: 'private_file_must_be_outside_checkout' });
+  await assert.rejects(main(['checkpoint-verify','--environment','staging','--checkpoint',a], {}), { code: 'invalid_cli_arguments' });
+  await assert.rejects(main(['recovery-restore','--environment','staging','--checkpoint',a,'--retained-copy',b,'--apply'], {}), { code: 'invalid_cli_arguments' });
+  await assert.rejects(main(['recovery-restore','--environment','staging','--checkpoint',a,'--apply'], {}), { code: 'missing_protected_credentials' });
 });
