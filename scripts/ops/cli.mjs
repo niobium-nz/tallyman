@@ -9,7 +9,7 @@ const root = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const mutating = new Set(['pause', 'resume', 'recovery-prepare', 'recovery-restore', 'recovery-inspect', 'recovery-barrier', 'recovery-complete']);
 function parse(argv) {
   const [command, ...rest] = argv;
-  if (![...mutating, 'status', 'unknown'].includes(command)) throw new OperationError('choose_explicit_operation');
+  if (![...mutating, 'status', 'unknown', 'retention-preview'].includes(command)) throw new OperationError('choose_explicit_operation');
   const options = {};
   const booleans = new Set(['apply', 'checkpoint-retained', 'quiescence-verified', 'reviewed', 'acknowledge-alerts']);
   const values = new Set(['environment', 'manifest', 'reason', 'phase', 'approval-id', 'checkpoint', 'timestamp', 'out', 'cursor']);
@@ -56,6 +56,8 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     const rows = await operator.unknownPage(options.cursor ?? '');
     if (options.out) await savePrivate(options.out, { records: rows, nextCursor: rows.length === 100 ? rows.at(-1).id : null });
     result = { unknownJobsInPage: rows.length, privateReviewWritten: Boolean(options.out), mayHaveMore: rows.length === 100 };
+  } else if (command === 'retention-preview') {
+    result = await operator.retentionPreview();
   } else if (command === 'pause') {
     await operator.pause(options.reason ?? 'owner_pause'); result = { collectionPaused: true };
   } else if (command === 'resume') {

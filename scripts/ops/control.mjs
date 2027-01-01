@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { CPU_RECORD_ID, parseCpuSignal, sameUsageTarget, USAGE_MAX_BYTES } from '../../src/worker/usage.ts';
 import { verifyInheritanceSource } from './worker-version.mjs';
+import { retentionPreviewQuery } from '../../src/worker/retention.ts';
 
 export class OperationError extends Error {
   constructor(code) { super(code); this.name = 'OperationError'; this.code = code; }
@@ -162,6 +163,22 @@ export class RemoteOperations {
       FROM operational_control c JOIN recovery_control r ON r.id=c.id WHERE c.id=1`, [this.now() - 21600]);
     requireValue(rows.length === 1, 'status_unavailable');
     return rows[0];
+  }
+  async retentionPreview() {
+    const now = this.now();
+    const { sql, params } = retentionPreviewQuery(now);
+    const rows = await this.query(sql, params);
+    requireValue(rows.length === 1 && [0, 1].includes(rows[0]?.recovery_active), 'retention_preview_unavailable');
+    const row = rows[0];
+    const range = (key, limit, cutoff) => {
+      const count = row[`${key}_count`], from = row[`${key}_from`], to = row[`${key}_to`];
+      requireValue(integer(count) && count <= limit &&
+        (count === 0 ? from === null && to === null : integer(from) && integer(to) && from <= to && to < cutoff) &&
+        (!row.recovery_active || count === 0), 'retention_preview_invalid');
+      return { count, from: from === null ? null : new Date(from * 1000).toISOString(), to: to === null ? null : new Date(to * 1000).toISOString() };
+    };
+    return { observedAt: new Date(now * 1000).toISOString(), recoveryActive: row.recovery_active === 1,
+      jobsByScanDate: range('jobs', 25, params[0]), summariesByScanDate: range('summaries', 25, params[2]), auditByEventDate: range('audit', 100, params[3]) };
   }
   async unknownPage(cursor = '') {
     requireValue(cursor === '' || (typeof cursor === 'string' && cursor.length <= 512), 'invalid_cursor');

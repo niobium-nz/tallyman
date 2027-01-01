@@ -28,6 +28,22 @@ Review outstanding alerts first. Resume checks D1 recovery is inactive and the e
 
 `runOperations(repository, nowSeconds, usageObservation?)` performs one bounded maintenance pass. It deletes at most 25 terminal job rows older than 13 calendar months, 25 expired summaries whose detail has gone, and 100 known-ephemeral audit events older than 90 days. It preserves scans/reservations, configuration, unknown or in-flight paid evidence, recovery records, release/configuration events, current-day paid evidence, and publication audit records attached to unresolved work. It does nothing during active recovery.
 
+For an owner review before routine cleanup, run the read-only preview in the
+existing trusted operations context (no `--apply`):
+
+```sh
+node scripts/ops/cli.mjs retention-preview --environment production
+```
+
+It reports counts and inclusive UTC date ranges for at most the next 25 jobs,
+25 summaries (including those made eligible by the selected job deletions)
+and 100 ephemeral events. Job/summary dates are their scan's scheduled dates;
+audit dates are the events' creation dates. Empty categories have null ranges.
+An active recovery reports zero candidates. The result is a single read
+snapshot, not approval or a guarantee of the next invocation's result if time
+or data changes. Keep this owner-only output private. This command neither
+runs cleanup nor changes schedule, pause or recovery controls.
+
 Use the distinct operations Cron Trigger `45 * * * *` for one operations-only invocation each hour, separate from the dispatcher Cron Trigger. Route by the event's cron expression and use actual time for deadlines and retention. The operations branch must not admit or dispatch work. Cron activation follows the release proofs; this source does not establish deployed CPU behavior. Measure the combined handler on Free before activation. At the pilot's weekly data volume, hourly batches exceed routine retention needs. The function returns aggregate alerts and deleted-row counts; it sends no messages.
 
 Fresh optional usage observations activate the reviewed stop thresholds: any CPU-limit termination, 50,000 daily D1 writes, 2.5 million daily D1 reads, or 350 MB database size. Earlier warnings are 25,000 writes, 1 million reads, and 250 MB. Queue estimates warn at 5,000 and pause at 7,500 daily operations. Monthly held reservations warn at USD 4; development reservations warn at USD 0.80. These include recovery accounting. Old or absent usage observations generate an explicit warning; missing telemetry is never treated as zero. Cloudflare usage ingestion remains an integration task, and local metrics do not establish account-wide headroom.
