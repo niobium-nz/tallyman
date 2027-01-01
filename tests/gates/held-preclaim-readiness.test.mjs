@@ -534,6 +534,37 @@ test('proposed Queue config receipt projects only exact fictional stable metadat
  const held=await coordinatorFixture(t),hp=await coordinateHeldBackgroundCandidate(held.args);
  assert.throws(()=>derive({coordinator:hp}));
 });
+test('proposed Worker config receipt preserves only fixed fictional sorted bindings and categorical logging; no raw settings or actual evidence',async t=>{
+ const {coordinateUnclaimedBackgroundCandidate,readUnclaimedBackgroundControlReceiptCandidates,coordinateHeldBackgroundCandidate}=await import('../../scripts/gates/held-background-coordinator.mjs');
+ const {derivePreclaimWorkerConfigReceiptCandidate:derive}=await import('../../scripts/gates/preclaim-worker-config-receipt-candidate.mjs');
+ const pretty=v=>Buffer.from(JSON.stringify(v,null,2)+'\n'),hash=b=>createHash('sha256').update(b).digest('hex');
+ for(const assets of [false,true]){
+  const {x,args,state}=await unclaimedBackgroundFixture(t);
+  if(assets){x.f.gets[x.f.w+'/settings'].bindings.push({name:'ASSETS',type:'assets'});
+   x.f.gets[x.f.w+'/versions/'+x.args.custody.source.versionId].resources.bindings.push({name:'ASSETS',type:'assets'});}
+  const p=await coordinateUnclaimedBackgroundCandidate(args),c=readUnclaimedBackgroundControlReceiptCandidates(p);
+  const calls=[x.f.calls.length,x.nativeCalls.length,state.queries.length,state.waits.length];
+  const b=JSON.parse(c.beforeBytes),a=JSON.parse(c.afterBytes),{bindings,logging}=b.observation.facts,r=derive({coordinator:p});
+  assert.deepEqual(bindings,a.observation.facts.bindings);assert.deepEqual(bindings,a.finalObservation.facts.bindings);
+  assert.deepEqual(logging,a.observation.facts.logging);assert.deepEqual(logging,a.finalObservation.facts.logging);
+  const expected={schemaVersion:1,role:'worker_config',binding:b.binding,beforeReceiptDigest:c.beforeDigest,afterReceiptDigest:c.afterDigest,bindings,logging};
+  assert.deepEqual(r.workerConfigReceiptBytes,pretty(expected));assert.equal(r.workerConfigReceiptDigest,hash(pretty(expected)));
+  assert.notEqual(r.workerConfigReceiptDigest,c.beforeDigest);assert.notEqual(r.workerConfigReceiptDigest,c.afterDigest);
+  assert.equal(r.beforeReceiptDigest,c.beforeDigest);assert.equal(r.afterReceiptDigest,c.afterDigest);
+  assert.equal(bindings.some(v=>v.name==='ASSETS'),assets);assert.equal(bindings.length,assets?10:9);
+  assert.deepEqual(bindings.map(v=>v.name),bindings.map(v=>v.name).sort((a,b)=>a.localeCompare(b)));
+  assert.equal(logging.acceptance,'not_evaluated');assert.equal(logging.externalSinkReadback,'none_reported');
+  for(const key of ['effectAuthority','quiescenceVerified','headroomQualified','ownerReviewVerified'])assert.equal(r[key],false);
+  for(const key of ['actualConfiguration','physicalBacklog','continuousHold','actualIngestionFinality'])assert.equal(r[key],'not_evaluated');
+  assert.equal(r.disposition,'worker_config_receipt_candidate_only');assert.ok(!r.workerConfigReceiptBytes.toString().includes('fictional-native-only'));
+  r.workerConfigReceiptBytes[0]^=1;assert.deepEqual(derive({coordinator:p}).workerConfigReceiptBytes,pretty(expected));
+  assert.throws(()=>derive({coordinator:{...p}}));assert.throws(()=>derive({coordinator:p,role:'other'}));
+  assert.throws(()=>derive({coordinator:p,bindings}));assert.throws(()=>derive({coordinator:p,afterReceiptDigest:c.beforeDigest}));
+  assert.deepEqual([x.f.calls.length,x.nativeCalls.length,state.queries.length,state.waits.length],calls);
+ }
+ const held=await coordinatorFixture(t),hp=await coordinateHeldBackgroundCandidate(held.args);
+ assert.throws(()=>derive({coordinator:hp}));
+});
 test('unclaimed background rejects wrong native hold/credential, arbitrary adapter flags, early/late wait and clock drift, no query',async t=>{
  const {coordinateUnclaimedBackgroundCandidate}=await import('../../scripts/gates/held-background-coordinator.mjs');
  for(const change of [

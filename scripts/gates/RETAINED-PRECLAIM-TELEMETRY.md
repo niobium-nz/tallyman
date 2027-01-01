@@ -296,14 +296,18 @@ completeness, actual CPU, traffic, quiescence or proof of never exporting
 logs. Binding text is limited to the already validated source fields;
 no credentials, owner/client context or other raw response.
 
-This is a prospective source-review choice only. An isolated candidate
-projection may use the genuine completed coordinator's fixed readback
-receipts and emit fresh bounded bytes with role-specific digest; tests
-should exercise optional asset binding presence, exact links and
-projection, and cloned/held or caller scope substitution refusal.
-Actual retained association, native evidence and owner review remain
-unresolved. No new capture, query, storage, access, controller or effect
-path is proposed or authorized.
+This is a prospective source-review choice, not a historical role
+association. The isolated pure `derivePreclaimWorkerConfigReceiptCandidate`
+now uses only the genuine completed coordinator's fixed readback receipts
+and emits fresh bounded canonical candidate bytes with role-specific
+digest. It preserves the exact closed sorted binding names and shapes,
+source/target linkage and categorical logging projection. Fictional tests
+exercise optional assets presence, exact links and projection, no extra
+adapter calls, fresh copies and cloned/held or caller scope substitution
+refusal. Actual retained association, native evidence and owner review
+remain unresolved; no actual configuration, quiet, ingestion or authority
+is inferred. No new capture, query, storage, access, controller or effect
+path is implemented or authorized.
 
 ### Scope and open decisions
 
