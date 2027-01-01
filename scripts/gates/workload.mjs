@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { capturedEvents, handlerMatches, normalizeInvocations, verifyCapturedScenario } from './collect.mjs';
 import { sha256 } from './evaluate.mjs';
 import { gateError } from './private-files.mjs';
+import { mentionsLogMarker } from './log-marker-text.mjs';
 
 const EVENT = 'tallyman_scheduled_workload';
 const SCHEDULED = new Set(['scheduled_dispatch_25', 'scheduled_repair_25', 'scheduled_operations']);
@@ -32,13 +33,14 @@ function parseWorkload(source) {
   let value = source;
   if (typeof source === 'string') {
     try { value = JSON.parse(source); }
-    catch { if (source.includes(EVENT)) gateError('invalid_scheduled_workload'); return null; }
+    catch { if (mentionsLogMarker(source, EVENT)) gateError('invalid_scheduled_workload'); return null; }
   } else if (!object(source)) gateError('invalid_workload_log_source');
   if (!object(value) || value.event !== EVENT) {
     // A wrapper or double-encoded candidate cannot be ignored beside a valid log.
-    if (JSON.stringify(value)?.includes(EVENT)) gateError('unsupported_workload_log_shape');
+    if (mentionsLogMarker(source, EVENT) || JSON.stringify(value)?.includes(EVENT)) gateError('unsupported_workload_log_shape');
     return null;
   }
+  if (typeof source === 'string' && JSON.stringify(value) !== source) gateError('invalid_scheduled_workload');
   if (!exactKeys(value, ['event', 'schemaVersion', 'branch', 'status', 'completed', 'counts']) || value.schemaVersion !== 1 ||
     !['collector', 'operations'].includes(value.branch) || value.completed !== true || !['worked', 'idle'].includes(value.status) ||
     !exactKeys(value.counts, Object.keys(LIMITS))) gateError('invalid_scheduled_workload');

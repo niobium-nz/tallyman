@@ -5,6 +5,7 @@ import {isDeepStrictEqual as same} from 'node:util';
 import {capturedEvents,normalizeInvocations} from './collect.mjs';
 import {prepareFixtureControl} from './activation.mjs';
 import {gateError} from './private-files.mjs';
+import {mentionsLogMarker} from './log-marker-text.mjs';
 const fail=(v,code='pilot_window_unverified')=>{if(!v)gateError(code);};
 const exact=(v,k)=>v&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).length===k.length&&k.every(x=>Object.hasOwn(v,x));
 const hash=b=>createHash('sha256').update(b).digest('hex');
@@ -21,8 +22,9 @@ const jobKeys=['id','scan_id','config_id','keyword_id','point_index','state','pa
 const payloadKeys=['event','schemaVersion','profile','applicationVersion','benchmarkUntil','at','kind','completed','batchSize',
  'jobId','scanId','publicationId','deliveryId','attemptId','armId','dropId','ackId','providerCalls','outcomeSaved','resultState','errorCode','reason'];
 function payload(source){
- let v=source;if(typeof v==='string'){try{v=JSON.parse(v);}catch{fail(!source.includes('tallyman_queue_workload'));return null;}}
- if(v?.event!=='tallyman_queue_workload'){fail(!JSON.stringify(v)?.includes('tallyman_queue_workload'));return null;}
+ let v=source;if(typeof v==='string'){try{v=JSON.parse(v);}catch{fail(!mentionsLogMarker(source,'tallyman_queue_workload'));return null;}}
+ if(v?.event!=='tallyman_queue_workload'){fail(!mentionsLogMarker(source,'tallyman_queue_workload')&&!JSON.stringify(v)?.includes('tallyman_queue_workload'));return null;}
+ if(typeof source==='string')fail(JSON.stringify(v)===source);
  fail(exact(v,payloadKeys)&&v.schemaVersion===1&&v.profile==='near_limit'&&v.kind==='provider_result'&&v.completed===true&&
   v.batchSize===1&&v.providerCalls===1&&v.outcomeSaved===true&&v.resultState==='succeeded'&&v.errorCode===null&&v.reason===null&&
   v.armId===null&&v.dropId===null&&v.ackId===null&&seconds(v.at)&&[v.jobId,v.scanId,v.publicationId,v.deliveryId,v.attemptId].every(identity));

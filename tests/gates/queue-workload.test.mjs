@@ -2,6 +2,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { queueWorkloadFixture } from './queue-workload-fixture.mjs';
+import { malformedMarkerCandidates, duplicatedMarkerVersion } from './log-marker-fixtures.mjs';
 import { deriveQueueWorkload, verifyQueueWorkload } from '../../scripts/gates/queue-workload.mjs';
 import { normalizeInvocations } from '../../scripts/gates/collect.mjs';
 import { sha256 } from '../../scripts/gates/evaluate.mjs';
@@ -191,4 +192,13 @@ test('terminal acknowledgement may reserve its delivery before the paid owner fi
   assert.equal((await derive(f)).workload.terminalAcks, 1);
   log.source.at = job.finished_at - 1;
   await assert.rejects(derive(f), { code: 'queue_workload_terminal_duplicate_mismatch' });
+});
+
+
+test('ambiguous Queue workload strings cannot replace or hide beside complete marker populations', async () => {
+  for(const source of malformedMarkerCandidates('tallyman_queue_workload')){
+    const f=structuredClone(base),extra=structuredClone(logs(f)[0]);extra.$metadata.id='ambiguous-extra';extra.source=source;append(f,extra);
+    await assert.rejects(derive(f));
+  }
+  const f=structuredClone(base);logs(f)[0].source=duplicatedMarkerVersion(logs(f)[0].source);await assert.rejects(derive(f));
 });

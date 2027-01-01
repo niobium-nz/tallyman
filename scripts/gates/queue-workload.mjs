@@ -3,6 +3,7 @@ import { isDeepStrictEqual as same } from 'node:util';
 import { capturedEvents, normalizeInvocations, verifyCapturedScenario } from './collect.mjs';
 import { sha256 } from './evaluate.mjs';
 import { gateError } from './private-files.mjs';
+import { mentionsLogMarker } from './log-marker-text.mjs';
 import { validateRepairInputs } from './resume.mjs';
 import { canonicalRepairRows } from './repair-state.mjs';
 import { prepareFixtureControl, buildFixtureActivation } from './activation.mjs';
@@ -271,11 +272,12 @@ function eventIdentity(event, scenario) {
 function payload(source) {
   let value = source;
   if (typeof source === 'string') {
-    try { value = JSON.parse(source); } catch { check(!source.includes(EVENT), 'queue_workload_invalid_log'); return null; }
+    try { value = JSON.parse(source); } catch { check(!mentionsLogMarker(source, EVENT), 'queue_workload_invalid_log'); return null; }
   } else check(object(source), 'queue_workload_invalid_log_source');
   if (!object(value) || value.event !== EVENT) {
-    check(!JSON.stringify(value)?.includes(EVENT), 'queue_workload_wrapped_log'); return null;
+    check(!mentionsLogMarker(source, EVENT) && !JSON.stringify(value)?.includes(EVENT), 'queue_workload_wrapped_log'); return null;
   }
+  if (typeof source === 'string') check(JSON.stringify(value) === source, 'queue_workload_invalid_log');
   check(exact(value, ['event', 'schemaVersion', 'profile', 'applicationVersion', 'benchmarkUntil', 'at', 'kind', 'completed', 'batchSize',
     'jobId', 'scanId', 'publicationId', 'deliveryId', 'attemptId', 'armId', 'dropId', 'ackId', 'providerCalls', 'outcomeSaved',
     'resultState', 'errorCode', 'reason']) && value.schemaVersion === 1 && value.profile === 'oversized' && value.batchSize === 1 &&

@@ -5,6 +5,7 @@ import { deriveScheduledTickWitness } from '../../scripts/gates/scheduled-tick-w
 import { normalizeInvocations } from '../../scripts/gates/collect.mjs';
 import { sha256 } from '../../scripts/gates/evaluate.mjs';
 import { NOW } from './fixtures.mjs';
+import { malformedMarkerCandidates, duplicatedMarkerVersion } from './log-marker-fixtures.mjs';
 
 // Synthetic REST-shaped records only. No fixture claims deployed provenance.
 const empty = () => ({ unpaidClaimsRecovered: 0, paidClaimsUnknown: 0, deadlineJobsCancelled: 0,
@@ -317,4 +318,13 @@ test('scheduled marker strings must be exact compact emitter bytes, never ambigu
     assert.throws(()=>tickReceipt(copy));
   }
   assert.equal(tickReceipt(raw).observations.length,100);
+});
+
+
+test('ambiguous scheduled workload strings cannot replace or hide beside complete marker populations', () => {
+  for(const source of malformedMarkerCandidates('tallyman_scheduled_workload')){
+    const raw=capture(),extra=structuredClone(log(raw));extra.$metadata.id='ambiguous-extra';extra.source=source;append(raw,extra);
+    assert.throws(()=>derive(raw));
+  }
+  const raw=capture();log(raw).source=duplicatedMarkerVersion(log(raw).source);assert.throws(()=>derive(raw));
 });

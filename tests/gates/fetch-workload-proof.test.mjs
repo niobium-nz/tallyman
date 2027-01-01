@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {deriveFetchWorkload,verifyFetchWorkload} from '../../scripts/gates/fetch-workload-proof.mjs';
 import {sha256} from '../../scripts/gates/evaluate.mjs';
 import {NOW} from './fixtures.mjs';
+import {malformedMarkerCandidates,duplicatedMarkerVersion} from './log-marker-fixtures.mjs';
 const payload=(overrides={})=>({event:'tallyman_fetch_workload',schemaVersion:1,firstHandledEvent:false,remoteJwks:'not_observed',route:'status',responseStatus:200,assetBindingCompleted:false,assetCache:'unknown',gridSize:null,gridPoints:null,gridMeasured:null,historyRows:null,d1Statements:1,d1RowsRead:3,d1RowsWritten:0,...overrides});
 const bytes=raw=>Buffer.from(JSON.stringify(raw,null,2)+'\n');
 const derive=raw=>{const b=bytes(raw);return deriveFetchWorkload(b,{rawProofSha256:sha256(b),now:NOW});};
@@ -141,4 +142,15 @@ test('actual custom type keeps duplicate, error, incomplete count and timestamp 
   x=>log(x).$metadata.id=inv(x).$metadata.id,
   x=>x.pages[0].result.statistics={abr_level:2}
  ]){const q=fixture();nativeStructured(log(q),payload());change(q);assert.throws(()=>derive(q));}
+});
+
+
+test('duplicate, shadowed and malformed escaped Fetch marker text cannot replace or hide beside a valid record',()=>{
+ const base=fixture(), value=log(base).source;
+ for(const source of malformedMarkerCandidates('tallyman_fetch_workload')){
+  const r=fixture(),extra=structuredClone(log(r));extra.$metadata.id='ambiguous-extra';extra.source=source;append(r,extra);assert.throws(()=>derive(r));
+  const m=fixture(),other=structuredClone(log(m));other.$metadata.id='ambiguous-message';other.source='ordinary';other.$metadata.message=source;append(m,other);assert.throws(()=>derive(m));
+ }
+ log(base).source=duplicatedMarkerVersion(value);assert.throws(()=>derive(base));
+ const valid=fixture();log(valid).source=JSON.stringify(log(valid).source);assert.equal(derive(valid).invocations.length,100);
 });

@@ -70,6 +70,19 @@ are still required; existing `verifyFixedCapturePlan` refuses both
 dispatch/repair scenarios unchanged. No new query, producer workflow,
 effect path or gate authority.
 
+The same shared fixed marker recognition also guards existing scheduled
+completion, Fetch, oversized Queue and full-pilot Queue evidence readers.
+Known structured native records retain their original shapes and the Fetch
+native null restoration. Text evidence markers require an unambiguous compact
+JSON representation; a complete marker mention in malformed, escaped, or
+shadowed text must not disappear beside a valid record. Only actual valid
+records contribute to the existing pure receipts. Ordinary unrelated logs
+retain their prior behavior. Fictional full-population regressions verify
+extra malformed candidates refuse without discarding any raw invocation or
+changing acceptance thresholds. No query, permission or protected capture
+path is introduced by this source check.
+
+
 
 `recordProtectedCaptureSummary` is a separate native phase after all nine
 scenario phases. It re-derives samples and supported scheduled/oversized
