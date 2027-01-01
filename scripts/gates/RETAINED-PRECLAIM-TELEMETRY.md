@@ -74,8 +74,8 @@ source-only development.
 ## Proposed next three byte-role contracts (design only)
 
 The five-record schema already names `forecastReceiptDigest`,
-`beforeReceiptDigest` and `afterReceiptDigest`, but no producer or reader
-currently defines their exact receipt bytes. The following is a proposed
+`beforeReceiptDigest` and `afterReceiptDigest`, but no actual retained producer or association reader
+currently establishes their exact original receipt bytes. The following is a proposed
 prospective contract for independently reviewed source work, **not** an
 interpretation of existing records or a claim that these three roles are
 associated. The current two-role reader, 20 unresolved slots and all
@@ -128,9 +128,9 @@ The existing `unclaimedPreclaimReadback` supplies a distinct in-process
 brand after two matching closed fact groups and repeated native checks.
 `coordinateUnclaimedBackgroundCandidate` calls it three times: before the
 33-minute wait, after that wait but before the two raw queries, and a final
-recheck after the second capture. Today that coordinator retains only the
-first/second raw bytes and time references; it cannot return any control
-receipt bytes or be used to reconstruct them.
+recheck after the second capture. The original coordinator retained only the
+first/second raw bytes and time references; those historical outputs cannot
+be used to reconstruct control receipts.
 
 Proposed exact before fields: `schemaVersion:1`, `role:before_readback`,
 `binding`, `observation`. Proposed exact after fields:
@@ -172,6 +172,24 @@ readbacks or the raw telemetry data. Distinct role and time references
 make role substitution refuse even where the facts are identically
 paused.
 
+### Isolated before/after candidate projection (source only)
+
+The separately named `readUnclaimedBackgroundControlReceiptCandidates`
+now projects exactly the proposed before/after formats using only the genuine
+completed, unclaimed coordinator object. The same private WeakMap retains
+the three already frozen in-process readbacks after all existing checks
+succeed; the held coordinator and old raw-capture getters remain unchanged.
+The new getter rechecks genuine distinct brands/native identity, equality
+of all fixed facts and the supplied reference clocks against the existing
+coordinator result. It emits fresh bounded canonical private bytes with
+distinct role-specific digests; callers cannot supply or select a role,
+clock, fact, binding or historical receipt. No extra acquisition, wait,
+query, writer, transport or native capture is added. Fictional fixture tests
+check exact field order/binding, role and final-recheck distinction, byte
+digests, defensive copies and rejection of cloned or held candidates.
+The five-record schema is not populated and no retained slot association
+is established. The forecast producer/reader remains unimplemented.
+
 ### Scope and open decisions
 
 These are prospective byte-role proposals, not a newly approved producer,
@@ -179,11 +197,11 @@ wire format, storage operation, live controller or claim. Independent
 source review should decide the proposed field order, exact scope and time
 mapping (in particular grouping the final readback with the after role)
 before an implementation. Do not reinterpret old unknown digest slots.
-The next isolated implementation would only retain private defensive
-copies from the already genuine in-process fixture coordinator and build
-these candidate receipts; tests should refuse role swaps, missing final
-recheck, source/binding or time drift, altered canonical bytes, quota
-missing/duplicate/changed additions, and proof/receipt digest confusion.
+The isolated candidate projection above does only that first in-process
+preparation. Subsequent retained association and forecast checks must refuse
+role swaps, missing final recheck, source/binding or time drift, altered
+canonical bytes, quota missing/duplicate/changed additions, and proof/receipt
+digest confusion.
 A future retained association would need independent exact current custody,
 private inventory and byte readback checks, not simply trust this proposal.
 

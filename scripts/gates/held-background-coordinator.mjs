@@ -1,5 +1,6 @@
 // Source-only candidate assembly; no default adapter, wait, storage or authority.
 import {isDeepStrictEqual as same} from 'node:util';
+import {createHash} from 'node:crypto';
 import {isVerifiedRetainedCustody} from './original-custody-rehydrate.mjs';
 import {heldPreclaimReadiness,isVerifiedHeldPreclaimReadiness,unclaimedPreclaimReadback,isVerifiedUnclaimedPreclaimReadback} from './held-preclaim-readiness.mjs';
 import {readControllerReportedStart,requireControllerReportedStepStarted,readPreclaimReportedStart,sameVerifiedPreclaimNative} from './controller-provenance.mjs';
@@ -100,7 +101,11 @@ async function coordinateWindow({unchanged,wait,wallNow,monotonicNow,readFacts,v
   firstAcquisitionElapsedMs:first.monotonicElapsedMs,secondAcquisitionElapsedMs:second.monotonicElapsedMs,
   clockProvenance:'supplied_read_wait_query_brackets_only',finalReadback:'same_candidate_controls_and_native_identity',
   continuousHold:'not_evaluated',physicalBacklog:'not_evaluated',actualIngestionFinality:'not_evaluated',ownerReviewVerified:false,headroomQualified:false,quiescenceVerified:false,effectAuthority:false});
- store.set(value,{firstRaw:Buffer.from(first.rawBytes),secondRaw:Buffer.from(second.rawBytes)});return value;
+ const retained={firstRaw:Buffer.from(first.rawBytes),secondRaw:Buffer.from(second.rawBytes)};
+ // Only the distinct unclaimed fixture/source candidate keeps the three
+ // already genuine frozen readbacks. No extra read, wait, query or brand.
+ if(store===unclaimedCaptured)retained.controls={before,after,final,start};
+ store.set(value,retained);return value;
 }
 /** Private raw copies for future independent retention review; never a store. */
 export function readHeldBackgroundCoordinatorCaptures(value){
@@ -133,4 +138,54 @@ export async function coordinateUnclaimedBackgroundCandidate({custody,nativeEnv,
 export function readUnclaimedBackgroundCoordinatorCaptures(value){
  const v=unclaimedCaptured.get(value);fail(v);
  return {firstRaw:Buffer.from(v.firstRaw),secondRaw:Buffer.from(v.secondRaw)};
+}
+
+// Pure candidate-only private projection. No new acquisition, retention,
+// serialized brand, historical role association or effect authority.
+// The sole input must be the genuine completed unclaimed coordinator object.
+const readbackFactFields=Object.freeze(['controls','counts','phases','months','rows','originalReleaseRaw','stableQueue','bindings','logging']);
+const receiptHash=bytes=>createHash('sha256').update(bytes).digest('hex');
+const receiptBytes=value=>{
+ const bytes=Buffer.from(JSON.stringify(value,null,2)+'\n');
+ fail(bytes.length>0&&bytes.length<=8*1024**2);return bytes;
+};
+function controlObservation(read,start){
+ const v=read.value;
+ fail(isVerifiedUnclaimedPreclaimReadback(v)&&
+  positive(read.at.wall)&&Number.isFinite(read.at.mono)&&read.at.mono>=start.mono&&
+  readPreclaimReportedStart(v.controller)!==null&&same(read.timing,readPreclaimReportedStart(v.controller))&&
+  positive(read.timing.stepStartedAtMs)&&read.at.wall>=read.timing.stepStartedAtMs&&
+  readbackFactFields.every(k=>Object.hasOwn(v,k))&&Array.isArray(v.rows)&&v.rows.length===0);
+ return {completedAtMs:read.at.wall,monotonicElapsedMs:read.at.mono-start.mono,
+  reportedStepStartedAtMs:read.timing.stepStartedAtMs,
+  facts:Object.fromEntries(readbackFactFields.map(k=>[k,structuredClone(v[k])]))};
+}
+export function readUnclaimedBackgroundControlReceiptCandidates(value){
+ const record=unclaimedCaptured.get(value);fail(record?.controls&&value.effectAuthority===false&&value.quiescenceVerified===false);
+ const {before,after,final,start}=record.controls,v=before.value;
+ fail([before,after,final].every(x=>isVerifiedUnclaimedPreclaimReadback(x.value))&&
+  new Set([before.value,after.value,final.value]).size===3&&
+  same(v,after.value)&&same(v,final.value)&&
+  sameVerifiedPreclaimNative(v.controller,after.value.controller)&&sameVerifiedPreclaimNative(v.controller,final.value.controller)&&
+  sameVerifiedPreclaimNative(after.value.controller,final.value.controller));
+ const b=controlObservation(before,start),a=controlObservation(after,start),f=controlObservation(final,start);
+ fail(same(b.facts,a.facts)&&same(b.facts,f.facts)&&
+  b.completedAtMs===value.beforeCompletedAt&&a.completedAtMs===value.afterCompletedAt&&f.completedAtMs===value.finalCompletedAt&&
+  b.monotonicElapsedMs===value.beforeMonotonicElapsedMs&&a.monotonicElapsedMs===value.afterMonotonicElapsedMs&&f.monotonicElapsedMs===value.monotonicElapsedMs&&
+  b.completedAtMs===value.observation.from&&a.completedAtMs===value.observation.to&&
+  b.reportedStepStartedAtMs===a.reportedStepStartedAtMs&&a.reportedStepStartedAtMs===f.reportedStepStartedAtMs);
+ const c=v.controller;
+ const binding={target:structuredClone(v.target),targetDigest:v.targetDigest,
+  source:{...structuredClone(v.source),recordDigest:v.recordDigest},custodyResultReceipt:structuredClone(v.custodyResultReceipt),
+  hold:'unclaimed-v1',markerRowsDigest:receiptHash(Buffer.from('[]')),
+  controller:{commit:c.commit,runId:c.runId,runAttempt:c.runAttempt,repositoryId:c.repositoryId}};
+ const beforeBytes=receiptBytes({schemaVersion:1,role:'before_readback',binding,observation:b});
+ const afterBytes=receiptBytes({schemaVersion:1,role:'after_readback',binding,observation:a,finalObservation:f});
+ const beforeDigest=receiptHash(beforeBytes),afterDigest=receiptHash(afterBytes);fail(beforeDigest!==afterDigest);
+ // Both are fresh defensive copies of exact proposed candidate bytes.
+ // No retained five-record field is populated; no slot is associated.
+ return {disposition:'control_receipt_candidates_only',beforeBytes,afterBytes,beforeDigest,afterDigest,
+  observedAt:b.completedAtMs,capturedAt:f.completedAtMs,clockProvenance:'supplied_read_wait_query_brackets_only',
+  continuousHold:'not_evaluated',physicalBacklog:'not_evaluated',actualIngestionFinality:'not_evaluated',
+  ownerReviewVerified:false,headroomQualified:false,quiescenceVerified:false,effectAuthority:false};
 }

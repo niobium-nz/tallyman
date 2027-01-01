@@ -424,6 +424,46 @@ test('unclaimed background candidate internally performs three genuine readbacks
  await assert.rejects(acquireUnclaimedBackgroundCandidate({...acquisition,before:heldBefore,after:heldAfter,telemetryFetch:async()=>assert.fail('unexpected query')}));
  await assert.rejects(acquireHeldBackgroundCandidate({...acquisition,before,after,token:'fictional',fetcher:async()=>assert.fail('unexpected query')}));
 });
+test('proposed before/after private receipt candidates project only the three genuine completed fictional readbacks',async t=>{
+ const {coordinateUnclaimedBackgroundCandidate,readUnclaimedBackgroundControlReceiptCandidates,coordinateHeldBackgroundCandidate}=await import('../../scripts/gates/held-background-coordinator.mjs');
+ const {x,args,state,start,M}=await unclaimedBackgroundFixture(t),p=await coordinateUnclaimedBackgroundCandidate(args);
+ const calls=[x.f.calls.length,x.nativeCalls.length,state.queries.length,state.waits.length];
+ const r=readUnclaimedBackgroundControlReceiptCandidates(p),b=JSON.parse(r.beforeBytes),a=JSON.parse(r.afterBytes);
+ const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
+ assert.deepEqual(Object.keys(b),['schemaVersion','role','binding','observation']);
+ assert.deepEqual(Object.keys(a),['schemaVersion','role','binding','observation','finalObservation']);
+ assert.equal(b.schemaVersion,1);assert.equal(a.schemaVersion,1);
+ assert.equal(b.role,'before_readback');assert.equal(a.role,'after_readback');
+ assert.deepEqual(b.binding,a.binding);
+ assert.deepEqual(b.binding,{target:x.args.custody.target,targetDigest:x.args.custody.targetDigest,
+  source:{...x.args.custody.source,bytesDigest:x.args.custody.release.bytesDigest,recordDigest:x.args.custody.recordDigest},
+  custodyResultReceipt:x.args.custody.resultReceipt,hold:'unclaimed-v1',markerRowsDigest:hash(Buffer.from('[]')),
+  controller:{commit:x.args.custody.source.commit,runId:'9901',runAttempt:'1',repositoryId:x.args.custody.repositoryId}});
+ assert.equal(b.observation.completedAtMs,start);assert.equal(a.observation.completedAtMs,start+33*M);
+ assert.equal(a.finalObservation.completedAtMs,p.finalCompletedAt);
+ assert.equal(b.observation.monotonicElapsedMs,p.beforeMonotonicElapsedMs);
+ assert.equal(a.observation.monotonicElapsedMs,p.afterMonotonicElapsedMs);
+ assert.equal(a.finalObservation.monotonicElapsedMs,p.monotonicElapsedMs);
+ assert.equal(b.observation.reportedStepStartedAtMs,a.observation.reportedStepStartedAtMs);
+ assert.equal(a.observation.reportedStepStartedAtMs,a.finalObservation.reportedStepStartedAtMs);
+ assert.deepEqual(Object.keys(b.observation),['completedAtMs','monotonicElapsedMs','reportedStepStartedAtMs','facts']);
+ assert.deepEqual(Object.keys(b.observation.facts),['controls','counts','phases','months','rows','originalReleaseRaw','stableQueue','bindings','logging']);
+ assert.deepEqual(b.observation.facts,a.observation.facts);assert.deepEqual(a.observation.facts,a.finalObservation.facts);
+ assert.deepEqual(b.observation.facts.rows,[]);
+ assert.equal(r.observedAt,p.beforeCompletedAt);assert.equal(r.capturedAt,p.finalCompletedAt);
+ assert.equal(r.beforeDigest,hash(r.beforeBytes));assert.equal(r.afterDigest,hash(r.afterBytes));assert.notEqual(r.beforeDigest,r.afterDigest);
+ assert.equal(r.beforeBytes.toString(),JSON.stringify(b,null,2)+'\n');assert.equal(r.afterBytes.toString(),JSON.stringify(a,null,2)+'\n');
+ for(const key of ['effectAuthority','quiescenceVerified','headroomQualified','ownerReviewVerified'])assert.equal(r[key],false);
+ assert.equal(r.disposition,'control_receipt_candidates_only');
+ for(const forbidden of ['nativeEnv','ownerEmail','clientId','CLOUDFLARE_API_TOKEN','GITHUB_TOKEN','telemetryFetch'])assert.ok(!Object.hasOwn(b.observation,forbidden));
+ r.beforeBytes[0]^=1;r.afterBytes[0]^=1;
+ const reread=readUnclaimedBackgroundControlReceiptCandidates(p);
+ assert.equal(hash(reread.beforeBytes),r.beforeDigest);assert.equal(hash(reread.afterBytes),r.afterDigest);
+ assert.deepEqual([x.f.calls.length,x.nativeCalls.length,state.queries.length,state.waits.length],calls);
+ assert.throws(()=>readUnclaimedBackgroundControlReceiptCandidates({...p}));assert.throws(()=>readUnclaimedBackgroundControlReceiptCandidates(b));
+ const held=await coordinatorFixture(t),hp=await coordinateHeldBackgroundCandidate(held.args);
+ assert.throws(()=>readUnclaimedBackgroundControlReceiptCandidates(hp));
+});
 test('unclaimed background rejects wrong native hold/credential, arbitrary adapter flags, early/late wait and clock drift, no query',async t=>{
  const {coordinateUnclaimedBackgroundCandidate}=await import('../../scripts/gates/held-background-coordinator.mjs');
  for(const change of [
