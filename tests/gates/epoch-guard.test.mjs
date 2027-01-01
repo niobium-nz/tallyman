@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import { RETENTION_DELETE_AUDIT } from '../../src/worker/retention.ts';
 import {
   deriveEpochTargetDigest, EPOCH_CLAIM_ID, EPOCH_CLOSED_ID, EPOCH_CLAIM_TYPE, EPOCH_CLOSED_TYPE,
   EPOCH_SUBJECT, EPOCH_ROWS_SQL, EPOCH_ROWS_PARAMS, evaluateOrdinaryEpochGuard, verifyOrdinaryEpochGuard
@@ -142,9 +143,14 @@ test('caller cannot replace target identity during awaited read', async () => {
     query: async () => { mutable.workerTag = other.workerTag; return otherRows; } }), { code: 'epoch_record_invalid' });
 });
 test('claim and closed event types are outside current explicit ephemeral audit allowlist', async () => {
-  const source = await readFile(new URL('../../src/worker/operations.ts', import.meta.url), 'utf8');
+  const source = await readFile(new URL('../../src/worker/retention.ts', import.meta.url), 'utf8');
+  const operations = await readFile(new URL('../../src/worker/operations.ts', import.meta.url), 'utf8');
   const ephemeral = source.match(/const EPHEMERAL_AUDIT = "([^"]+)"/)?.[1];
   assert.ok(ephemeral);
+  assert.match(operations, /prepare\(RETENTION_DELETE_AUDIT\)/);
+  assert.ok(RETENTION_DELETE_AUDIT.includes(ephemeral));
+  assert.ok(!RETENTION_DELETE_AUDIT.includes(EPOCH_CLAIM_TYPE));
+  assert.ok(!RETENTION_DELETE_AUDIT.includes(EPOCH_CLOSED_TYPE));
   assert.ok(!ephemeral.includes(EPOCH_CLAIM_TYPE));
   assert.ok(!ephemeral.includes(EPOCH_CLOSED_TYPE));
 });

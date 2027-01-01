@@ -90,6 +90,9 @@ test('retention preview is one read, bounded and matches actual local maintenanc
   for (let i=0; i<101; i++) addAudit.run(`audit-${i}`, 'terminal', audit - 101 + i);
   addAudit.run('audit-boundary', 'terminal', audit);
   addAudit.run('audit-unknown', 'candidate-b:1', audit - 200);
+  const addMarker = api.db.prepare("INSERT INTO audit_events VALUES(? , ? ,'fictional-epoch',?,'{}')");
+  addMarker.run('epoch-claim-fixture', 'staging_gate_epoch_claim', audit - 200);
+  addMarker.run('epoch-closed-fixture', 'staging_gate_epoch_closed', audit - 190);
   const countChanges = () => api.db.prepare('SELECT total_changes() AS n').get().n;
   const changes = countChanges(), write = api.write.bind(api);
   let reads = 0;
@@ -113,6 +116,7 @@ test('retention preview is one read, bounded and matches actual local maintenanc
     ['boundary:0','candidate-b:1','candidate-b:2']);
   assert.deepEqual(api.db.prepare("SELECT id FROM audit_events WHERE id LIKE 'audit-%' ORDER BY id").all().map(row => row.id),
     ['audit-100','audit-boundary','audit-unknown']);
+  assert.equal(api.db.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE id LIKE 'epoch-%'").get().n, 2);
 });
 test('retention preview returns empty ranges during active recovery, and fails on missing or malformed observation', async () => {
   const { api, operations } = fixture();

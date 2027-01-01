@@ -84,7 +84,7 @@ Do not log the target or its identifiers/digest.
 D1's existing `audit_events` has `id TEXT PRIMARY KEY`, event type,
 subject ID, integer creation time and `details_json CHECK(json_valid(...))`.
 The only routine audit deletion is the explicit `EPHEMERAL_AUDIT` allowlist
-in `src/worker/operations.ts` after 90 days. These new types are not in it.
+in `src/worker/retention.ts`, used by `operations.ts`, after 90 days. These new types are not in it.
 Time Travel can still erase or restore these records.
 
 Fixed D1 IDs (never include a new run or date) and types:
