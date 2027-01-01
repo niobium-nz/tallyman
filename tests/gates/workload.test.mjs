@@ -309,6 +309,8 @@ test('scheduled marker strings must be exact compact emitter bytes, never ambigu
   for (const hidden of [
     good.replace('"event":"tallyman_scheduled_tick"', '"event":"tallyman_scheduled_tick","event":"unrelated"'),
     good.replace('"event":"tallyman_scheduled_tick"', '"event":"\\u0074allyman_scheduled_tick","event":"unrelated"'),
+    good.replace('"event":"tallyman_scheduled_tick"', '"event":"\\u0074allyman_scheduled_tick"').slice(0,-1),
+    '{"event":"\\u0074allyman_scheduled_tick',
   ]) {
     const copy=structuredClone(raw), extra=structuredClone(markers(copy)[1]);
     extra.$metadata.id='shadowed-marker'; extra.source=hidden; append(copy,extra);

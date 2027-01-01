@@ -11,21 +11,30 @@ const tick = value => Number.isSafeInteger(value) && value > 0 && value % INTERV
 const exact = (value, keys) => value && typeof value === 'object' && !Array.isArray(value)
   && Object.keys(value).length === keys.length && keys.every(k => Object.hasOwn(value, k));
 
+// Inspect marker-like string tokens even if the surrounding JSON is
+// malformed or another property shadows a decoded event identity.
+function mentionsMarker(source) {
+  // Also recognize a full escaped identity in an unterminated token.
+  // ASCII marker characters encoded as JSON unicode escapes suffice;
+  // this conservative scan never establishes a valid marker.
+  return source.includes(EVENT)
+    || source.replace(/\\u([0-9a-fA-F]{4})/gu, (_, digits) => String.fromCharCode(Number.parseInt(digits, 16))).includes(EVENT)
+    || (source.match(/"(?:[^"\\]|\\.)*"/gu) ?? []).some(text => {
+    try { return JSON.parse(text).includes(EVENT); } catch { return false; }
+  });
+}
+
 function readMarker(source) {
   let value = source;
   if (typeof source === 'string') {
     try { value = JSON.parse(source); }
-    catch { fail(!source.includes(EVENT)); return null; }
+    catch { fail(!mentionsMarker(source)); return null; }
   }
   if (value?.event !== EVENT) {
     // A marker member can be shadowed by another member before JSON.parse.
     // Check both the parsed representation and the original JSON strings,
     // including escaped spellings, instead of ignoring a disguised marker.
-    const mentionsMarker = typeof source === 'string' && (source.includes(EVENT)
-      || (source.match(/"(?:[^"\\]|\\.)*"/gu) ?? []).some(text => {
-        try { return JSON.parse(text).includes(EVENT); } catch { return false; }
-      }));
-    fail(!mentionsMarker && !JSON.stringify(value)?.includes(EVENT));
+    fail(!(typeof source === 'string' && mentionsMarker(source)) && !JSON.stringify(value)?.includes(EVENT));
     return null;
   }
   fail(exact(value, ['event', 'schemaVersion', 'cron', 'scheduledTimeMs'])
