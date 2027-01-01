@@ -188,7 +188,32 @@ query, writer, transport or native capture is added. Fictional fixture tests
 check exact field order/binding, role and final-recheck distinction, byte
 digests, defensive copies and rejection of cloned or held candidates.
 The five-record schema is not populated and no retained slot association
-is established. The forecast producer/reader remains unimplemented.
+is established.
+
+### Isolated forecast envelope/link candidate (source only)
+
+The pure `derivePreclaimForecastReceiptCandidate` requires the genuine
+completed unclaimed coordinator and separately supplied exact canonical
+forecast and headroom candidate bytes/digests, plus the supplied reference
+time. It derives the binding from the already genuine before/after
+projection, constructs the proposed outer receipt without selecting a
+caller role and checks its hash against the existing headroom candidate
+field. It reuses the existing full quota arithmetic/freshness/current
+UTC-day validation, the forecast source/target, complete unique twelve
+positive additions, exact per-ID agreement, fixed 245-job/7,350 Queue
+reserve, and the existing candidate source/coverage labels. The underlying
+measurement-proof digest, original forecast-byte digest and outer receipt
+digest remain distinct. Invalid, duplicate, altered, partial, optimistic
+or mismatched supplied records refuse this candidate.
+
+This helper only checks supplied fictional/candidate byte and shape
+relationships. No actual origin, meter, owner review, retained attachment,
+current headroom or admission is established, even if candidate strings
+say measured or reviewed. It returns a fresh canonical candidate buffer
+and explicitly false qualifications. It is not called by any retained
+reader, epoch, admission, workflow or controller. No producer, credential,
+network, storage or actual observation is added. The actual measured
+forecast and independent review remain unresolved.
 
 ### Scope and open decisions
 
@@ -197,8 +222,8 @@ wire format, storage operation, live controller or claim. Independent
 source review should decide the proposed field order, exact scope and time
 mapping (in particular grouping the final readback with the after role)
 before an implementation. Do not reinterpret old unknown digest slots.
-The isolated candidate projection above does only that first in-process
-preparation. Subsequent retained association and forecast checks must refuse
+The isolated candidate projections above do only the in-process
+preparation. Subsequent retained association must refuse
 role swaps, missing final recheck, source/binding or time drift, altered
 canonical bytes, quota missing/duplicate/changed additions, and proof/receipt
 digest confusion.

@@ -464,6 +464,48 @@ test('proposed before/after private receipt candidates project only the three ge
  const held=await coordinatorFixture(t),hp=await coordinateHeldBackgroundCandidate(held.args);
  assert.throws(()=>readUnclaimedBackgroundControlReceiptCandidates(hp));
 });
+test('proposed forecast receipt checks exact fictional nested bytes, binding, full headroom projection and distinct proof digest only',async t=>{
+ const {coordinateUnclaimedBackgroundCandidate,readUnclaimedBackgroundControlReceiptCandidates}=await import('../../scripts/gates/held-background-coordinator.mjs');
+ const {derivePreclaimForecastReceiptCandidate:derive}=await import('../../scripts/gates/preclaim-forecast-receipt-candidate.mjs');
+ const {QUOTAS}=await import('../../scripts/gates/contract.mjs');
+ const {x,args,state,start}=await unclaimedBackgroundFixture(t),p=await coordinateUnclaimedBackgroundCandidate(args),control=readUnclaimedBackgroundControlReceiptCandidates(p);
+ const calls=[x.f.calls.length,x.nativeCalls.length,state.queries.length,state.waits.length];
+ const binding=JSON.parse(control.beforeBytes).binding,pretty=v=>Buffer.from(JSON.stringify(v,null,2)+'\n'),hash=b=>createHash('sha256').update(b).digest('hex');
+ const referenceMs=control.capturedAt+1000,midnight=Math.floor(referenceMs/86400000)*86400000;
+ const forecast={schemaVersion:1,source:'owner_reviewed_measured_forecast',targetDigest:binding.targetDigest,sourceCommit:binding.source.commit,observedAt:start,
+  forecastProofSha256:'a'.repeat(64),quotas:Object.entries(QUOTAS).map(([id,q])=>({id,scope:q.scope,plannedAdditional:id.endsWith('queue_operations')?7350:1}))};
+ const headroom={schemaVersion:1,state:'candidate_retained',binding,capturedAt:control.capturedAt,forecastReceiptDigest:'',plannedJobs:245,
+  quotas:forecast.quotas.map(q=>({...q,source:QUOTAS[q.id].daily?'native_metered_utc':q.id==='account_access_seats'?'zero_trust_overview_aggregate':'native_d1_inventory',
+   quality:'measured',coverage:'complete',used:1,windowStart:QUOTAS[q.id].daily?midnight:start,windowEnd:control.capturedAt-1,observedAt:control.capturedAt,proofSha256:'b'.repeat(64)}))};
+ function input(f=forecast,h=headroom,{link=true}={}){
+  const forecastBytes=pretty(f),forecastSha256=hash(forecastBytes),receipt=pretty({schemaVersion:1,role:'forecast',binding,forecastSha256,forecast:f});
+  h=structuredClone(h);if(link)h.forecastReceiptDigest=hash(receipt);
+  const headroomBytes=pretty(h);
+  return [{coordinator:p,forecastBytes,forecastSha256,headroomBytes,headroomSha256:hash(headroomBytes),referenceMs},receipt];
+ }
+ const [params,expected]=input(),r=derive(params);
+ assert.equal(r.disposition,'forecast_receipt_candidate_only');assert.deepEqual(r.forecastReceiptBytes,expected);
+ assert.equal(r.forecastReceiptDigest,hash(expected));assert.equal(r.forecastSha256,params.forecastSha256);assert.equal(r.headroomSha256,params.headroomSha256);
+ assert.notEqual(r.forecastReceiptDigest,forecast.forecastProofSha256);
+ for(const key of ['effectAuthority','quiescenceVerified','headroomQualified','ownerReviewVerified'])assert.equal(r[key],false);
+ assert.equal(r.inputMeasurement,'not_evaluated');r.forecastReceiptBytes[0]^=1;assert.deepEqual(derive(params).forecastReceiptBytes,expected);
+ for(const mutate of [
+  f=>f.source='optimistic_planning',f=>f.targetDigest='c'.repeat(64),f=>f.sourceCommit='c'.repeat(40),f=>f.forecastProofSha256='wrong',
+  f=>f.quotas.pop(),f=>f.quotas[0]=f.quotas[1],f=>f.quotas[0].scope='database',f=>f.quotas[0].plannedAdditional=0,
+  f=>f.quotas.find(q=>q.id==='account_queue_operations').plannedAdditional=7349,f=>f.observedAt=referenceMs-3600001,
+ ]){const f=structuredClone(forecast);mutate(f);assert.throws(()=>derive(input(f)[0]),{code:'preclaim_forecast_receipt_candidate_unverified'});}
+ for(const mutate of [
+  h=>h.binding.targetDigest='c'.repeat(64),h=>h.plannedJobs=244,h=>h.quotas.pop(),h=>h.quotas[0]=h.quotas[1],h=>h.quotas[0].plannedAdditional++,
+  h=>h.quotas[0].quality='estimated',h=>h.quotas[0].coverage='partial',h=>h.quotas[0].used=100000,
+  h=>h.quotas[0].windowStart=midnight-86400000,h=>h.quotas[0].proofSha256='wrong',
+ ]){const h=structuredClone(headroom);mutate(h);assert.throws(()=>derive(input(forecast,h)[0]),{code:'preclaim_forecast_receipt_candidate_unverified'});}
+ const h=structuredClone(headroom);h.forecastReceiptDigest=forecast.forecastProofSha256;assert.throws(()=>derive(input(forecast,h,{link:false})[0]));
+ const bad=Buffer.from(params.forecastBytes.toString().replace('"schemaVersion": 1','"schemaVersion": 1, "schemaVersion": 1'));
+ assert.throws(()=>derive({...params,forecastBytes:bad,forecastSha256:hash(bad)}));
+ assert.throws(()=>derive({...params,forecastSha256:'a'.repeat(64)}));assert.throws(()=>derive({...params,headroomSha256:'a'.repeat(64)}));
+ assert.throws(()=>derive({...params,coordinator:{...p}}));assert.throws(()=>derive({...params,referenceMs:start}));
+ assert.deepEqual([x.f.calls.length,x.nativeCalls.length,state.queries.length,state.waits.length],calls);
+});
 test('unclaimed background rejects wrong native hold/credential, arbitrary adapter flags, early/late wait and clock drift, no query',async t=>{
  const {coordinateUnclaimedBackgroundCandidate}=await import('../../scripts/gates/held-background-coordinator.mjs');
  for(const change of [
