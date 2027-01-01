@@ -18,7 +18,14 @@ function readMarker(source) {
     catch { fail(!source.includes(EVENT)); return null; }
   }
   if (value?.event !== EVENT) {
-    fail(!JSON.stringify(value)?.includes(EVENT));
+    // A marker member can be shadowed by another member before JSON.parse.
+    // Check both the parsed representation and the original JSON strings,
+    // including escaped spellings, instead of ignoring a disguised marker.
+    const mentionsMarker = typeof source === 'string' && (source.includes(EVENT)
+      || (source.match(/"(?:[^"\\]|\\.)*"/gu) ?? []).some(text => {
+        try { return JSON.parse(text).includes(EVENT); } catch { return false; }
+      }));
+    fail(!mentionsMarker && !JSON.stringify(value)?.includes(EVENT));
     return null;
   }
   fail(exact(value, ['event', 'schemaVersion', 'cron', 'scheduledTimeMs'])

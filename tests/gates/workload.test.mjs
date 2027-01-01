@@ -305,5 +305,14 @@ test('scheduled marker strings must be exact compact emitter bytes, never ambigu
     const copy=structuredClone(raw); markers(copy)[1].source=invalid;
     assert.throws(()=>tickReceipt(copy));
   }
+  // A valid marker cannot coexist with a shadowed marker string for the same request.
+  for (const hidden of [
+    good.replace('"event":"tallyman_scheduled_tick"', '"event":"tallyman_scheduled_tick","event":"unrelated"'),
+    good.replace('"event":"tallyman_scheduled_tick"', '"event":"\\u0074allyman_scheduled_tick","event":"unrelated"'),
+  ]) {
+    const copy=structuredClone(raw), extra=structuredClone(markers(copy)[1]);
+    extra.$metadata.id='shadowed-marker'; extra.source=hidden; append(copy,extra);
+    assert.throws(()=>tickReceipt(copy));
+  }
   assert.equal(tickReceipt(raw).observations.length,100);
 });
