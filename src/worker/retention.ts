@@ -3,7 +3,11 @@ const EPHEMERAL_AUDIT = "('queue_publication','queue_delivery','claim_recovered'
 const RECOVERY_INACTIVE = 'EXISTS(SELECT 1 FROM recovery_control WHERE id=1 AND active=0)';
 const jobSource = `FROM jobs j JOIN scans s ON s.id=j.scan_id
       WHERE s.scheduled_at<? AND s.state IN ('complete','partial','cancelled') AND j.state IN ('succeeded','failed','cancelled') AND (j.paid_attempts=0 OR j.started_at<?)`;
-const jobOrder = 'ORDER BY s.scheduled_at,j.id LIMIT 25';
+// In a young database SQLite can otherwise enumerate every terminal job even
+// though no scan is old enough. The indexed existence check makes the limit
+// zero only when the candidate set is necessarily empty. If a scan qualifies,
+// leave join planning and the original 25-row order alone.
+const jobOrder = 'ORDER BY s.scheduled_at,j.id LIMIT (25 * EXISTS(SELECT 1 FROM scans WHERE scheduled_at<?))';
 const summarySource = `FROM scan_summaries z JOIN scans s ON s.id=z.scan_id WHERE s.scheduled_at<?`;
 const summaryJobs = 'SELECT 1 FROM jobs j WHERE j.scan_id=z.scan_id AND j.keyword_id=z.keyword_id';
 const summaryOrder = 'ORDER BY s.scheduled_at,z.scan_id,z.keyword_id LIMIT 25';
@@ -41,5 +45,5 @@ export function retentionPreviewQuery(now: number) {
       (SELECT COUNT(*) FROM selected_summaries) AS summaries_count, (SELECT MIN(at) FROM selected_summaries) AS summaries_from, (SELECT MAX(at) FROM selected_summaries) AS summaries_to,
       (SELECT COUNT(*) FROM selected_audit) AS audit_count, (SELECT MIN(at) FROM selected_audit) AS audit_from, (SELECT MAX(at) FROM selected_audit) AS audit_to
       FROM recovery_control WHERE id=1`;
-  return { sql, params: [detail, paidDay, detail, audit] };
+  return { sql, params: [detail, paidDay, detail, detail, audit], cutoffs: { detail, audit } };
 }

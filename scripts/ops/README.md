@@ -39,7 +39,7 @@ It reports counts and inclusive UTC date ranges for at most the next 25 jobs,
 25 summaries (including those made eligible by the selected job deletions)
 and 100 ephemeral events. Job/summary dates are their scan's scheduled dates;
 audit dates are the events' creation dates. Empty categories have null ranges.
-An active recovery reports zero candidates. The result is a single read
+When no scan is old enough, an indexed date check skips the job search; the independent audit selection still runs. Once an old scan exists, the usual candidate checks apply. An active recovery reports zero candidates. The result is a single read
 snapshot, not approval or a guarantee of the next invocation's result if time
 or data changes. Keep this owner-only output private. This command neither
 runs cleanup nor changes schedule, pause or recovery controls.

@@ -109,7 +109,7 @@ test('retention preview is one read, bounded and matches actual local maintenanc
     summariesByScanDate: { count: 1, from: iso(first), to: iso(first) },
     auditByEventDate: { count: 100, from: iso(audit - 101), to: iso(audit - 2) } });
   assert.equal(reads, 1); assert.equal(countChanges(), changes); assert.equal(api.patchCalls, 0);
-  assert.equal(api.db.prepare(RETENTION_DELETE_JOBS).run(detail, paidDay).changes, result.jobsByScanDate.count);
+  assert.equal(api.db.prepare(RETENTION_DELETE_JOBS).run(detail, paidDay, detail).changes, result.jobsByScanDate.count);
   assert.equal(api.db.prepare(RETENTION_DELETE_SUMMARIES).run(detail).changes, result.summariesByScanDate.count);
   assert.equal(api.db.prepare(RETENTION_DELETE_AUDIT).run(audit).changes, result.auditByEventDate.count);
   assert.deepEqual(api.db.prepare("SELECT id FROM jobs WHERE scan_id IN ('candidate-b','boundary') ORDER BY id").all().map(row => row.id),
@@ -130,6 +130,19 @@ test('retention preview returns empty ranges during active recovery, and fails o
   await assert.rejects(operations.retentionPreview(), { code: 'retention_preview_unavailable' });
   operations.query = async () => [{ recovery_active: 0, jobs_count: 26, jobs_from: detail - 2, jobs_to: detail - 1 }];
   await assert.rejects(operations.retentionPreview(), { code: 'retention_preview_invalid' });
+});
+test('a recent-only ledger skips job cleanup but still previews and cleans expired ephemeral audit', async () => {
+  const { api, operations } = fixture();
+  const { detail, paidDay, audit } = retentionCutoffs(NOW);
+  addScan(api.db, 'at-cutoff', detail, 'manual:at-cutoff', 2);
+  api.db.exec("UPDATE scans SET state='partial'; UPDATE jobs SET state='cancelled';");
+  api.db.prepare("INSERT INTO audit_events VALUES('expired','queue_delivery','no-job',?,'{}')").run(audit - 1);
+  const result = await operations.retentionPreview();
+  assert.deepEqual(result.jobsByScanDate, { count: 0, from: null, to: null });
+  assert.equal(result.auditByEventDate.count, 1);
+  assert.equal(api.db.prepare(RETENTION_DELETE_JOBS).run(detail, paidDay, detail).changes, 0);
+  assert.equal(api.db.prepare(RETENTION_DELETE_AUDIT).run(audit).changes, 1);
+  assert.equal(api.db.prepare("SELECT COUNT(*) AS n FROM jobs").get().n, 4);
 });
 test('shared retention date cutoff clamps to the end of the target calendar month', () => {
   assert.equal(retentionCutoffs(Date.parse('2027-03-31T12:05:00Z') / 1000).detail, Date.parse('2026-02-28T12:05:00Z') / 1000);

@@ -83,7 +83,7 @@ export async function runOperations(repository: TallymanRepository, now: number,
   const { detail: cutoff, audit: auditCutoff } = retentionCutoffs(now);
   const retentionIndex = statements.length;
   statements.push(
-    repository.db.prepare(RETENTION_DELETE_JOBS).bind(cutoff, day),
+    repository.db.prepare(RETENTION_DELETE_JOBS).bind(cutoff, day, cutoff),
     repository.db.prepare(RETENTION_DELETE_SUMMARIES).bind(cutoff),
     repository.db.prepare(RETENTION_DELETE_AUDIT).bind(auditCutoff),
     repository.db.prepare(`INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json)

@@ -166,7 +166,7 @@ export class RemoteOperations {
   }
   async retentionPreview() {
     const now = this.now();
-    const { sql, params } = retentionPreviewQuery(now);
+    const { sql, params, cutoffs } = retentionPreviewQuery(now);
     const rows = await this.query(sql, params);
     requireValue(rows.length === 1 && [0, 1].includes(rows[0]?.recovery_active), 'retention_preview_unavailable');
     const row = rows[0];
@@ -178,7 +178,7 @@ export class RemoteOperations {
       return { count, from: from === null ? null : new Date(from * 1000).toISOString(), to: to === null ? null : new Date(to * 1000).toISOString() };
     };
     return { observedAt: new Date(now * 1000).toISOString(), recoveryActive: row.recovery_active === 1,
-      jobsByScanDate: range('jobs', 25, params[0]), summariesByScanDate: range('summaries', 25, params[2]), auditByEventDate: range('audit', 100, params[3]) };
+      jobsByScanDate: range('jobs', 25, cutoffs.detail), summariesByScanDate: range('summaries', 25, cutoffs.detail), auditByEventDate: range('audit', 100, cutoffs.audit) };
   }
   async unknownPage(cursor = '') {
     requireValue(cursor === '' || (typeof cursor === 'string' && cursor.length <= 512), 'invalid_cursor');
