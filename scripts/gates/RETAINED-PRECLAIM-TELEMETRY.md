@@ -70,3 +70,129 @@ pagination, oversized and duplicate-key metadata, denied routes, unsafe
 redirect, later inventory drift, and branch drift. Original preclaim suites
 remain unchanged. No actual API call or activation was performed by this
 source-only development.
+
+## Proposed next three byte-role contracts (design only)
+
+The five-record schema already names `forecastReceiptDigest`,
+`beforeReceiptDigest` and `afterReceiptDigest`, but no producer or reader
+currently defines their exact receipt bytes. The following is a proposed
+prospective contract for independently reviewed source work, **not** an
+interpretation of existing records or a claim that these three roles are
+associated. The current two-role reader, 20 unresolved slots and all
+admission/operation refusals stay unchanged.
+
+Use the existing bounded private `record` content-addressed asset kind for
+these small canonical records, not the existing `telemetry` kind used for
+raw queries. Each prospective record is exact UTF-8 pretty JSON (two-space
+indentation and trailing LF), with closed fields and producer-fixed field
+order. The outer SHA-256 always identifies the complete receipt bytes, never
+the digest of one referenced input or a GitHub asset ID. The same existing
+preclaim binding from `preclaim-record-contract.mjs` must be included in
+each receipt, match the independently read five-record binding exactly,
+and remain linked to the original custody and distinct preclaim native
+identity. A retained receipt may be privately associated by content only;
+a reconstructed object, matching digest or result label is never a
+replacement for the original bytes, actual producer or native evidence.
+
+### Forecast receipt
+
+Proposed exact outer fields: `schemaVersion:1`, `role:forecast`, `binding`,
+`forecastSha256`, `forecast`. The `forecast` field is the exact candidate
+object already defined by `derivePartialFreeHeadroom` in
+`partial-free-headroom.mjs`: schema version, source, target/source commit,
+observation time, `forecastProofSha256` and the twelve fixed quota rows.
+`forecastSha256` is the digest of the canonical original forecast input
+bytes, not of the outer receipt. Require all twelve exact unique quota IDs
+and scopes, positive safe-integer projected additions as the existing
+partial helper does, the existing minimum 7,350 Queue operations for 245
+jobs, exact per-ID agreement with the retained headroom record, matching
+source/target, and the existing one-hour/current-UTC-day rules from
+`validateHeadroom`. The proposed `headroom.forecastReceiptDigest` then
+refers only to the outer receipt. This extra envelope is proposed to bind
+the existing forecast bytes to the particular preclaim, not to change
+the accepted forecast or quota policy.
+
+The nested existing `forecastProofSha256` remains a distinct underlying
+measurement-proof reference, whose actual producer and byte semantics
+are not defined here. The existing candidate string
+`owner_reviewed_measured_forecast` is not proof of a review, measured
+amplification, or a current entitlement. A planning estimate (including
+the intentionally optimistic assumption) cannot be used as this measured
+input. Actual measured D1 amplification, daily metering coverage and the
+separate independent owner review are still required; this proposal does
+not produce any of them.
+
+### Before/after control readback receipts
+
+The existing `unclaimedPreclaimReadback` supplies a distinct in-process
+brand after two matching closed fact groups and repeated native checks.
+`coordinateUnclaimedBackgroundCandidate` calls it three times: before the
+33-minute wait, after that wait but before the two raw queries, and a final
+recheck after the second capture. Today that coordinator retains only the
+first/second raw bytes and time references; it cannot return any control
+receipt bytes or be used to reconstruct them.
+
+Proposed exact before fields: `schemaVersion:1`, `role:before_readback`,
+`binding`, `observation`. Proposed exact after fields:
+`schemaVersion:1`, `role:after_readback`, `binding`, `observation`,
+`finalObservation`. Each observation has only `completedAtMs`,
+`monotonicElapsedMs`, `reportedStepStartedAtMs` and `facts`. Copy the
+already validated fixed facts projection from each genuine unclaimed
+readback, with exactly `controls`, `counts`, `phases`, `months`, `rows`,
+`originalReleaseRaw`, `stableQueue`, `bindings`, `logging`; no native
+environment projection, credentials, owner/client metadata, raw adapter
+responses or new endpoint/target. Preserve the exact existing closed
+validation and private scope. The reported step start comes from
+`readPreclaimReportedStart` of the corresponding genuine controller;
+completion and monotonic elapsed are the original supplied coordinator
+references, not an inferred independent clock or runtime timestamp.
+
+A future source-only producer must keep these exact three independent
+branded readbacks privately until the complete existing coordinator
+sequence succeeds, with defensive copies and the existing same-native
+and same-facts requirements. Only then can it project the before and
+after receipt candidates. The proposed second receipt deliberately binds
+both the post-wait and final recheck to the single existing after-role
+slot. No fourth observation or new external digest slot is proposed.
+Compare all three full fact projections for equality, not just selected
+pause fields; never substitute a held-controller brand, reuse an earlier
+brand, or admit a serializable assertion as a genuine readback.
+
+For a future newly produced record only, propose
+`quiescence.observedAt` = before completion reference and
+`quiescence.capturedAt` = final completion reference. The raw capture
+window must match before/after completion references and the existing
+two-query/final-recheck sequence. Preserve the coordinator's current
+clock/order constraints, including the exact supplied wait, raw capture
+and final recheck ordering; the separate one-hour preclaim-to-claim
+contract is not extended by its 75-minute diagnostic limit.
+`beforeReceiptDigest` and `afterReceiptDigest` refer to the whole
+respective receipt, not the identical underlying facts, individual
+readbacks or the raw telemetry data. Distinct role and time references
+make role substitution refuse even where the facts are identically
+paused.
+
+### Scope and open decisions
+
+These are prospective byte-role proposals, not a newly approved producer,
+wire format, storage operation, live controller or claim. Independent
+source review should decide the proposed field order, exact scope and time
+mapping (in particular grouping the final readback with the after role)
+before an implementation. Do not reinterpret old unknown digest slots.
+The next isolated implementation would only retain private defensive
+copies from the already genuine in-process fixture coordinator and build
+these candidate receipts; tests should refuse role swaps, missing final
+recheck, source/binding or time drift, altered canonical bytes, quota
+missing/duplicate/changed additions, and proof/receipt digest confusion.
+A future retained association would need independent exact current custody,
+private inventory and byte readback checks, not simply trust this proposal.
+
+The actual forecast input's metered measurement/owner review and the
+secure separate native-only/read-adapter integration remain unresolved;
+those cannot be supplied by a source reviewer or a signed-in CLI alone.
+Any actual producer or retained proof must be explicitly qualified within
+the existing held scope. No new credential, access, storage, wait, query,
+dispatch, provider, claim, workload, deployment or recovery is authorized
+or implemented by this design. It establishes no actual timing,
+historical presence, physical backlog/quiescence, owner review, headroom
+or gate acceptance.
