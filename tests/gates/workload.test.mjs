@@ -288,3 +288,22 @@ test('a correlated intended tick does not hide or pass a high-CPU sample', () =>
   assert.equal(receipt.gateAcceptance,'not_evaluated');
   assert.equal(normalizeInvocations(events(raw),raw.scenario).filter(s=>s.cpuMs===16).length,1);
 });
+
+
+test('scheduled marker strings must be exact compact emitter bytes, never ambiguous JSON', () => {
+  const raw=tickCapture(), good=markers(raw)[1].source, value=JSON.parse(good);
+  for (const invalid of [
+    good.replace('"scheduledTimeMs":', '"scheduledTimeMs":1,"scheduledTimeMs":'),
+    good.replace('"event":', '"event":"wrong","event":'),
+    good.replace('"schemaVersion":1', '"schemaVersion":0,"schemaVersion":1'),
+    good.replace('"cron":"quarter_hour"', '"cron":"wrong","cron":"quarter_hour"'),
+    JSON.stringify(value,null,2),
+    good.replace('"cron":','"\\u0063ron":'),
+    good.slice(0,-1),
+  ]) {
+    assert.notEqual(invalid,good);
+    const copy=structuredClone(raw); markers(copy)[1].source=invalid;
+    assert.throws(()=>tickReceipt(copy));
+  }
+  assert.equal(tickReceipt(raw).observations.length,100);
+});

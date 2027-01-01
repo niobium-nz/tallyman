@@ -55,7 +55,9 @@ bytes with the matching digest plus an independently supplied first intended
 tick, reuses the original complete native-record/workload checks, and
 requires one exact marker per native request identity, exactly 100 distinct
 consecutive 15-minute intended ticks beginning at that supplied reference.
-It rejects missing/duplicate/foreign, shifted or malformed markers, retains
+String markers must exactly match the compact emitter bytes, so duplicate
+JSON members or alternate encodings cannot be silently parsed. It rejects
+missing/duplicate/foreign, shifted or malformed markers, retains
 the complete raw evidence identity and uses only hashed invocation/event
 references. A high CPU observation is not filtered or reclassified.
 It does not establish actual capture-window boundaries, source/current

@@ -23,6 +23,12 @@ function readMarker(source) {
   }
   fail(exact(value, ['event', 'schemaVersion', 'cron', 'scheduledTimeMs'])
     && value.schemaVersion === 1 && value.cron === 'quarter_hour' && tick(value.scheduledTimeMs));
+  // The string is the exact compact emitter representation. Comparing the
+  // original text before accepting the parsed object rejects duplicate
+  // members, alternate encodings, and other ambiguous marker strings.
+  if (typeof source === 'string') fail(source === JSON.stringify({
+    event: EVENT, schemaVersion: 1, cron: 'quarter_hour', scheduledTimeMs: value.scheduledTimeMs,
+  }));
   return value;
 }
 
