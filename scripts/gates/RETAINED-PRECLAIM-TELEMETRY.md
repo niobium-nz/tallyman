@@ -215,6 +215,50 @@ reader, epoch, admission, workflow or controller. No producer, credential,
 network, storage or actual observation is added. The actual measured
 forecast and independent review remain unresolved.
 
+### Proposed Queue configuration receipt (design only)
+
+The next narrow unassigned `quiescence.queueConfigDigest` slot has a
+concrete prospective source: `ownedPausedQueue` in
+`held-preclaim-readiness.mjs` already verifies fixed owned Queue and
+consumer metadata and returns its separate, exact `stableQueue`
+projection. The three genuine unclaimed coordinator readbacks must
+agree on that projection as part of their full facts equality. Unlike
+a backlog observation, this projection establishes only the candidate
+configuration shape.
+
+Propose exact canonical private record fields: `schemaVersion:1`,
+`role:queue_config`, `binding`, `beforeReceiptDigest`,
+`afterReceiptDigest`, `stableQueue`. The binding is the same exact
+prospective preclaim binding; the two digests refer to the complete
+before/after candidate receipt bytes, not the underlying raw telemetry.
+Copy only the already validated fixed `stableQueue` projection: its
+schema version, target, Queue identity/settings/producer and optional
+jurisdiction, and single normalized consumer identity/settings. Require
+the three projections in the before, after and final observations to
+match exactly, including target and consumer identity and the presence
+of optional jurisdiction. Use the existing validated binding and genuine
+source-derived receipt pair, not a supplied projection or new lookups.
+
+The proposed `queueConfigDigest` refers to the complete canonical
+role-specific receipt (existing private `record` asset kind). This is
+a distinct link to the configuration projection, **not** another
+independent observation or the hash of the raw provider envelope.
+Notably `ownedPausedQueue` already checks `delivery_paused:true` during
+each read, but its normalized output deliberately retains only the
+other settings. Do not manufacture a pause flag in the projection or
+infer physical Queue emptiness, continuity, zero inflight work,
+ingestion finality or actual elapsed chronology. The original readbacks'
+existing strict pause/control checks remain required and unchanged.
+
+This is a proposed future role definition for source review, not a new
+interpretation of any historical digest. The next isolated fixture
+implementation can construct bounded candidate bytes from the genuine
+completed unclaimed coordinator only, with exact before/after digest
+links and defensive copies; reject cloned/held candidates and caller
+scope/role substitution. Actual retained provenance and owner review
+remain separate. No new query, retention writer, access, actual record
+association, gate or effect path is defined or authorized by this design.
+
 ### Scope and open decisions
 
 These are prospective byte-role proposals, not a newly approved producer,
