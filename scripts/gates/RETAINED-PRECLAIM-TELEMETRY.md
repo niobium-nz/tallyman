@@ -250,14 +250,17 @@ infer physical Queue emptiness, continuity, zero inflight work,
 ingestion finality or actual elapsed chronology. The original readbacks'
 existing strict pause/control checks remain required and unchanged.
 
-This is a proposed future role definition for source review, not a new
-interpretation of any historical digest. The next isolated fixture
-implementation can construct bounded candidate bytes from the genuine
-completed unclaimed coordinator only, with exact before/after digest
-links and defensive copies; reject cloned/held candidates and caller
-scope/role substitution. Actual retained provenance and owner review
-remain separate. No new query, retention writer, access, actual record
-association, gate or effect path is defined or authorized by this design.
+This is a proposed future role definition, not a new interpretation of any
+historical digest. The pure isolated `derivePreclaimQueueConfigReceiptCandidate`
+now constructs bounded canonical candidate bytes from the genuine completed
+unclaimed coordinator only, with exact before/after receipt digest links,
+scope, closed stable projection and defensive fresh copies. Fictional tests
+verify optional jurisdiction, absence of the pause flag, identical projection,
+digest links, no extra adapter calls, and rejection of cloned/held candidates
+and caller scope/role substitution. Actual retained provenance and owner
+review remain separate; all actual pause/quiet/ingestion/authority flags
+remain unevaluated/false. No new query, retention writer, access, actual
+record association, gate or effect path is implemented or authorized.
 
 ### Scope and open decisions
 

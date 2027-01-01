@@ -506,6 +506,34 @@ test('proposed forecast receipt checks exact fictional nested bytes, binding, fu
  assert.throws(()=>derive({...params,coordinator:{...p}}));assert.throws(()=>derive({...params,referenceMs:start}));
  assert.deepEqual([x.f.calls.length,x.nativeCalls.length,state.queries.length,state.waits.length],calls);
 });
+test('proposed Queue config receipt projects only exact fictional stable metadata and before/after byte links; no pause or backlog claim',async t=>{
+ const {coordinateUnclaimedBackgroundCandidate,readUnclaimedBackgroundControlReceiptCandidates,coordinateHeldBackgroundCandidate}=await import('../../scripts/gates/held-background-coordinator.mjs');
+ const {derivePreclaimQueueConfigReceiptCandidate:derive}=await import('../../scripts/gates/preclaim-queue-config-receipt-candidate.mjs');
+ const pretty=v=>Buffer.from(JSON.stringify(v,null,2)+'\n'),hash=b=>createHash('sha256').update(b).digest('hex');
+ for(const jurisdiction of [undefined,'eu']){
+  const {x,args,state}=await unclaimedBackgroundFixture(t);if(jurisdiction!==undefined)x.f.queue.jurisdiction=jurisdiction;
+  const p=await coordinateUnclaimedBackgroundCandidate(args),c=readUnclaimedBackgroundControlReceiptCandidates(p);
+  const calls=[x.f.calls.length,x.nativeCalls.length,state.queries.length,state.waits.length];
+  const b=JSON.parse(c.beforeBytes),a=JSON.parse(c.afterBytes),q=b.observation.facts.stableQueue,r=derive({coordinator:p});
+  assert.deepEqual(q,a.observation.facts.stableQueue);assert.deepEqual(q,a.finalObservation.facts.stableQueue);
+  const expected={schemaVersion:1,role:'queue_config',binding:b.binding,beforeReceiptDigest:c.beforeDigest,afterReceiptDigest:c.afterDigest,stableQueue:q};
+  assert.deepEqual(r.queueConfigReceiptBytes,pretty(expected));assert.equal(r.queueConfigReceiptDigest,hash(pretty(expected)));
+  assert.notEqual(r.queueConfigReceiptDigest,c.beforeDigest);assert.notEqual(r.queueConfigReceiptDigest,c.afterDigest);
+  assert.equal(r.beforeReceiptDigest,c.beforeDigest);assert.equal(r.afterReceiptDigest,c.afterDigest);
+  assert.equal(Object.hasOwn(q.queue,'jurisdiction'),jurisdiction!==undefined);assert.equal(q.queue.jurisdiction,jurisdiction);
+  assert.deepEqual(Object.keys(q.queue.settings),['delivery_delay','message_retention_period']);
+  assert.equal(Object.hasOwn(q.queue.settings,'delivery_paused'),false);assert.equal(x.f.queue.settings.delivery_paused,true);
+  for(const key of ['effectAuthority','quiescenceVerified','headroomQualified','ownerReviewVerified'])assert.equal(r[key],false);
+  for(const key of ['actualPause','physicalBacklog','continuousHold','actualIngestionFinality'])assert.equal(r[key],'not_evaluated');
+  assert.equal(r.disposition,'queue_config_receipt_candidate_only');
+  r.queueConfigReceiptBytes[0]^=1;assert.deepEqual(derive({coordinator:p}).queueConfigReceiptBytes,pretty(expected));
+  assert.throws(()=>derive({coordinator:{...p}}));assert.throws(()=>derive({coordinator:p,role:'other'}));
+  assert.throws(()=>derive({coordinator:p,stableQueue:q}));assert.throws(()=>derive({coordinator:p,beforeReceiptDigest:c.afterDigest}));
+  assert.deepEqual([x.f.calls.length,x.nativeCalls.length,state.queries.length,state.waits.length],calls);
+ }
+ const held=await coordinatorFixture(t),hp=await coordinateHeldBackgroundCandidate(held.args);
+ assert.throws(()=>derive({coordinator:hp}));
+});
 test('unclaimed background rejects wrong native hold/credential, arbitrary adapter flags, early/late wait and clock drift, no query',async t=>{
  const {coordinateUnclaimedBackgroundCandidate}=await import('../../scripts/gates/held-background-coordinator.mjs');
  for(const change of [
