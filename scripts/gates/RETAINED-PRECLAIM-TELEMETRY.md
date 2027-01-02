@@ -703,3 +703,68 @@ an independent complete-account counter or finality watermark; absence
 does not establish zero. Actual current availability, full account
 coverage, cutoff/finality and proof qualification remain unknown. No
 request, new native producer or daily quota link is implemented.
+
+### Proposed reusable daily D1 reported-value projection (design only)
+
+The D1 Insights usage source above is **already implemented** by
+`captureD1Usage` in [usage-capture.mjs](../ops/usage-capture.mjs)
+and described in [operations documentation](../ops/README.md).
+It sends one bounded account query for UTC midnight inclusive to request
+second exclusive, sorted by rows read, limit 100. The existing response
+checks require nonempty below-cap rows, exact resolved UTC interval and
+returned count, descending read order, valid distinct database UUIDs,
+safe nonnegative counters, and exact selected/peer names whenever their
+IDs are present. It includes all returned database usage, including
+deleted databases, not merely the current inventory. Missing selected
+database is unknown. Its four metrics are explicitly measured **partial**:
+late completed batches are not bounded by the query response. The
+capture currently discards the raw page after deriving aggregates.
+No new endpoint or replacement daily usage semantics is needed.
+
+For future independent raw receipt verification, propose extraction of
+the existing response-to-reported-value logic into one reusable pure
+`projectReportedD1DailyUsage` source function, leaving the current
+operational capture as its only normal caller. The function accepts a
+supplied native envelope, the existing selected and peer database
+identity coordinates, and exact requested UTC start/end seconds. It
+returns only a closed categorical reported-values result: the four
+fixed local/account read/write values (safe nonnegative integers or
+null), with no raw names, identifiers, query transport, clock, retries
+or authority. The existing malformed/below-cap/identity/overflow and
+absent-owner behavior must be preserved exactly. The existing
+`captureD1Usage` still owns the query, clocks, errors and
+`known(...,'measured','partial',...)` / unknown aggregation; only its
+response projection is factored. No change to the endpoint, query
+parameters/order, authorization, runtime metrics, threshold handling,
+other usage modes or actual gate. Do not apply this function to
+actual external input here, or add a new native reader.
+
+Separately supplied future raw-receipt qualification needs the original
+independent custody/source identity, complete exact request window,
+response bytes and digest, and the existing trusted original source
+manifest/peer identity validation before accepting its projected
+partial report. A future private receipt can bind the exact supplied
+source/time and four partial reported values using the same pure
+projection, not another parser or a re-run of capture. That receipt
+still cannot fill the four measured-complete daily headroom
+`proofSha256` roles without separately supported authoritative
+current-day coverage/cutoff evidence. Matching amounts, a short list,
+no errors or delayed typical ingestion do not establish current
+complete amount or a safe upper bound. No assumed zero, estimated
+substitute, new permission, actual custody or authoritative producer
+is established. The private role and exact original-source reuse
+need separate review before a receipt implementation.
+
+Test obligations for this limited source extraction: preserve existing
+invented capture tests and result/quality/coverage/reason behavior; add
+direct pure fixture tests for exact inclusive/exclusive UTC bounds,
+below-cap rules, malformed/duplicate UUID/identity/window, missing owned
+row, deleted/unrelated row inclusion, safe aggregation and overflow.
+Prove the extracted result does not establish measured-complete usage
+and no default network, clock, output/store, native producer or gate
+path is added. The future independent raw receipt must additionally
+reject ambiguous original wire bytes and contradictory recognized
+envelope/row flags; those are review obligations for the future
+receipt, not a change to the existing operational usage behavior in
+this extraction. No live capture, acquisition, actual role association,
+admission, provider spend, release or recovery is authorized or invoked.
