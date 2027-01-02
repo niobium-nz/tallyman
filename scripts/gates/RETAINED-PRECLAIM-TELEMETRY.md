@@ -440,3 +440,121 @@ dispatch, provider, claim, workload, deployment or recovery is authorized
 or implemented by this design. It establishes no actual timing,
 historical presence, physical backlog/quiescence, owner review, headroom
 or gate acceptance.
+
+### Proposed independent positive ingestion witness receipt (design only)
+
+The remaining `ingestionWitnessDigest` needs a positive observation, not
+a reinterpretation of zero background events or the existing eleven
+aggregate status reads. The protected status diagnostic validates a fixed
+authenticated GET and exact compact paused status body, but does not
+retain a per-request native correlation. Its existing context, request
+count, output and permission boundaries must not change or be reused
+as a preclaim capture path.
+
+The official [Workers Logs invocation fields and Fetch request data](https://developers.cloudflare.com/workers/observability/logs/workers-logs/#fetch-request-data)
+describe native request headers, URL/method, response status, Worker,
+version, handler, outcome and event/request identities. An independently
+generated non-secret request correlation can therefore be a prospective
+link to a positive invocation, if the exact deployed header representation
+is separately qualified. Ray IDs alone are [not guaranteed unique](https://developers.cloudflare.com/fundamentals/reference/cloudflare-ray-id/);
+do not use them, event IDs, trace IDs, nearest timestamps or status counts
+as substitutes for that link. The [Query Builder](https://developers.cloudflare.com/workers/observability/query-builder/#query-telemetry-via-the-rest-api)
+describes typical ingestion latency, not an authoritative finality
+watermark. One positive match is not a bound on unseen events.
+
+Propose two separately supplied, private, canonical records linked to the
+genuine completed unclaimed coordinator's existing binding and quiet
+tail references. For a future separately qualified request producer, use
+one existing fixed authenticated
+`GET https://staging.tallyman.niobium.co.nz/api/v1/status` without
+redirect, query parameters or provider activity. Add only the proposed
+`x-tallyman-observation-id` request header, an independently generated
+fresh nonzero 128-bit random value encoded as 32 lowercase hexadecimal
+characters. It is a non-secret correlation value, never a credential,
+authorization or ownership assertion; keep it within private evidence. Do not implement or send that
+request in this source package. The proposed closed request receipt
+fields are `schemaVersion:1`, `role:preclaim_ingestion_request`,
+`binding`, `method`, `url`, `correlationId`,
+`requestStartedAtMs`, `requestCompletedAtMs`, `responseStatus`, and
+`statusBody` (exact compact UTF-8 JSON string). Require the exact fixed
+method/URL and request receipt `responseStatus === 200`, matching source
+commit from the genuine control readback,
+and the existing status producer's fixed schema version `'3'`
+(`src/worker/api.ts`, three migrations at this exact base), not an
+invented schema field on the readback. Use the existing closed paused
+status shape/zero counts, canonical UTC checkedAt within the existing
+five-minute response tolerance and null or canonical UTC lastDispatcherAt.
+Require a supplied request duration at most ten seconds,
+strictly positive, within the coordinator's quiet-tail reference ending
+at the completed second readback. The supplied clocks are not actual
+elapsed chronology. No request/response header collection, Access
+identity/secret, credential or request body belongs in this receipt.
+
+A distinct future native telemetry producer must retain the exact original
+private invocation response with query context, rather than construct
+an event from the request receipt. Propose closed supplied capture fields
+`schemaVersion:1`, `role:preclaim_ingestion_native_capture`,
+`binding`, `window`, `queryStartedAtMs`, `capturedAtMs`, and
+`page`. The window is exactly `{workerName,allVersions,handler,eventType,
+fromMs,toMs,headerName,correlationId}`, derived from the existing
+coordinator target/quiet-tail bounds and the request receipt: all versions,
+Fetch handler, native `cf-worker-event`, constant proposed correlation
+header, exact proposed value. A future independently verified query must
+not filter to a favorable version, status or outcome; its exact
+authorized query selector, returned wire shape and native provenance
+remain unqualified. Require a complete single page with exactly one
+matching native invocation, exact declared matching-event count, no
+ambiguous/truncated/error/continuation or non-unit sampling indication,
+the existing strict response metadata checks and bounded source capture.
+Query references must start at least two minutes after the observation
+window (at most ten minutes), finish within three minutes, and not
+exceed the exact final readback reference. Require exact matching current
+Worker/version, Fetch invocation, documented native metadata request ID
+and distinct event ID, successful outcome and exact native response
+status 200 equal to the request receipt responseStatus, exact GET URL/method, and event timestamp within the supplied request
+bracket. The timestamp is only a conservative candidate check, not
+an authoritative invocation start/end clock. Native header shape for
+the **fictional candidate** is `$workers.event.request.headers` as an
+object with exactly one case-insensitive occurrence of the proposed
+lowercase header name, holding the exact scalar value. Do not normalize
+aliases, accept arrays/joined values, missing/replaced/redacted content,
+duplicate member names, or infer identity from any other field. The
+actual native representation and whether the header survives are
+explicitly unverified; refuse unsupported actual shape rather than
+adopt this fictional shape as established provenance. Other native
+fields/headers remain in the separately protected raw evidence; no
+unrelated data or header values are projected into the receipt.
+
+Both input wrappers are exactly `{sha256,bytes}`. Independently check
+bounded canonical JSON with fatal UTF-8, exact hash and no ambiguous
+member representations; cap request record to 64 KiB including a
+16 KiB compact status body and native record to the existing 8 MiB
+private page limit. Require matching fixed binding and distinct input
+digests. The proposed outer canonical candidate record fields are
+`schemaVersion:1`, `role:ingestion_witness`, `binding`,
+`beforeReceiptDigest`, `afterReceiptDigest`, `requestReceiptSha256`,
+`nativeCaptureSha256`, `correlationSha256`, `nativeRequestIdSha256`
+and `nativeEventIdSha256`, using exact independently supplied bytes
+and hashes of the validated identities. It is a distinct candidate
+digest for the existing quiescence record's ingestion slot, not a
+physical or historical association. A separate pure reader may check
+candidate consistency after the six existing links, with invented
+fixtures, no default transport or actual proof. Reject mismatched
+binding, correlation, version, time, wrong or mismatched request/native
+response status (including matching non-200), other HTTP facts, noncanonical record,
+wrong/duplicate/missing event, malformed or alternate header shape,
+sampling/truncation/error indications, forged/held coordinator,
+inconsistent digest and role substitution.
+
+This design resolves a possible byte/link contract for **one positive
+same-target ingestion candidate**, not the actual independent request
+or native capture producer. It establishes neither continuous hold,
+physical emptiness, complete native ingestion or currentness, account
+log headroom through daily resets, actual evidence custody, owner review
+nor gate/effect authority. Actual protected acquisition, verified
+response provenance, clock bounds, raw private custody, independently
+qualified producer/shape and authoritative finality or independently
+accepted bounds still require separate evidence. No capture, new route,
+network, storage, runtime change, permission, workload, release or
+recovery is implemented or authorized here. All existing acceptance
+and refusal conditions remain.
