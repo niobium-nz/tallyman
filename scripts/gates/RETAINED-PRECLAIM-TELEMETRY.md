@@ -393,6 +393,20 @@ rows, forged/held coordinator, corrupt/missing/extra inputs and no extra
 adapter calls. The new result remains supplied-candidate only with actual
 ledger origin, replay, ingestion and authority unevaluated/false.
 
+A separate fixture in the existing readback suite now extracts and checks
+the exact five read-only SELECT literals and bounded evidence parameter
+from the published recovery preparation source, without invoking that
+operational method. It executes those exact selectors against the real
+migration schema in an invented in-memory SQLite database with
+query-only enabled, and constructs the three independently supplied
+fixture inventories from the selected rows, not the coordinator counts.
+Zero-value reservation rows, preserved paid-evidence rows and permanent
+slot rows are independently discovered and each make the pristine-cohort
+candidate refuse. The fixture checks no SQL changes or recovery-control
+change. This establishes the local selector/schema relationship only,
+not native D1 consistency/completeness, actual row acquisition, the
+future protected producer or recovery acceptance.
+
 This is an explicit prospective design choice, not an existing retained
 wire format, actual observation, comprehensive row acquisition, ledger
 proof, owner review, physical queue state, uninterrupted quiet or

@@ -656,6 +656,84 @@ test('proposed supplied independent ledger snapshots require full exact fictiona
  const held=await coordinatorFixture(t),hp=await coordinateHeldBackgroundCandidate(held.args);
  assert.throws(()=>verify({...params,coordinator:hp}));
 });
+test('existing recovery SELECT projections independently supply fictional preclaim ledger rows from actual SQLite schema, not counts',async t=>{
+ const {DatabaseSync}=await import('node:sqlite'),{readFileSync,readdirSync}=await import('node:fs');
+ const {coordinateUnclaimedBackgroundCandidate,readUnclaimedBackgroundControlReceiptCandidates}=await import('../../scripts/gates/held-background-coordinator.mjs');
+ const {derivePreclaimQueueConfigReceiptCandidate}=await import('../../scripts/gates/preclaim-queue-config-receipt-candidate.mjs');
+ const {derivePreclaimWorkerConfigReceiptCandidate}=await import('../../scripts/gates/preclaim-worker-config-receipt-candidate.mjs');
+ const {verifyPreclaimLedgerReceiptCandidate:verify}=await import('../../scripts/gates/preclaim-ledger-receipt-candidate.mjs');
+ const {x,args,state}=await unclaimedBackgroundFixture(t),p=await coordinateUnclaimedBackgroundCandidate(args),c=readUnclaimedBackgroundControlReceiptCandidates(p),
+  queue=derivePreclaimQueueConfigReceiptCandidate({coordinator:p}),worker=derivePreclaimWorkerConfigReceiptCandidate({coordinator:p});
+ const calls=[x.f.calls.length,x.nativeCalls.length,state.queries.length,state.waits.length],b=JSON.parse(c.beforeBytes),a=JSON.parse(c.afterBytes),binding=b.binding;
+ const pretty=v=>Buffer.from(JSON.stringify(v,null,2)+'\n'),hash=bytes=>createHash('sha256').update(bytes).digest('hex');
+ // Test-only exact source literal extraction. Never invoke prepareRecovery,
+ // a native transport, or any operational method. Refuse unsupported SQL
+ // source drift before executing the fixed SELECTs on a fictional memory DB.
+ const source=readFileSync(new URL('../../scripts/ops/control.mjs',import.meta.url),'utf8'),tick=String.fromCharCode(96);
+ function sql(name,quote,suffix,expected){
+  const start='const '+name+' = await this.query('+quote,end=quote+suffix;
+  assert.equal(source.split(start).length,2);const from=source.indexOf(start)+start.length,to=source.indexOf(end,from);
+  assert.ok(to>from);const value=source.slice(from,to);
+  assert.equal(value.replace(/\s+/g,' ').trim(),expected);
+  return value;
+ }
+ const selects={
+  totals:sql('totals',tick,');',"SELECT kind,group_key,SUM(amount) AS reserved_microusd FROM ( SELECT 'month' AS kind,budget_month AS group_key,SUM(reserved_microusd) AS amount FROM scans GROUP BY budget_month UNION ALL SELECT 'phase',spend_phase,SUM(reserved_microusd) FROM scans GROUP BY spend_phase UNION ALL SELECT kind,group_key,amount_microusd FROM recovery_reservations) GROUP BY kind,group_key ORDER BY kind,group_key LIMIT 1001"),
+  policies:sql('policies',"'",');','SELECT month,cap_microusd,policy_revision FROM monthly_budgets ORDER BY month LIMIT 1001'),
+  phase:sql('phase','"',');',"SELECT cumulative_cap_microusd FROM spending_phases WHERE id='development'"),
+  evidence:sql('observed',tick,', [now - 7 * 86400]);',"SELECT id,scan_id,state,started_at,provider_task_id FROM jobs WHERE paid_attempts=1 AND (started_at>=? OR state IN ('request_started','unknown')) UNION ALL SELECT job_id AS id,scan_id,prior_state AS state,started_at,provider_task_id FROM recovery_evidence ORDER BY id LIMIT 5001"),
+  slots:sql('slots',tick,');',"SELECT business_id,schedule_slot FROM scans UNION SELECT business_id,schedule_slot FROM recovery_slots ORDER BY business_id,schedule_slot LIMIT 10001")
+ };
+ function database(extra){
+  const db=new DatabaseSync(':memory:');t.after(()=>db.close());db.exec('PRAGMA foreign_keys=ON');
+  const dir=new URL('../../migrations/',import.meta.url);
+  for(const name of readdirSync(dir).filter(n=>n.endsWith('.sql')).sort())db.exec(readFileSync(new URL(name,dir),'utf8'));
+  for(const row of x.f.rows.months)db.prepare('INSERT INTO monthly_budgets(month,cap_microusd,policy_revision) VALUES(?,?,?)').run(row.month,row.cap_microusd,row.policy_revision);
+  db.prepare("UPDATE spending_phases SET cumulative_cap_microusd=? WHERE id='development'").run(x.f.rows.controls[0].development_cap);
+  if(extra)db.exec(extra);
+  db.exec('PRAGMA query_only=ON');
+  assert.equal(db.prepare('PRAGMA query_only').get().query_only,1);
+  return db;
+ }
+ function inventory(db,reference){
+  const changes=db.prepare('SELECT total_changes() AS n').get().n,
+   state={...db.prepare('SELECT * FROM recovery_control WHERE id=1').get()},phase=db.prepare(selects.phase).all();
+  assert.equal(phase.length,1);
+  const value={totals:db.prepare(selects.totals).all(),policies:db.prepare(selects.policies).all(),developmentCap:phase[0].cumulative_cap_microusd,
+   evidence:db.prepare(selects.evidence).all(Math.floor(reference/1000)-7*86400),slots:db.prepare(selects.slots).all()};
+  assert.equal(db.prepare('SELECT total_changes() AS n').get().n,changes);
+  assert.deepEqual({...db.prepare('SELECT * FROM recovery_control WHERE id=1').get()},state);
+  return JSON.parse(JSON.stringify(value));
+ }
+ function supplied(db){
+  const values=[['before',b.observation],['after',a.observation],['final',a.finalObservation]].map(([phase,observation])=>({
+   schemaVersion:1,role:'preclaim_ledger_snapshot',binding,phase,readbackCompletedAtMs:observation.completedAtMs,
+   inventory:inventory(db,observation.completedAtMs)}));
+  const snapshots=values.map(value=>{const bytes=pretty(value);return {sha256:hash(bytes),bytes};});
+  const expected=pretty({schemaVersion:1,role:'ledger',binding,beforeReceiptDigest:c.beforeDigest,afterReceiptDigest:c.afterDigest,
+   snapshots:values.map((snapshot,i)=>({sha256:snapshots[i].sha256,snapshot}))});
+  const q={schemaVersion:1,state:'candidate_retained',binding,observedAt:c.observedAt,capturedAt:c.capturedAt,markerRowsDigest:binding.markerRowsDigest,
+   beforeReceiptDigest:c.beforeDigest,afterReceiptDigest:c.afterDigest,firstRawDigest:p.observation.firstRawDigest,secondRawDigest:p.observation.secondRawDigest,
+   ingestionWitnessDigest:'e'.repeat(64),ledgerDigest:hash(expected),queueConfigDigest:queue.queueConfigReceiptDigest,workerConfigDigest:worker.workerConfigReceiptDigest};
+  const quiescenceBytes=pretty(q);
+  return {values,params:{coordinator:p,snapshots,quiescenceBytes,quiescenceSha256:hash(quiescenceBytes)},expected};
+ }
+ const good=supplied(database());
+ assert.ok(good.values.every(v=>v.inventory.totals.length===0&&v.inventory.evidence.length===0&&v.inventory.slots.length===0));
+ assert.ok(good.values.every(v=>v.inventory.policies.length===x.f.rows.months.length));
+ const r=verify(good.params);assert.deepEqual(r.ledgerReceiptBytes,good.expected);
+ assert.equal(r.actualLedger,'not_evaluated');assert.equal(r.actualNoPaidReplay,'not_evaluated');assert.equal(r.effectAuthority,false);
+ for(const [kind,statement] of [
+  ['totals',"INSERT INTO recovery_reservations VALUES('fictional-recovery','phase','development',0,1)"],
+  ['evidence',"INSERT INTO recovery_evidence(recovery_id,job_id,scan_id,prior_state,started_at,provider_task_id) VALUES('fictional-recovery','fictional-job','fictional-scan','unknown',1,NULL)"],
+  ['slots',"INSERT INTO recovery_slots VALUES('fictional-business','fictional-slot','fictional-recovery')"]
+ ]){
+  const bad=supplied(database(statement));
+  assert.ok(bad.values.every(v=>v.inventory[kind].length===1),kind+' was not independently read');
+  assert.throws(()=>verify(bad.params),{code:'preclaim_ledger_receipt_candidate_unverified'});
+ }
+ assert.deepEqual([x.f.calls.length,x.nativeCalls.length,state.queries.length,state.waits.length],calls);
+});
 test('unclaimed background rejects wrong native hold/credential, arbitrary adapter flags, early/late wait and clock drift, no query',async t=>{
  const {coordinateUnclaimedBackgroundCandidate}=await import('../../scripts/gates/held-background-coordinator.mjs');
  for(const change of [
