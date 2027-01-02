@@ -110,14 +110,14 @@ async function verifyNative(env,fetcher,qualification,status=false,preclaim=fals
  const rules=config.protection_rules;
  check(Array.isArray(rules)&&(rules.length===0||(rules.length===1&&rules[0]?.type==='branch_policy'&&Object.keys(rules[0]).every(k=>['type','id','node_id'].includes(k)))), 'gate_controller_environment_invalid');
  check(config.name==='staging'&&id(config.id)&&config.deployment_branch_policy?.custom_branch_policies===true&&config.deployment_branch_policy.protected_branches===false&&
-  branches.total_count===1&&branches.branch_policies?.length===1&&branches.branch_policies[0].type==='branch'&&branches.branch_policies[0].name==='main','gate_controller_environment_invalid');
+  branches.total_count===1&&(!strict||Array.isArray(branches.branch_policies))&&branches.branch_policies?.length===1&&branches.branch_policies[0].type==='branch'&&branches.branch_policies[0].name==='main','gate_controller_environment_invalid');
  const flowMeta=await get('/actions/workflows/'+flow.path.split('/').at(-1));
  check(id(flowMeta.id)&&flowMeta.path===flow.path&&flowMeta.name===flow.name&&flowMeta.state==='active');
  const run=await get('/actions/runs/'+identity.runId+'/attempts/1');
  check(run.id===Number(identity.runId)&&run.workflow_id===flowMeta.id&&run.path===flow.path&&run.event==='workflow_dispatch'&&
   run.head_branch==='main'&&run.head_sha===identity.commit&&run.run_attempt===1&&run.display_title===(preclaim?preclaimFlow.title:status?'Tallyman staging gate hold status':qualification?'Tallyman staging controller qualification':job==='epoch-claim'?'Tallyman staging gate epoch claim':'Tallyman staging gate phase: '+phase)&&run.status==='in_progress'&&run.conclusion===null&&sameRepo(run.repository)&&sameRepo(run.head_repository));
  const listed=await get('/actions/runs/'+identity.runId+'/attempts/1/jobs?per_page=100');
- check(listed.total_count===1&&listed.jobs?.length===1,'gate_controller_job_unverified');
+ check(listed.total_count===1&&(!strict||Array.isArray(listed.jobs))&&listed.jobs?.length===1,'gate_controller_job_unverified');
  const j=listed.jobs[0],steps=Array.isArray(j.steps)?j.steps:[],named=steps.filter(s=>s.name===flow.step);
  check(id(j.id)&&j.name===job&&j.run_id===run.id&&(j.run_attempt===undefined||j.run_attempt===1)&&j.head_sha===identity.commit&&j.head_branch==='main'&&
   j.status==='in_progress'&&j.conclusion===null&&named.length===1&&named[0].status==='in_progress'&&named[0].conclusion===null&&

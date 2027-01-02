@@ -263,6 +263,7 @@ test('strict qualification repeats its own exact native context and rejects bran
 
 test('strict held native groups reject wire ambiguity, metadata drift and changed input; distinct genuine pair only',async t=>{
  for(const kind of ['gate-phase','epoch-claim']){
+ for(const [path,key] of [['/environments/staging/deployment-branch-policies?per_page=100','branch_policies'],['/actions/runs/12/attempts/1/jobs?per_page=100','jobs']]){const malformed=await fixture(t,kind),value=malformed.routes[path][key];malformed.routes[path][key]={length:1,0:value[0]};await assert.rejects(run(malformed));}
  const f=await fixture(t,kind),a=await run(f),b=await run(f);assert.ok(sameVerifiedGateController(a,b));assert.ok(!sameVerifiedGateController(a,a));assert.ok(!sameVerifiedGateController(a,{...b}));
  f.routes['/environments/staging'].id++;const changed=await run(f);assert.deepEqual(changed,a);assert.ok(!sameVerifiedGateController(changed,a));
  for(const edit of [x=>x.routes['/environments/staging'].id++,x=>x.routes['/environments/staging'].protection_rules=[],x=>x.routes['/actions/runs/12/attempts/1/jobs?per_page=100'].jobs[0].steps[0].started_at='2026-12-30T00:00:04Z',x=>x.env.GH_TOKEN='changed']){
