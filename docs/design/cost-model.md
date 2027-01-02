@@ -71,6 +71,122 @@ A message below 64 KB normally costs one write, one read, and one delete. Baseli
 
 A local guard must account for publications, deliveries, retries, and repair attempts and stop creating additional work before the configured envelope is exhausted. Metrics can lag and provider retries may already be in flight, so this is a conservative operational guard rather than an exact platform counter. No infinite repair loops. Preserve pending work in D1 if dispatch is paused. Because Free retention is 24 hours, an empty Queue does not prove that all jobs completed.
 
+### Proposed local exceptional-delivery accounting hardening (source design only)
+
+This corrects an existing conservative **application estimate**, not the
+account-wide measurement or a platform cap guarantee. The accepted
+[risk-managed Free capacity](free-capacity-acceptance.md) criterion retains
+this distinct local conservative envelope; incomplete external telemetry
+does not excuse known local pressure or permit unbounded new work.
+`dispatchPending` reserves three estimated operations before each owned
+publication, and `reserveDeliveryOperations` conditionally records two
+estimated operations for a valid first delivery. However, a delivered
+message has already incurred the platform read before that reservation.
+The ordinary consumer acknowledges invalid first messages and
+budget-refused valid deliveries without any local debit, and requests a
+retry for extra messages in a drifted batch without local debit. A
+refused debit must not become a provider or replay admission. The existing
+`reserveDeliveryOperations` also returns null for a false/malformed
+acknowledgement, so this design must distinguish a successfully confirmed
+zero-row reservation refusal from an uncertain write response before
+classifying an exceptional delivery, rather than potentially debit twice. The
+external recovery/expired-benchmark ack-only exits intentionally avoid
+D1 writes: never alter those exits merely to count operations.
+
+The [queue limits](https://developers.cloudflare.com/queues/platform/limits/)
+allow 128 KB per message including internal metadata, at most 100
+messages per consumer batch. [Queue pricing](https://developers.cloudflare.com/queues/platform/pricing/)
+counts each read/delete per 64 KB chunk (decimal KB); a retry counts
+another read. The normal owned message shape is small, but already
+received unbound/exceptional messages' original byte size is unknown.
+Use **four estimated operations per exceptional received message**
+(two chunks, conservative read plus delete) rather than infer the
+size from parsed content. This is an intentionally conservative local
+charge for that observed delivery, not proof of the actual costs; later
+retries, unobserved deliveries, midnight boundaries, unrecorded external
+producers and physical persistence remain separate risks.
+
+Propose a narrow aggregate-only `queue_unreserved_delivery` audit event,
+fixed subject `queue-accounting`, generated local UUID, exact
+`{estimatedOps,receivedMessages,reason}` with positive safe integer
+count 1..100, estimate exactly four times count, reason one of
+`extra_batch`, `invalid_message`, `delivery_budget`. No body, message
+ID, customer/job/scan identifier, external API response or raw payload
+may be retained. Use at most one extra-batch aggregate debit and one
+first-message exceptional debit per invocation, no per-message loop
+of database writes. An impossible unbounded/invalid batch count is not
+converted to an invented debit or admitted as normal first-message work.
+No change to configured native batch/retry limits. A debit is a best-effort accounting of an already
+received operation, so it does not enforce the 7,500 threshold on the
+insert itself; a count already consumed may legitimately push the
+estimate beyond the threshold. Both existing publication and delivery
+reservations and the operations warning/stop query must use the same
+closed SQL event-type set of three fixed literals (no caller names); existing normal `queue_publication`
+(+3) and `queue_delivery` (+2, per-job/publication link and exact
+existing role) remain unchanged. No new table, quota/threshold increase,
+measured-source label, activation, payment, recovery or capture route.
+Keep the new aggregate event in the same bounded 90-day cleanup class,
+never remove a current-day debit to make space for work. The existing
+workload evidence reader must not accept it as a normal linked delivery
+or reinterpret an anomalous run as successful.
+
+The new insert is conditional on `recovery_control.active=0` in the
+same statement and attempted only after the existing external lock and
+actual benchmark expiry checks, using the existing supplied operation
+clock for the UTC-day estimate. Preserve the existing early ack-only
+path without additional read/write when recovery/expiry is present;
+require no new paid work or accounting writes after observed expiry.
+Keep normal delivery reservation semantics and its exact evidence
+recording, adding an atomic inactive-recovery guard to prevent a stale
+external-binding observation from allowing that accounting write during
+an active database barrier. Require `success === true` and exact safe
+`meta.changes` 0 or 1; only confirmed 0 yields ordinary refusal/null.
+Any thrown/failed/malformed acknowledgement is unconfirmed, not a null
+proof; return a categorical error through the existing bounded consumer
+retry/containment path without another debit. No recovery-lock removal
+or bypass.
+
+For a drifted batch, try the bounded extra-message aggregate debit once
+before the existing extra retry loop; recheck actual benchmark expiry
+before further Queue calls, and if expired acknowledge the still-unhandled
+messages only. On missing/failed/ambiguous aggregate debit, preserve
+existing extra deferral, but do not allow first-message paid work:
+acknowledge it with a fixed incomplete accounting reason without
+replaying the failed accounting write. For an invalid first message,
+try one bounded debit then keep the existing poison-message ack even
+if the write fails; never retry poison due to a new accounting failure.
+For a definitely budget-refused first delivery (normal reservation
+returns null), try one debit then keep existing ack/no-provider behavior. The same
+atomic inactive-recovery predicate may legitimately cause both confirmed
+zero-row results; no actual accounting write or paid work follows.
+An ambiguous/failed normal reservation keeps its existing failure path,
+no blind replay of that reservation or invented debit certainty.
+The helper catches its own write errors and returns only a boolean;
+no raw error or extra network path. Recheck existing deadline after
+new awaits, no new retries of a failed debit and no claimed complete
+ledger if a D1 write fails or a bound is unavailable. A provider attempt
+still requires the existing successful normal reservation, valid job,
+claim, persistence and paid-intent guards. Normal valid batch-size-one
+admission has no extra query; only exceptional paths add bounded work.
+
+Fictional test obligations: known invalid/oversized unknown-shape and
+extra-message deliveries debit the conservative amount and contribute
+to both shared admission and operations stop/warning; definitely
+refused valid delivery records consumed estimate while leaving its job
+pending and never calls provider. Demonstrate no duplicate normal
+delivery charge, no raw data, strict count bounds, no new work after
+failed/ambiguous extra debit, unconfirmed normal acknowledgement
+(including false or malformed `meta.changes` with hypothetical commit)
+without another debit; invalid ack remains unchanged on write failure. Recovery lock, active D1 barrier and expired benchmark
+paths must not write new accounting or permit provider work; expiry
+after debit must not introduce retries. Preserve existing normal and
+lost-hint/duplicate/recovery/capture fixture behavior, including
+unqualified anomalous gate results and exact old receipt shapes.
+Check retention only removes old eligible debits; ordinary CPU and
+D1/Queue operational acceptance remain separately unqualified. Review
+this exact design before code; no actual delivery, external service,
+new release or gate-policy change follows.
+
 ### Database write and storage estimates
 
 Use **30-60 billed row writes per logical job** as an initial engineering estimate, including job state transitions, observation/accounting records, and index write amplification. This is unmeasured until implementation; inspect D1 `rows_written` metadata with the actual schema. For 245 jobs, this gives **7,350-14,700 writes/scan**, plus planning, repairs, retention deletion, and normal administration. Indexes reduce read costs but add written rows whenever indexed values change. The 10x Queue contingency must not be mistaken for permission to multiply all D1 writes by ten: that would exceed the Free write limit at the upper estimate.
