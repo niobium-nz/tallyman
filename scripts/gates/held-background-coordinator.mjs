@@ -3,7 +3,7 @@ import {isDeepStrictEqual as same} from 'node:util';
 import {createHash} from 'node:crypto';
 import {isVerifiedRetainedCustody} from './original-custody-rehydrate.mjs';
 import {heldPreclaimReadiness,isVerifiedHeldPreclaimReadiness,unclaimedPreclaimReadback,isVerifiedUnclaimedPreclaimReadback} from './held-preclaim-readiness.mjs';
-import {readControllerReportedStart,requireControllerReportedStepStarted,readPreclaimReportedStart,sameVerifiedPreclaimNative} from './controller-provenance.mjs';
+import {readControllerReportedStart,requireControllerReportedStepStarted,sameVerifiedGateController,readPreclaimReportedStart,sameVerifiedPreclaimNative} from './controller-provenance.mjs';
 import {acquireHeldBackgroundCandidate,proposeHeldBackgroundObservation,acquireUnclaimedBackgroundCandidate,proposeUnclaimedBackgroundObservation} from './held-background-observation.mjs';
 import {gateError} from './private-files.mjs';
 
@@ -28,8 +28,8 @@ export async function coordinateHeldBackgroundCandidate({custody,env,api,ghFetch
  return coordinateWindow({unchanged,wait,wallNow,monotonicNow,readFacts:()=>heldPreclaimReadiness({custody,env,api:fixedApi,ghFetch,load}),
   verifyRead:(value,at)=>{
    fail(isVerifiedHeldPreclaimReadiness(value));const timing=readControllerReportedStart(value.controller);
-   if(timing!==null)requireControllerReportedStepStarted({controller:value.controller,atMs:at.wall});return timing;
-  },sameNative:()=>true,
+   fail(timing!==null);requireControllerReportedStepStarted({controller:value.controller,atMs:at.wall});return timing;
+  },sameNative:sameVerifiedGateController,
   acquire:args=>acquireHeldBackgroundCandidate({custody,token:env.CLOUDFLARE_API_TOKEN,fetcher,...args}),
   propose:args=>proposeHeldBackgroundObservation({custody,...args}),
   disposition:'held_background_coordinator_candidate_only',store:captured});

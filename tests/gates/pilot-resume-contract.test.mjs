@@ -124,8 +124,9 @@ test('exact genuine pilot prefix/current native controller binds existing fixed 
 });
 test('forged prefix/controller, genuine wrong phase/source/reused run, missing or mismatched timing refuse',async t=>{
  const x=await pilot(t);
+ await assert.rejects(controller(t,x.f,{timing:false}));
  const others=[{prefix:{...x.prefix}},{controller:{...x.controller}},{prefix:verifyPhasePrefix({custody:x.f.custody,epoch:x.epoch,phases:[]})},
- {controller:await controller(t,x.f,{phase:'pilot-start'})},{controller:await controller(t,x.f,{runId:'104'})},{controller:await controller(t,x.f,{commit:'a'.repeat(40)})},{controller:await controller(t,x.f,{timing:false})},{controller:await controller(t,x.f,{started:at-16})},{now:at-5}];
+ {controller:await controller(t,x.f,{phase:'pilot-start'})},{controller:await controller(t,x.f,{runId:'104'})},{controller:await controller(t,x.f,{commit:'a'.repeat(40)})},{controller:await controller(t,x.f,{started:at-16})},{now:at-5}];
  for(const a of others)await assert.rejects(proposePilotResumeCandidate(input(x,a)));
  const noTiming=await pilot(t,{clock:false});await assert.rejects(proposePilotResumeCandidate(input(noTiming)));
  const wrongEpochTiming=await pilot(t,{epochTiming:[at-50,at-40]});await assert.rejects(proposePilotResumeCandidate(input(wrongEpochTiming)));

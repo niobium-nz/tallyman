@@ -135,3 +135,75 @@ established. Separate reviewed protected acquisition/retention gates still
 remain unavailable, as do actual workflow, writer, D1/Cloudflare operations,
 hold transition, activation and provider effects. Existing held controller,
 qualification and external hold status contracts are unchanged.
+
+## Prospective strict held native readback (source design)
+
+The current held entry `verifyGateController` is still weaker than the
+already separately qualified native metadata seam. It issues only one
+seven-GET native group and accepts an entirely absent start-time projection;
+its current parser also does not select the strict raw-key/response checks.
+`heldPreclaimReadiness` compares two returned public controller identities,
+but that alone cannot detect native staging environment ID/branch-rule or
+reported start drift across the groups. The held background coordinator uses
+an unconditional same-native callback, and the claim envelope separately
+compares only that public identity and available timing. None currently
+establishes authority, but these are concrete gaps in the metadata source
+that an eventual actual protected controller must depend on. Prior native
+read-only qualification (including run 52780034499) established availability
+of the strict projected fields for its own job only, not for a future held
+workflow. Do not infer future metadata availability.
+
+Extend the existing **fixed** private repeated native verifier to select
+held, preclaim, or qualification only from their dedicated internal wrappers;
+no caller-defined mode, workflow, path, URL, step, phase mapping or transport
+fallback. Keep fixed held epoch-claim and gate-phase identities and all
+existing protected main, single job/attempt, `held-v1`, event inputs, staging
+scope and forbidden provider/monitoring credential checks. Require the same
+bounded, nonempty, trimmed control-character-free GitHub token predicate
+already used by strict qualification; do not change held credential access or
+introduce a new credential. Reject extra wrapper argument names. Snapshot
+and freeze supplied environment before the first asynchronous read; compare
+it unchanged after each group. Each of two complete independent groups
+must verify the existing exact seven read-only metadata routes, strict fatal
+UTF-8 and duplicate/escaped-equivalent key handling, no redirect/pagination,
+fixed native event before/after, exact protected source/title/sole active
+job/named step, complete four reported start timestamps with valid ordering,
+unique positive step number and explicit staging environment projection.
+No missing start-time exception or default/inferred start time. Native
+reported clocks do not establish actual acquisition, elapsed waiting,
+physical quiet, external hold continuity or operational authority.
+
+Both groups must match the exact current controller identity and private
+strict projection (environment ID, branch rule/selector metadata and full
+reported start coordinates). Only then publish the existing held controller
+brand, preserving its identity shape and the existing separate reported-start
+reader. Keep the projection private; add one fixed equality predicate for two
+independently obtained distinct genuine held brands, comparing both identity
+and projection. Use that predicate at the existing held readiness's before/
+after native verification, held background candidate/readback pair and
+coordinator comparisons, and the existing separately rechecked claim-envelope
+controller association, retaining all other custody, source, timing and raw
+receipt checks. A matching first native pair is not proof that later groups
+or the entire operational interval were unchanged. Unclaimed preclaim,
+qualification, delivered-hold status and historical terminal metadata roles
+remain distinct and unchanged, including their no-authority dispositions.
+No actual writer/phase workflow, owner proof, native dispatch, deployment,
+recovery or changed ordinary release/restore hold admission follows.
+
+Fictional regression scope: both fixed held roles pass paired stable complete
+metadata, both old no-time and partial/invalid/duplicate-step-clock cases
+fail; preserve existing exact identity and separate brand checks. Reject
+ambiguous raw event/API duplicate/Unicode-escaped keys, redirect/URL drift,
+pagination, invalid token/extra options, altered caller environment and
+identity/environment/rule/timing drift between observations. Reject different
+private projections in the existing held readback/claim/background pair even
+when their independent public identities both match. Retain successful
+qualification/preclaim/status and historical behavior, no real network or
+private data in the tests. Independently review this exact design before the
+implementation and then separately review/test the entire candidate source.
+
+The local source implementation now uses this strict repeated projection for
+both fixed held controller jobs and all listed direct consumers. Missing
+reported starts refuse rather than returning a held brand. This is not actual
+controller qualification or an operational admission; no native held workflow
+has been run.
