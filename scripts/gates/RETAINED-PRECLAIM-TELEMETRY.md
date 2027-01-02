@@ -676,3 +676,30 @@ separate obligations; the existing actual hold, daily counters,
 Access aggregate, positive finality and actual owner evidence are
 unresolved. No real source acquisition, route/operation, capture,
 deployment, recovery, collection or costs follow this design.
+
+The isolated `verifyPreclaimD1QuotaReceiptCandidates` now implements the
+three supplied candidate links using both unchanged existing validators,
+the exact independent custody and completed coordinator binding, and
+defensive bounded input copies before the existing no-fetch original
+source check. It requires the three point-time values, plan and source
+declarations to agree and their role-specific hashes to occupy only
+their corresponding slots. Its invented regression uses the actual
+existing local source manifest verification and supplied fictional
+inventory, rejects corrupted source, incompatible custody/role/window,
+missing/foreign/ambiguous/clipped inventory and digest substitution. A
+contradictory singular error or explicit non-true success on any supplied
+native D1 row refuses before
+the existing partial reader; unrelated documented row fields are unchanged.
+The fixture confirms no additional native adapter calls. The other nine quota
+roles remain unqualified, all gate-known counts zero.
+
+A separate future daily-source research lead (not used by this reader):
+the official beta [D1 Insights database usage endpoint](https://developers.cloudflare.com/api/d1/insights/methods/databases/)
+describes per-database read/write totals from the billing/analytics data,
+including batches and deleted databases with usage, and an explicit
+resolved UTC query interval. It returns only a bounded, nonpaginated
+top list and usage has delayed availability. Returned row count is not
+an independent complete-account counter or finality watermark; absence
+does not establish zero. Actual current availability, full account
+coverage, cutoff/finality and proof qualification remain unknown. No
+request, new native producer or daily quota link is implemented.

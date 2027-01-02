@@ -9,12 +9,13 @@ import {manifest} from '../release/helpers.mjs';
 import {heldPreclaimReadiness,isVerifiedHeldPreclaimReadiness,unclaimedPreclaimReadback,isVerifiedUnclaimedPreclaimReadback} from '../../scripts/gates/held-preclaim-readiness.mjs';
 import {isVerifiedGateController,isVerifiedPreclaimNative,sameVerifiedPreclaimNative,readPreclaimReportedStart} from '../../scripts/gates/controller-provenance.mjs';
 
-async function fixture(t){
- const f=await retainedFixture(t),source=f.source;source.versionId='11111111-2222-3333-4444-555555555555';
+async function fixture(t,canonicalInventory=false){
+ const f=await retainedFixture(t,'1',canonicalInventory),source=f.source;source.versionId='11111111-2222-3333-4444-555555555555';
  const raw=JSON.stringify({schemaVersion:1,environment:'staging',state:'passed',scansPaused:true,commit:source.commit,runId:source.runId,runAttempt:source.runAttempt,artifactDigest:source.artifactDigest,deployedVersion:source.versionId,smokeCoverage:'empty'});
  const recordDigest=createHash('sha256').update(raw).digest('hex');f.intent.recordDigest=recordDigest;f.refreshIntent();
  const custody=await f.verify({recordDigest}),state=manifest('staging'),peer=manifest('production');
  state.database.id=target.databaseId;state.queue.id=target.queueId;
+ if(canonicalInventory){peer.database.id='33333333-3333-3333-3333-333333333333';peer.queue.id='4'.repeat(32);}
  const root=await mkdtemp(join(tmpdir(),'held-readiness-fiction-'));t.after(()=>rm(root,{recursive:true,force:true}));
  await mkdir(join(root,'_github_workflow'));const eventPath=join(root,'_github_workflow','event.json'),flow='.github/workflows/staging-gate-epoch-claim.yml',repo={id:17,full_name:'niobium-nz/tallyman',default_branch:'main'};
  await writeFile(eventPath,JSON.stringify({ref:'main',repository:repo,workflow:flow,inputs:null}));
@@ -30,7 +31,7 @@ async function fixture(t){
  const lists={[account+'/workers/domains']:[{id:state.domain.id,hostname:state.hostname,service:state.workerName}],[account+'/access/apps/'+state.access.applicationId+'/policies']:[{id:state.access.policyId,decision:'allow',precedence:1,include:[{email:{email:'fictional@example.invalid'}}]},{id:state.access.servicePolicyId,name:state.workerName+'-machine',decision:'non_identity',precedence:2,include:[{service_token:{token_id:'fictional-token-id'}}]}],[account+'/access/service_tokens']:[{id:'fictional-token-id',client_id:env.ACCESS_SERVICE_TOKEN_ID,enabled:true,duration:'forever'}],[q+'/consumers']:[consumer]};
  const rows={controls:[{scans_paused:1,recovery_active:0,production_enabled:0,development_enabled:1,development_cap:1000000,enabled_businesses:0,schedules:0,summaries:0}],counts:[{scans:0,jobs:0,reservations:0,evidence:0,slots:0}],phases:[{id:'development',cumulative_cap_microusd:1000000,enabled:1},{id:'production',cumulative_cap_microusd:null,enabled:0}],months:[{month:'2026-12',cap_microusd:1000000,policy_revision:'fictional'}],release:[{id:'release-'+source.runId+'-'+source.runAttempt+'-staging',details_json:raw}],markers:[]};
  const calls=[],api={get:async p=>{assert.ok(Object.hasOwn(gets,p));return structuredClone(gets[p]);},list:async p=>{assert.ok(Object.hasOwn(lists,p));return structuredClone(lists[p]);},request:async(m,p,b)=>{assert.equal(m,'POST');assert.equal(p,db+'/query');assert.match(b.sql,/^SELECT /);assert.doesNotMatch(b.sql,/\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE)\b/i);const key=b.sql.includes('FROM operational_control')?'controls':b.sql.includes('AS slots')?'counts':b.sql.includes('FROM spending_phases ORDER')?'phases':b.sql.includes('FROM monthly_budgets')?'months':b.sql.includes("event_type='release_record'")?'release':'markers';calls.push(key);return {success:true,result:[{success:true,results:structuredClone(rows[key]),meta:{served_by_colo:'LHR',rows_read:1,rows_written:0}}]};}};
- return {args:{custody,env,api,ghFetch,load:async()=>({state,peer})},rows,queue,gets,lists,routes,calls,w,q};
+ return {args:{custody,env,api,ghFetch,load:async()=>({state,peer})},rows,queue,gets,lists,routes,calls,w,q,sourceRoot:f.s.sourceRoot};
 }
 test('distinct held preclaim read-only brand requires real custody and native controller, repeated exact fixed readbacks',async t=>{
  const f=await fixture(t),r=await heldPreclaimReadiness(f.args);
@@ -307,8 +308,8 @@ test('held background coordinator refuses drift, early wait, changed controls/id
  }
 });
 
-async function unclaimedFixture(t){
- const f=await fixture(t),c=f.args.custody,sha=c.source.commit,repo={id:c.repositoryId,full_name:'niobium-nz/tallyman',default_branch:'main'};
+async function unclaimedFixture(t,canonicalInventory=false){
+ const f=await fixture(t,canonicalInventory),c=f.args.custody,sha=c.source.commit,repo={id:c.repositoryId,full_name:'niobium-nz/tallyman',default_branch:'main'};
  // Construct a fresh fictional native-only boundary, not a filtered held or
  // evidence-writing context. Cloud identity metadata and adapter are separate.
  const root=await mkdtemp(join(tmpdir(),'unclaimed-native-fiction-'));t.after(()=>rm(root,{recursive:true,force:true}));
@@ -380,8 +381,8 @@ test('unclaimed rejects changed metadata, adapter methods and native environment
  }
 });
 
-async function unclaimedBackgroundFixture(t){
- const x=await unclaimedFixture(t),start=1800000000000,M=60000;
+async function unclaimedBackgroundFixture(t,canonicalInventory=false){
+ const x=await unclaimedFixture(t,canonicalInventory),start=1800000000000,M=60000;
  const state={wall:start,mono:100,queries:[],waits:[],lastSignal:null};
  const event={timestamp:start+1,$metadata:{id:'unclaimed-fictional-event',requestId:'unclaimed-fictional-request',type:'cf-worker-event'},
   $workers:{scriptName:target.workerName,scriptVersion:{id:x.args.custody.source.versionId},eventType:'queue',outcome:'ok',cpuTimeMs:1,wallTimeMs:100}};
@@ -880,4 +881,94 @@ test('proposed positive ingestion receipt matches one independently supplied fic
  assert.throws(()=>verify({...params,coordinator:{...p}}));assert.throws(()=>verify({...params,role:'ingestion'}));
  assert.deepEqual([x.f.calls.length,x.nativeCalls.length,state.queries.length,state.waits.length],calls);
  const held=await coordinatorFixture(t),hp=await coordinateHeldBackgroundCandidate(held.args);assert.throws(()=>verify({...params,coordinator:hp}));
+});
+test('three D1 inventory quota candidate receipt digests link exact independent fictional inventory and original source; nine roles remain unknown',async t=>{
+ const {coordinateUnclaimedBackgroundCandidate,readUnclaimedBackgroundControlReceiptCandidates,coordinateHeldBackgroundCandidate}=await import('../../scripts/gates/held-background-coordinator.mjs');
+ const {verifyPreclaimD1QuotaReceiptCandidates:verify}=await import('../../scripts/gates/preclaim-d1-quota-receipt-candidates.mjs');
+ const {QUOTAS}=await import('../../scripts/gates/contract.mjs'),{writeFile,readFile}=await import('node:fs/promises');
+ const {x,args,state,start}=await unclaimedBackgroundFixture(t,true),p=await coordinateUnclaimedBackgroundCandidate(args),c=readUnclaimedBackgroundControlReceiptCandidates(p);
+ const calls=[x.f.calls.length,x.nativeCalls.length,state.queries.length,state.waits.length],binding=JSON.parse(c.beforeBytes).binding;
+ const pretty=v=>Buffer.from(JSON.stringify(v,null,2)+'\n'),hash=b=>createHash('sha256').update(b).digest('hex');
+ const referenceMs=c.capturedAt+1000,midnight=Math.floor(referenceMs/86400000)*86400000,observedAt=c.capturedAt-100;
+ const rows=[{uuid:target.databaseId,name:'tallyman-staging',file_size:100},{uuid:'33333333-3333-3333-3333-333333333333',name:'tallyman-production',file_size:200},
+  {uuid:'55555555-5555-5555-5555-555555555555',name:'fictional-unrelated-private-name',file_size:300}];
+ const observation={schemaVersion:1,source:'cloudflare_inventory_candidate',accountId:target.accountId,targetDigest:binding.targetDigest,sourceCommit:binding.source.commit,
+  d1:{observedAt,envelope:{success:true,errors:[],messages:[],result:rows,result_info:{count:3,page:1,total_count:3,total_pages:1,per_page:50}}},access:null};
+ const forecast={schemaVersion:1,source:'owner_reviewed_measured_forecast',targetDigest:binding.targetDigest,sourceCommit:binding.source.commit,
+  observedAt:start,forecastProofSha256:'a'.repeat(64),quotas:Object.entries(QUOTAS).map(([id,q])=>({id,scope:q.scope,plannedAdditional:id.endsWith('queue_operations')?7350:1}))};
+ const roles=['account_d1_databases','account_d1_bytes','database_bytes'],uses={account_d1_databases:3,account_d1_bytes:600,database_bytes:100};
+ // Supplied fictional headroom declarations are not derived as measured
+ // evidence from the three partial candidates. All nine other candidate
+ // proof digests are opaque unknowns and must stay so.
+ const headroom={schemaVersion:1,state:'candidate_retained',binding,capturedAt:c.capturedAt,forecastReceiptDigest:'',plannedJobs:245,
+  quotas:forecast.quotas.map(q=>({...q,source:QUOTAS[q.id].daily?'native_metered_utc':q.id==='account_access_seats'?'zero_trust_overview_aggregate':'native_d1_inventory',
+   quality:'measured',coverage:'complete',used:uses[q.id]??1,windowStart:QUOTAS[q.id].daily?midnight:observedAt,windowEnd:observedAt,observedAt,proofSha256:'b'.repeat(64)}))};
+ function input(o=observation,f=forecast,h=headroom,{link=true,substitute=null}={}){
+  const observationBytes=Buffer.isBuffer(o)?o:pretty(o),observationSha256=hash(observationBytes);
+  const forecastBytes=pretty(f),forecastSha256=hash(forecastBytes),forecastReceiptDigest=hash(pretty({schemaVersion:1,role:'forecast',binding,forecastSha256,forecast:f}));
+  h=structuredClone(h);h.forecastReceiptDigest=forecastReceiptDigest;
+  const receipts=roles.map(quotaId=>{
+   const q=h.quotas.find(v=>v.id===quotaId);
+   const bytes=pretty({schemaVersion:1,role:'preclaim_d1_inventory_quota',binding,quotaId,scope:q.scope,
+    source:'point_in_time_inventory_candidate',observationSha256,forecastSha256,forecastReceiptDigest,
+    observedAt:q.observedAt,windowStart:q.windowStart,windowEnd:q.windowEnd,used:q.used,plannedAdditional:q.plannedAdditional});
+   const sha256=hash(bytes);if(link)q.proofSha256=sha256;return {quotaId,sha256,bytes};
+  });
+  if(substitute)substitute(h,receipts);
+  const headroomBytes=pretty(h);
+  return [{coordinator:p,custody:args.custody,sourceRoot:x.f.sourceRoot,observationBytes,observationSha256,forecastBytes,forecastSha256,
+   headroomBytes,headroomSha256:hash(headroomBytes),referenceMs},receipts];
+ }
+ const [params,expected]=input(),r=await verify(params);
+ assert.equal(r.disposition,'d1_quota_receipt_candidates_only');assert.equal(r.candidateQuotaLinkCount,3);
+ assert.deepEqual(r.candidateQuotaRoles,roles);assert.deepEqual(r.unqualifiedQuotaRoles,Object.keys(QUOTAS).filter(k=>!roles.includes(k)));
+ assert.equal(r.unqualifiedQuotaRoles.length,9);assert.deepEqual(r.receipts,expected);
+ assert.equal(new Set(r.receipts.map(x=>x.sha256)).size,3);
+ assert.equal(r.knownQuotaCount,0);assert.equal(r.activationReady,false);
+ for(const key of ['effectAuthority','quiescenceVerified','headroomQualified','ownerReviewVerified'])assert.equal(r[key],false);
+ for(const key of ['actualRoleAssociation','actualNativeOrigin','actualCoverage','actualMeasurement','currentness'])assert.equal(r[key],'not_evaluated');
+ for(const row of r.receipts){assert.equal(hash(row.bytes),row.sha256);assert.ok(!row.bytes.toString().includes('fictional-unrelated-private-name'));}
+ r.receipts[0].bytes[0]^=1;assert.deepEqual((await verify(params)).receipts,expected);
+ // Snapshot inputs before the existing asynchronous no-fetch source check.
+ const mutable=input()[0],pending=verify(mutable);
+ mutable.observationBytes[0]^=1;mutable.forecastBytes[0]^=1;mutable.headroomBytes[0]^=1;
+ assert.deepEqual((await pending).receipts,expected);
+ const refused=v=>assert.rejects(()=>verify(v),{code:'preclaim_d1_quota_receipt_candidates_unverified'});
+ for(const mutate of [
+  v=>v.source='other',v=>v.accountId='foreign',v=>v.targetDigest='c'.repeat(64),v=>v.sourceCommit='c'.repeat(40),
+  v=>v.access={observedAt,envelope:{}},v=>v.d1=null,v=>v.extra=true,v=>v.d1.observedAt=0,v=>v.d1.observedAt=referenceMs-3600001,
+  v=>v.d1.envelope.result_info.total_pages=2,v=>v.d1.envelope.result_info.total_count=4,v=>v.d1.envelope.result_info.next_cursor='other',
+  v=>v.d1.envelope.errors=[{}],v=>v.d1.envelope.truncated=true,v=>v.d1.envelope.result[0].name='other',
+  // input() recomputes the enclosing raw and each role digest; refusal
+  // must follow the contradictory row, not a stale hash.
+  v=>v.d1.envelope.result[0].error=null,v=>v.d1.envelope.result[2].error='fictional-error',
+  v=>v.d1.envelope.result[1].success=false,v=>v.d1.envelope.result[2].success=null,
+  v=>v.d1.envelope.result[1].uuid=v.d1.envelope.result[0].uuid,v=>v.d1.envelope.result[1].name='other',
+  v=>v.d1.envelope.result[0].file_size=-1,v=>delete v.d1.envelope.result[2].file_size,v=>v.d1.envelope.result[2].file_size++,
+  v=>v.d1.envelope.result[0].file_size=QUOTAS.database_bytes.limit,
+ ]){const o=structuredClone(observation);mutate(o);await refused(input(o)[0]);}
+ for(const mutate of [
+  (v,q)=>q.scope='application',(v,q)=>q.source='native_metered_utc',(v,q)=>q.used++, (v,q)=>q.plannedAdditional++,
+  (v,q)=>q.observedAt--,(v,q)=>q.windowStart--,(v,q)=>q.windowEnd--,(v,q)=>q.quality='estimated',(v,q)=>q.coverage='partial',
+ ]){const h=structuredClone(headroom);mutate(h,h.quotas.find(q=>q.id==='account_d1_bytes'));await refused(input(observation,forecast,h)[0]);}
+ const supported=structuredClone(observation);supported.d1.envelope.result[1].created_at='2026-12-30T00:00:00Z';supported.d1.envelope.result[0].success=true;
+ assert.equal((await verify(input(supported)[0])).candidateQuotaLinkCount,3);
+ const f=structuredClone(forecast);f.quotas.find(q=>q.id==='database_bytes').plannedAdditional=QUOTAS.database_bytes.limit-100;
+ await refused(input(observation,f)[0]);
+ await refused(input(observation,forecast,headroom,{link:false})[0]);
+ for(const substitute of [
+  (h,r)=>h.quotas.find(q=>q.id==='account_d1_databases').proofSha256=r[1].sha256,
+  (h,r)=>h.quotas.find(q=>q.id==='account_access_seats').proofSha256=r[0].sha256,
+  (h,r)=>h.quotas.find(q=>q.id==='account_requests').proofSha256=r[2].sha256,
+ ])await refused(input(observation,forecast,headroom,{substitute})[0]);
+ const reuse=structuredClone(forecast);reuse.forecastProofSha256=params.observationSha256;await refused(input(observation,reuse)[0]);
+ const duplicate=Buffer.from(params.observationBytes.toString().replace('"schemaVersion": 1','"schemaVersion": 1, "schemaVersion": 1'));
+ await refused(input(duplicate)[0]);await refused({...params,observationSha256:'a'.repeat(64)});
+ await refused({...params,coordinator:{...p}});await refused({...params,custody:{...args.custody}});
+ await refused({...params,role:'database_bytes'});await refused({...params,sourceRoot:x.f.sourceRoot+'/not-present'});
+ const held=await coordinatorFixture(t),hp=await coordinateHeldBackgroundCandidate(held.args);await refused({...params,coordinator:hp});
+ const foreign=await unclaimedBackgroundFixture(t,false);await refused({...params,custody:foreign.args.custody});
+ const original=join(x.f.sourceRoot,'infra/environments/production.json'),raw=await readFile(original);
+ try{await writeFile(original,Buffer.concat([raw,Buffer.from(' ')]));await refused(params);}finally{await writeFile(original,raw);}
+ assert.deepEqual([x.f.calls.length,x.nativeCalls.length,state.queries.length,state.waits.length],calls);
 });
