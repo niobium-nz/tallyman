@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { emptyManifest } from '../../scripts/infra/reconcile.mjs';
 import { InfraError } from '../../scripts/infra/cloudflare.mjs';
 import { captureUsage, parseArguments, outputPath } from '../../scripts/ops/usage-capture.mjs';
+import { D1_DAILY_REPORT_LIMIT, projectReportedD1DailyUsage } from '../../scripts/ops/d1-daily-usage-projection.mjs';
 import { writePrivateJSON } from '../../scripts/gates/private-files.mjs';
 import { loadPrivateUsage } from '../../scripts/ops/usage-import.mjs';
 import { parseUsageObservation, assessUsage, usageMetricFresh, USAGE_METRICS } from '../../src/worker/usage.ts';
@@ -192,6 +193,60 @@ test('Insights permission denial and unsafe account integer sum stay unknown', a
   for (const row of f.insights.result) row.rows_written = Number.MAX_SAFE_INTEGER;
   const m = (await f.run()).metrics;
   assert.equal(m.accountD1RowsWritten.value, null); assert.equal(m.d1RowsWritten.value, Number.MAX_SAFE_INTEGER);
+});
+test('pure reusable D1 projection preserves the same four partial reported values, no raw identities or capture', async () => {
+  const f=fixture(),args={envelope:f.insights,selectedDatabase:f.manifest.database,peerDatabase:f.peer.database,start:START,end:NOW};
+  const out=projectReportedD1DailyUsage(args);
+  assert.deepEqual(out,{disposition:'reported_partial_values',values:{d1RowsRead:3000000,d1RowsWritten:60000,accountD1RowsRead:3000503,accountD1RowsWritten:60101}});
+  assert.equal(f.calls.length,0);assert.doesNotMatch(JSON.stringify(out),/private-deleted-db|tallyman-staging|11111111/);
+  const captured=(await f.run()).metrics;
+  for(const [key,value] of Object.entries(out.values)){
+    assert.equal(captured[key].value,value);assert.equal(captured[key].quality,'measured');assert.equal(captured[key].coverage,'partial');
+    assert.equal(captured[key].windowStart,START);assert.equal(captured[key].windowEnd,NOW);
+  }
+  // Pure supplied response cannot establish a complete or gate-known fact.
+  assert.deepEqual(Object.keys(out),['disposition','values']);
+  out.values.d1RowsRead=0;assert.equal(projectReportedD1DailyUsage(args).values.d1RowsRead,3000000);
+});
+test('pure D1 projection preserves bounds, exact UTC, casefold uniqueness, owner and independent overflow', () => {
+  const f=fixture(),args={envelope:f.insights,selectedDatabase:f.manifest.database,peerDatabase:f.peer.database,start:START,end:NOW};
+  const empty={d1RowsRead:null,d1RowsWritten:null,accountD1RowsRead:null,accountD1RowsWritten:null};
+  const refused=patch=>assert.deepEqual(projectReportedD1DailyUsage({...args,...patch}),{disposition:'reported_partial_values',values:empty});
+  refused({start:NOW,end:NOW});refused({start:START+1});refused({end:START+86400});refused({end:NOW-1});refused({end:NOW+0.5});
+  refused({selectedDatabase:null});refused({peerDatabase:null});
+  for(const change of [
+    e=>e.result_info.query_window.from='2026-12-29T23:00:00Z',
+    e=>e.result_info.query_window.to='2026-12-30T06:00:00+00:00',
+    e=>e.result_info.count=4,e=>e.result_info.order_by='rows_written',e=>e.result.reverse(),
+    e=>e.result[0].database_name='foreign',e=>e.result[2].database_name=null,
+    e=>e.result[0].queries=-1,e=>e.result[1].rows_read=0.5,e=>e.result[1].rows_written=Number.MAX_SAFE_INTEGER+1,
+    e=>e.result[1].database_id='bad',e=>delete e.result[1],
+    e=>{e.result[1].database_id='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';e.result[2].database_id='AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';}
+  ]) {const e=structuredClone(f.insights);change(e);refused({envelope:e});}
+  const below=structuredClone(f.insights);
+  below.result=Array.from({length:D1_DAILY_REPORT_LIMIT-1},(_,i)=>({
+    database_id:'44444444-4444-4444-8444-'+String(i).padStart(12,'0'),database_name:null,queries:1,rows_read:1,rows_written:1}));
+  below.result_info.count=below.result.length;
+  assert.deepEqual(projectReportedD1DailyUsage({...args,envelope:below}).values,{d1RowsRead:null,d1RowsWritten:null,accountD1RowsRead:99,accountD1RowsWritten:99});
+  below.result.push({...below.result[0],database_id:'55555555-5555-4555-8555-555555555555'});below.result_info.count=below.result.length;
+  refused({envelope:below});
+  const missing=structuredClone(f.insights);missing.result.shift();missing.result_info.count=2;
+  assert.deepEqual(projectReportedD1DailyUsage({...args,envelope:missing}).values,{d1RowsRead:null,d1RowsWritten:null,accountD1RowsRead:503,accountD1RowsWritten:101});
+  const overflow=structuredClone(f.insights);for(const row of overflow.result)row.rows_written=Number.MAX_SAFE_INTEGER;
+  assert.deepEqual(projectReportedD1DailyUsage({...args,envelope:overflow}).values,{d1RowsRead:3000000,d1RowsWritten:Number.MAX_SAFE_INTEGER,accountD1RowsRead:3000503,accountD1RowsWritten:null});
+  const zeros=structuredClone(f.insights);for(const row of zeros.result){row.rows_read=0;row.rows_written=0;}
+  assert.deepEqual(projectReportedD1DailyUsage({...args,envelope:zeros}).values,{d1RowsRead:0,d1RowsWritten:0,accountD1RowsRead:0,accountD1RowsWritten:0});
+  assert.equal(f.calls.length,0);
+});
+test('D1 extraction preserves the existing post-response observed clock, query and partial metric labels', async () => {
+  const f=fixture(),request=f.api.request;
+  f.api.request=async(...args)=>{const envelope=await request(...args);if(args[1].endsWith('/d1/insights/databases'))f.advance(3);return envelope;};
+  const result=await f.run();
+  for(const key of ['d1RowsRead','d1RowsWritten','accountD1RowsRead','accountD1RowsWritten']){
+    const m=result.metrics[key];assert.equal(m.windowStart,START);assert.equal(m.windowEnd,NOW);assert.equal(m.observedAt,NOW+3);
+    assert.equal(m.quality,'measured');assert.equal(m.coverage,'partial');assert.equal(m.reason,null);
+  }
+  assert.equal(f.calls.length,7);assert.equal(result.capturedAt,NOW+3);
 });
 test('missing, duplicated, malformed or disagreeing log bins remain explicitly unknown', async () => {
   for (const modify of [

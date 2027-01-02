@@ -36,6 +36,15 @@ function usage(change: Partial<Record<UsageMetricName | 'observedAt', number>> =
 }
 
 describe('bounded operational maintenance', () => {
+  it('includes exceptional estimates in current operations and retires only old aggregate rows',async()=>{
+    const {db,repository}=await fixture(),insert=db.sqlite.prepare('INSERT INTO audit_events VALUES(?,?,?,?,?)');
+    const details=JSON.stringify({estimatedOps:4,receivedMessages:1,reason:'invalid_message'});
+    insert.run('old-exceptional','queue_unreserved_delivery','queue-accounting',NOW-91*86400,details);
+    insert.run('current-exceptional','queue_unreserved_delivery','queue-accounting',NOW,details);
+    const result=await runOperations(repository,NOW);
+    expect(result.queueOperations).toBe(4);
+    expect(db.sqlite.prepare("SELECT id FROM audit_events WHERE event_type='queue_unreserved_delivery' ORDER BY id").all().map(x=>x.id)).toEqual(['current-exceptional']);
+  });
   it('retains verbose claim audits through 90 days and protects active/unknown evidence beyond the cutoff', async () => {
     const { db, repository, ids } = await fixture();
     db.sqlite.prepare("UPDATE jobs SET state='pending' WHERE id=?").run(ids[0]!);

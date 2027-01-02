@@ -2,8 +2,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { TallymanRepository } from '../../src/db/repository';
 import { collectFixture, type ProviderJob } from '../../src/provider';
 import { consumeBatch } from '../../src/worker/consumer';
-import { DAILY_QUEUE_ENVELOPE, dispatchPending } from '../../src/worker/dispatcher';
+import { DAILY_QUEUE_ENVELOPE, dispatchPending, recordExceptionalDeliveryOperations } from '../../src/worker/dispatcher';
 import type { Env, JobMessage } from '../../src/worker/env';
+import { runOperations } from '../../src/worker/operations';
 import { maintainCollector } from '../../src/worker/maintenance';
 import { nextWeeklySlot, OPERATIONS_CRON, runCron, runScheduled } from '../../src/worker/scheduler';
 import { configFixture } from '../db/fixtures';
@@ -187,6 +188,124 @@ describe('bounded durable queue delivery', () => {
     expect(db.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE event_type='queue_publication'").get()?.n).toBe(2);
   });
 
+  it('bounded Queue quota/rate-limit deferral retains counted reservations and pending work, with no work if D1 cannot reserve', async () => {
+    const { db, env, repository, sendBatch, queued } = await setup(1);
+    sendBatch.mockRejectedValue(new Error('Fictional Queue daily quota / HTTP 429'));
+    await expect(runScheduled(env,{now:NOW})).rejects.toThrow('Fictional Queue');
+    const row=db.sqlite.prepare('SELECT id,paid_attempts,state,last_enqueued_at FROM jobs').get()!;
+    expect(row).toMatchObject({paid_attempts:0,state:'pending',last_enqueued_at:null});
+    const publicationCount=()=>db.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE event_type='queue_publication'").get()?.n;
+    expect(publicationCount()).toBe(1);expect(sendBatch).toHaveBeenCalledTimes(1);expect(queued).toHaveLength(0);
+    expect(await dispatchPending(repository,env,NOW+1)).toBe(0);
+    const original=repository.db.prepare.bind(repository.db);
+    const unavailable=vi.spyOn(repository.db,'prepare').mockImplementation(sql=>{
+      if(sql.includes("'queue_publication',j.id"))throw new Error('Fictional D1 write quota');return original(sql);
+    });
+    await expect(dispatchPending(repository,env,NOW+900)).rejects.toThrow('Fictional D1 write quota');
+    expect(publicationCount()).toBe(1);expect(sendBatch).toHaveBeenCalledTimes(1);unavailable.mockRestore();
+    for (const time of [NOW+900,NOW+1800,NOW+2700]) await expect(dispatchPending(repository,env,time)).rejects.toThrow('Fictional Queue');
+    expect(publicationCount()).toBe(4);expect(sendBatch).toHaveBeenCalledTimes(4);
+    expect(await dispatchPending(repository,env,NOW+3600)).toBe(0);
+    expect(sendBatch).toHaveBeenCalledTimes(4);expect((await repository.getJob(String(row.id)))?.state).toBe('pending');
+    expect((await repository.getJob(String(row.id)))?.paid_attempts).toBe(0);
+  });
+  it('bounded exceptional received-message estimates share dispatch, delivery and operations cap without raw identifiers',async()=>{
+    const {db,env,repository,sendBatch}=await setup(1);
+    const invalid=delivery({version:9,jobId:'invalid-private-looking-fixture',scanId:'invalid'} as unknown as JobMessage);
+    const extras=Array.from({length:2},()=>delivery({version:1,jobId:'extra-fixture',scanId:'extra'}));
+    const collect=vi.fn((input:ProviderJob)=>collectFixture(input));
+    await consumeBatch({messages:[invalid.message,...extras.map(x=>x.message)]} as unknown as MessageBatch<JobMessage>,env,{now:()=>NOW,repository,collect});
+    expect(invalid.message.ack).toHaveBeenCalledOnce();for(const e of extras)expect(e.message.retry).toHaveBeenCalledWith({delaySeconds:60});
+    expect(collect).not.toHaveBeenCalled();
+    const rows=db.sqlite.prepare("SELECT subject_id,details_json FROM audit_events WHERE event_type='queue_unreserved_delivery' ORDER BY details_json").all();
+    expect(rows).toHaveLength(2);expect(rows.every(r=>r.subject_id==='queue-accounting')).toBe(true);
+    expect(rows.map(r=>JSON.parse(String(r.details_json)))).toEqual(expect.arrayContaining([
+      {estimatedOps:8,receivedMessages:2,reason:'extra_batch'},{estimatedOps:4,receivedMessages:1,reason:'invalid_message'}]));
+    expect(JSON.stringify(rows)).not.toContain('invalid-private-looking-fixture');expect(JSON.stringify(rows)).not.toContain('extra-fixture');
+    for(const n of [0,-1,1.5,101,Infinity,NaN])expect(await recordExceptionalDeliveryOperations(repository,n,'extra_batch',NOW)).toBe(false);
+    expect(await recordExceptionalDeliveryOperations(repository,1,'invalid_message',0)).toBe(false);
+    // Put the existing estimate below the configured cap except for the
+    // recorded exceptional operations; both normal reservations must see it.
+    db.sqlite.prepare("INSERT INTO audit_events VALUES('known-estimate','queue_delivery','fixture',?,?)")
+      .run(NOW,JSON.stringify({estimatedOps:DAILY_QUEUE_ENVELOPE-11}));
+    expect(await runScheduled(env,{now:NOW})).toMatchObject({published:0});expect(sendBatch).not.toHaveBeenCalled();
+    const job=db.sqlite.prepare('SELECT id,scan_id FROM jobs').get()!;
+    const one=delivery({version:1,jobId:String(job.id),scanId:String(job.scan_id)});
+    await consumeBatch(one.batch,env,{now:()=>NOW,repository,collect});
+    expect(one.message.ack).toHaveBeenCalledOnce();expect(collect).not.toHaveBeenCalled();
+    expect((await repository.getJob(String(job.id)))?.state).toBe('pending');
+    expect(db.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE event_type='queue_unreserved_delivery'").get()?.n).toBe(3);
+    const result=await runOperations(repository,NOW);
+    expect(result.queueOperations).toBe(DAILY_QUEUE_ENVELOPE+5);expect(result.paused).toBe(true);
+    expect(result.alerts).toContainEqual({code:'queue_usage_stop',severity:'stop'});
+  });
+  it('unconfirmed exceptional debit preserves extra deferral and poison ack, no paid work or replay',async()=>{
+    const {db,env,repository,queued}=await setup(1);await runScheduled(env,{now:NOW});
+    const original=repository.db.prepare.bind(repository.db),log=vi.spyOn(console,'log').mockImplementation(()=>{});
+    let attempted=0;
+    vi.spyOn(repository.db,'prepare').mockImplementation(sql=>{
+      if(sql.includes("'queue_unreserved_delivery','queue-accounting'")){attempted++;throw Error('Fictional accounting unavailable');}return original(sql);
+    });
+    const first=delivery(queued[0]!),extra=delivery(queued[0]!),collect=vi.fn((input:ProviderJob)=>collectFixture(input));
+    await consumeBatch({messages:[first.message,extra.message]} as unknown as MessageBatch<JobMessage>,env,{now:()=>NOW,repository,collect});
+    expect(first.message.ack).toHaveBeenCalledOnce();expect(first.message.retry).not.toHaveBeenCalled();expect(extra.message.retry).toHaveBeenCalledWith({delaySeconds:60});
+    expect(attempted).toBe(1);expect(collect).not.toHaveBeenCalled();
+    const invalid=delivery({version:9,jobId:'never-retain',scanId:'x'} as unknown as JobMessage);
+    await consumeBatch(invalid.batch,env,{now:()=>NOW,repository,collect});expect(invalid.message.ack).toHaveBeenCalledOnce();expect(invalid.message.retry).not.toHaveBeenCalled();
+    expect(attempted).toBe(2);expect(db.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE event_type='queue_unreserved_delivery'").get()?.n).toBe(0);
+    expect((await repository.getJob(queued[0]!.jobId))?.state).toBe('pending');
+    expect(db.sqlite.prepare('SELECT SUM(paid_attempts) AS n FROM jobs').get()?.n).toBe(0);log.mockRestore();
+  });
+  it('unconfirmed exceptional acknowledgement after a fictional committed debit never debits twice or admits the first job',async()=>{
+    const {db,env,repository,queued}=await setup(1);await runScheduled(env,{now:NOW});
+    const original=repository.db.prepare.bind(repository.db);let attempted=0;
+    vi.spyOn(repository.db,'prepare').mockImplementation(sql=>{
+      const statement=original(sql);
+      if(sql.includes("'queue_unreserved_delivery','queue-accounting'")){
+        attempted++;const run=statement.run.bind(statement);
+        Object.defineProperty(statement,'run',{value:async()=>{const result=await run();return {...result,success:false};}});
+      }
+      return statement;
+    });
+    const first=delivery(queued[0]!),extra=delivery(queued[0]!),collect=vi.fn((input:ProviderJob)=>collectFixture(input));
+    await consumeBatch({messages:[first.message,extra.message]} as unknown as MessageBatch<JobMessage>,env,{now:()=>NOW,repository,collect});
+    expect(first.message.ack).toHaveBeenCalledOnce();expect(first.message.retry).not.toHaveBeenCalled();
+    expect(extra.message.retry).toHaveBeenCalledWith({delaySeconds:60});expect(attempted).toBe(1);expect(collect).not.toHaveBeenCalled();
+    const rows=db.sqlite.prepare("SELECT details_json FROM audit_events WHERE event_type='queue_unreserved_delivery'").all();
+    expect(rows.map(r=>JSON.parse(String(r.details_json)))).toEqual([{estimatedOps:4,receivedMessages:1,reason:'extra_batch'}]);
+    expect(db.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE event_type='queue_delivery'").get()?.n).toBe(0);
+    expect((await repository.getJob(queued[0]!.jobId))?.state).toBe('pending');
+  });
+  it.each(['failed','malformed'] as const)('unconfirmed normal %s acknowledgement can hide accepted debit and cannot create a second debit or provider call',async(kind)=>{
+    const {db,env,repository,queued}=await setup(1);await runScheduled(env,{now:NOW});
+    const original=repository.db.prepare.bind(repository.db);
+    vi.spyOn(repository.db,'prepare').mockImplementation(sql=>{
+      const statement=original(sql);
+      if(sql.includes("SELECT ?,'queue_delivery',")){
+        const run=statement.run.bind(statement);
+        Object.defineProperty(statement,'run',{value:async()=>{const result=await run();return kind==='failed'?{...result,success:false}:{...result,meta:{...result.meta,changes:2}};}});
+      }
+      return statement;
+    });
+    const first=delivery(queued[0]!),collect=vi.fn((input:ProviderJob)=>collectFixture(input));
+    await consumeBatch(first.batch,env,{now:()=>NOW,repository,collect});
+    expect(first.message.retry).toHaveBeenCalledWith({delaySeconds:120});expect(first.message.ack).not.toHaveBeenCalled();expect(collect).not.toHaveBeenCalled();
+    expect(db.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE event_type='queue_delivery'").get()?.n).toBe(1);
+    expect(db.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE event_type='queue_unreserved_delivery'").get()?.n).toBe(0);
+    expect((await repository.getJob(queued[0]!.jobId))?.state).toBe('pending');
+  });
+  it('local active recovery barrier and impossible batch size never admit new accounting or paid work',async()=>{
+    const {db,env,repository,queued}=await setup(1);await runScheduled(env,{now:NOW});
+    db.sqlite.exec('UPDATE recovery_control SET active=1');
+    const first=delivery(queued[0]!),collect=vi.fn((input:ProviderJob)=>collectFixture(input));
+    await consumeBatch(first.batch,env,{now:()=>NOW,repository,collect});expect(first.message.ack).toHaveBeenCalledOnce();
+    expect(db.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE event_type IN ('queue_delivery','queue_unreserved_delivery')").get()?.n).toBe(0);
+    expect(await recordExceptionalDeliveryOperations(repository,1,'invalid_message',NOW)).toBe(false);
+    const messages=Array.from({length:101},()=>delivery(queued[0]!).message);
+    await consumeBatch({messages} as unknown as MessageBatch<JobMessage>,env,{now:()=>NOW,repository,collect});
+    expect(messages[0]!.retry).toHaveBeenCalledWith({delaySeconds:120});expect(messages.slice(1).every(m=>m.retry.mock.calls.length===0&&m.ack.mock.calls.length===0)).toBe(true);
+    expect(collect).not.toHaveBeenCalled();expect(db.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE event_type IN ('queue_delivery','queue_unreserved_delivery')").get()?.n).toBe(0);
+  });
   it('stops publication and new provider work at the conservative daily queue envelope', async () => {
     const { db, env, repository } = await setup(1);
     db.sqlite.prepare("INSERT INTO audit_events VALUES('exhausted','queue_delivery','fixture',?,?)")
@@ -213,6 +332,24 @@ describe('consumer paid-intent boundary', () => {
     expect(db.sqlite.prepare('SELECT reserved_microusd FROM scans').get()?.reserved_microusd).toBe(2500);
   });
 
+  it('D1 quota failure before delivery reservation or durable intent never submits; bounded retry preserves pending/unspent work', async () => {
+    for(const boundary of ['delivery_reservation','intent'] as const){
+      const {db,env,repository,queued}=await setup(1);await runScheduled(env,{now:NOW});
+      const original=repository.db.prepare.bind(repository.db),collect=vi.fn((input:ProviderJob)=>collectFixture(input));
+      if(boundary==='delivery_reservation') vi.spyOn(repository.db,'prepare').mockImplementation(sql=>{
+        if(sql.includes("'queue_delivery',"))throw new Error('Fictional D1 quota');return original(sql);
+      });
+      else vi.spyOn(repository,'startPaidAttempt').mockRejectedValueOnce(new Error('Fictional D1 rate limit'));
+      const first=delivery(queued[0]!);await consumeBatch(first.batch,env,{now:()=>NOW,repository,collect});
+      expect(collect).not.toHaveBeenCalled();expect(first.message.ack).not.toHaveBeenCalled();expect(first.message.retry).toHaveBeenCalledTimes(1);
+      expect(first.message.retry).toHaveBeenCalledWith({delaySeconds:120});
+      expect(db.sqlite.prepare('SELECT paid_attempts FROM jobs').get()?.paid_attempts).toBe(0);
+      vi.restoreAllMocks();await maintainCollector(repository,NOW+121);
+      expect((await repository.getJob(queued[0]!.jobId))?.state).toBe('pending');
+      await consumeBatch(delivery(queued[0]!).batch,env,{now:()=>NOW+121,repository,collect});
+      expect(collect).toHaveBeenCalledTimes(1);
+    }
+  });
   it('never dispatches after an ambiguous paid-intent commit acknowledgement', async () => {
     const { env, repository, queued } = await setup(1); await runScheduled(env, { now: NOW });
     const original = repository.startPaidAttempt.bind(repository);

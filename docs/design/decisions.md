@@ -56,13 +56,14 @@ These decisions are accepted and must not be presented as unanswered approvals i
 | Account | Account selected privately. Account identity/ID and private Access membership must not appear in the public repository, tickets, logs or build artifacts. |
 | Access | Exactly one owner-approved login initially, supplied privately through an environment secret. No wildcard or inferred additional membership. |
 | Free eligibility | Confirmed by the owner. Inspect current account usage through the selected connection before provisioning; usage is time-sensitive, not an approval to upgrade. |
+| Free capacity acceptance (2 Jan 2027) | Owner accepted [risk-managed Free-tier capacity](free-capacity-acceptance.md): actual intended Free plans, conservative forecast and latest available honest partial/unknown usage; reject known pressure, prove representative deployed load and bounded quota deferral. Incomplete daily telemetry alone is not a failure or guaranteed headroom. No paid upgrade or other gate waiver. |
 | Provider | Terms accepted. Credentials will be supplied as protected GitHub environment secrets when implementation needs them. |
 | Provider budget | Owner reports a $1 development limit; $20/month is approved only after production release. Verify actual provider limit/reset semantics and never raise the limit early. |
 | Application budget | Keep the existing conservative $5/month admission limit; add a cumulative $1 development-phase reservation ceiling. These controls are separate from the provider's future $20/month maximum. |
 | Pilot | Identity, centre, keywords, opening hours and licensed use/retention confirmed. |
 | Retention and operations | 13 months and owner responsibility for alerts confirmed. Independent backups are not required. D1 Time Travel and restore rehearsal remain in scope. |
 | Performance | Advisory HTTP API p95 goal of 5 seconds. Correctness, cost and low maintenance take priority; platform CPU limits remain mandatory. |
-| Release validation | Verify actual deployed CPU, provider completeness, Access routing and recovery. Optimize within Free first; any paid plan remains a separate owner decision. |
+| Release validation | Verify actual deployed CPU, provider completeness and Access routing; verify application recovery with the [practical isolated worker rehearsal](operations.md#practical-staging-recovery-rehearsal). Distinguish local recovery from native Cloudflare service proof. Optimize within Free first; any paid plan remains a separate owner decision. |
 
 ## Remaining implementation prerequisites
 

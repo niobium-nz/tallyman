@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {buildFixtureBatch} from '../../scripts/gates/fixture.mjs';
 import {derivePilotQueueWindows} from '../../scripts/gates/pilot-queue-windows.mjs';
+import {malformedMarkerCandidates,duplicatedMarkerVersion} from './log-marker-fixtures.mjs';
 const at=1800000000,until=at+26*3600,now=(at+400)*1000,commit='a'.repeat(40),artifactDigest='b'.repeat(64),bytesDigest='c'.repeat(64);
 const target={environment:'staging',workerName:'tallyman-staging',databaseId:'fictional-db',queueId:'fictional-queue'};
 const release={commit,runId:'10',runAttempt:'1',artifactDigest,versionId:'original-version'};
@@ -70,3 +71,13 @@ for(const [name,alter] of [
  ['completion crosses split',f=>f.events[199].timestamp=f.events[200].timestamp],
  ['non-workload log crosses split',f=>{f.events.push({...f.events[199],timestamp:f.events[200].timestamp,$metadata:{...f.events[199].$metadata,id:'extra-log'},source:{event:'other'}});f.raw.pages[0].result.events.count++;}],
 ]) test(name+' refuses without favorable selection',async()=>{const f=await fixture();alter(f);await assert.rejects(f.verify());});
+
+
+test('pilot observation refuses ambiguous extra or replacement Queue workload strings',async()=>{
+ for(const source of malformedMarkerCandidates('tallyman_queue_workload')){
+  const f=await fixture(),extra=structuredClone(f.events[1]);extra.$metadata.id='ambiguous-extra';extra.source=source;
+  f.events.push(extra);f.raw.pages[0].result.events.count++;await assert.rejects(f.verify());
+ }
+ const f=await fixture();f.events[1].source=duplicatedMarkerVersion(f.events[1].source);await assert.rejects(f.verify());
+ const valid=await fixture();valid.events[1].source=JSON.stringify(valid.events[1].source);assert.equal((await valid.verify()).samples.length,245);
+});

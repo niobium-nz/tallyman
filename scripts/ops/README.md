@@ -28,6 +28,22 @@ Review outstanding alerts first. Resume checks D1 recovery is inactive and the e
 
 `runOperations(repository, nowSeconds, usageObservation?)` performs one bounded maintenance pass. It deletes at most 25 terminal job rows older than 13 calendar months, 25 expired summaries whose detail has gone, and 100 known-ephemeral audit events older than 90 days. It preserves scans/reservations, configuration, unknown or in-flight paid evidence, recovery records, release/configuration events, current-day paid evidence, and publication audit records attached to unresolved work. It does nothing during active recovery.
 
+For an owner review before routine cleanup, run the read-only preview in the
+existing trusted operations context (no `--apply`):
+
+```sh
+node scripts/ops/cli.mjs retention-preview --environment production
+```
+
+It reports counts and inclusive UTC date ranges for at most the next 25 jobs,
+25 summaries (including those made eligible by the selected job deletions)
+and 100 ephemeral events. Job/summary dates are their scan's scheduled dates;
+audit dates are the events' creation dates. Empty categories have null ranges.
+When no scan is old enough, an indexed date check skips the job search; the independent audit selection still runs. Once an old scan exists, the usual candidate checks apply. An active recovery reports zero candidates. The result is a single read
+snapshot, not approval or a guarantee of the next invocation's result if time
+or data changes. Keep this owner-only output private. This command neither
+runs cleanup nor changes schedule, pause or recovery controls.
+
 Use the distinct operations Cron Trigger `45 * * * *` for one operations-only invocation each hour, separate from the dispatcher Cron Trigger. Route by the event's cron expression and use actual time for deadlines and retention. The operations branch must not admit or dispatch work. Cron activation follows the release proofs; this source does not establish deployed CPU behavior. Measure the combined handler on Free before activation. At the pilot's weekly data volume, hourly batches exceed routine retention needs. The function returns aggregate alerts and deleted-row counts; it sends no messages.
 
 Fresh optional usage observations activate the reviewed stop thresholds: any CPU-limit termination, 50,000 daily D1 writes, 2.5 million daily D1 reads, or 350 MB database size. Earlier warnings are 25,000 writes, 1 million reads, and 250 MB. Queue estimates warn at 5,000 and pause at 7,500 daily operations. Monthly held reservations warn at USD 4; development reservations warn at USD 0.80. These include recovery accounting. Old or absent usage observations generate an explicit warning; missing telemetry is never treated as zero. Cloudflare usage ingestion remains an integration task, and local metrics do not establish account-wide headroom.
@@ -102,11 +118,30 @@ D1 Free Time Travel can restore within the previous seven days. It does not prov
 
 Use an existing owner-controlled durable private directory. A Cloud task workspace or ephemeral CI runner alone is not a durable checkpoint destination. Retain the checkpoint on that existing private storage before invoking restoration. Its digest detects accidental changes, not a malicious replacement; protect its ownership and permissions. Do not upload it to public Actions artifacts, issues, source control, or chat. If no durable incident checkpoint can be retained, stop at pause/inspection and do not restore or resume automatically.
 
+Before any actual restore, a local-only check can compare the original
+checkpoint and the separately retained private copy without Cloudflare
+credentials, network access, or changing either file:
+
+```sh
+node scripts/ops/cli.mjs checkpoint-verify --environment staging \
+  --checkpoint /owner-private/tallyman/incident.json \
+  --retained-copy /owner-private/tallyman/retained/incident.json
+```
+
+This compares two read snapshots of distinct private regular files (at
+most 10 MB each) and checks the existing checkpoint digest, structure and
+selected environment/manifest. It prints only categorical results. It is not proof
+of physical storage independence, retention through failure, current cloud
+state, or approval; it cannot replace the existing durable-copy review,
+quiescence check, or other recovery gates.
+
 1. Pause, wait for recent in-flight requests to settle, and capture effective monthly/development reservations, permanent slot identities, and recent/unresolved paid-intent metadata:
 
    ```sh
    node scripts/ops/cli.mjs recovery-prepare --environment production --checkpoint /owner-private/tallyman/incident.json --apply
    ```
+
+   The command first resolves/creates the private output directory outside the checkout and exclusively reserves a new mode-0600 file. A conflicting, inaccessible or invalid destination therefore fails before the recovery preparation starts. It confirms the reserved file still matches before writing and flushes the completed checkpoint. This preflight does not guarantee free disk space or survival of later filesystem failures. If preparation starts and fails, the reserved file remains (possibly empty or incomplete); it is not a trusted checkpoint, and no automatic retry or cleanup is authorized. Inspect the incident before selecting any subsequent action.
 
    The command sets the external Worker switch false before inspection, sets a separate `RECOVERY_LOCK` Worker binding, then sets D1 recovery active. The lock contains the incident ID and checkpoint digest; it survives a database restore. All deployments/bootstrap and background collection must refuse an active lock. An absent, empty, or literal `clear` binding is inactive; any other value is active. The operations tool writes literal `clear` when completing recovery. It refuses a checkpoint while a paid request started within the previous two minutes. It does not sleep or resend a provider request. After the wait, rerun with a fresh private filename if needed. A file-write failure keeps collection stopped. A failed checkpoint capture can leave the lock in a `preparing` state. Do not clear that lock or recapture automatically: inspect the incident and recover the trusted checkpoint first; the tool intentionally refuses a second preparation under an existing lock.
 

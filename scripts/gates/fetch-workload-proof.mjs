@@ -3,6 +3,7 @@ import {isDeepStrictEqual as same} from 'node:util';
 import {capturedEvents,normalizeInvocations} from './collect.mjs';
 import {sha256} from './evaluate.mjs';
 import {gateError} from './private-files.mjs';
+import {mentionsLogMarker} from './log-marker-text.mjs';
 
 const EVENT='tallyman_fetch_workload';
 const scenarios=new Set(['fetch_cold_auth','fetch_protected_assets','fetch_max_grid']);
@@ -33,11 +34,11 @@ function sourceRecord(source,type){
  if(type==='cf-worker')check(obj(source),'fetch_workload_invalid_record');
  let v=source;
  if(typeof source==='string'){
-  try{v=JSON.parse(source);}catch{check(!source.includes(EVENT),'fetch_workload_invalid_record');return null;}
+  try{v=JSON.parse(source);}catch{check(!mentionsLogMarker(source,EVENT),'fetch_workload_invalid_record');return null;}
   if(obj(v)&&v.event===EVENT)check(JSON.stringify(v)===source,'fetch_workload_invalid_record');
  }else check(obj(source),'fetch_workload_invalid_record');
  if(!obj(v)||v.event!==EVENT){
-  check(!JSON.stringify(v)?.includes(EVENT),'fetch_workload_unsupported_record');return null;
+  check(!mentionsLogMarker(source,EVENT)&&!JSON.stringify(v)?.includes(EVENT),'fetch_workload_unsupported_record');return null;
  }
  // The observed structured wire shape removes all four null route-inapplicable
  // fields together. Restore ONLY those producer-proven nulls on the four
@@ -106,7 +107,7 @@ export function deriveFetchWorkload(rawBytes,{rawProofSha256,now=Date.now()}={})
   if(inspectEvent(e,scenario))entry.logErrorCount++;
   const value=sourceRecord(e.source,e.$metadata.type);
   if(!value){
-   check(!JSON.stringify(e.$metadata.message)?.includes(EVENT),'fetch_workload_unsupported_record');continue;
+   check(!mentionsLogMarker(e.$metadata.message,EVENT)&&!JSON.stringify(e.$metadata.message)?.includes(EVENT),'fetch_workload_unsupported_record');continue;
   }
   check(entry.log===null,'fetch_workload_duplicate_record');
   entry.log=e;entry.value=value;

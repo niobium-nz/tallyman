@@ -22,6 +22,32 @@ it('staging invalid first delivery and extra retry count independently, preserve
   ackAttempted:1,ackReturned:1,ackWithoutReturn:0,retryAttempted:1,retryReturned:1,retryWithoutReturn:0,sendBatchAttempted:0,sendMessagesAttempted:0,remoteReceipt:'not_observed'});
  expect(JSON.stringify(rows[1])).not.toMatch(/fictional|jobId|scanId|publicationId|token/);
 });
+it('failed aggregate accounting emits only a categorical incomplete workload outcome, with actual ack/retry call observations',async()=>{
+ const f=fixture(),prepare=f.env.DB.prepare.bind(f.env.DB);
+ vi.spyOn(f.env.DB,'prepare').mockImplementation(sql=>{
+  if(sql.includes("'queue_unreserved_delivery','queue-accounting'"))throw Error('fictional-private-accounting-error');return prepare(sql);
+ });
+ const a=f.msg(),b=f.msg();a.body.version=9;
+ await worker.queue(f.batch(a,b),f.env);
+ expect(a.ack).toHaveBeenCalledOnce();expect(a.retry).not.toHaveBeenCalled();expect(b.retry).toHaveBeenCalledWith({delaySeconds:60});
+ expect(f.rows()[0]).toMatchObject({event:'tallyman_queue_workload',completed:false,reason:'extra_batch_accounting_unconfirmed',providerCalls:0});
+ expect(f.rows()[1]).toMatchObject({ackAttempted:1,ackReturned:1,retryAttempted:1,retryReturned:1});
+ const c=f.msg();c.body.version=9;await worker.queue(f.batch(c),f.env);
+ expect(c.ack).toHaveBeenCalledOnce();expect(c.retry).not.toHaveBeenCalled();
+ expect(f.rows()[2]).toMatchObject({completed:false,reason:'invalid_message_accounting_unconfirmed',providerCalls:0});
+ expect(JSON.stringify(f.rows())).not.toContain('fictional-private-accounting-error');
+});
+it('unconfirmed normal reservation acknowledgement reports categorical bounded retry, not a new exceptional debit',async()=>{
+ const f=fixture(),prepare=f.env.DB.prepare.bind(f.env.DB);let extra=0;
+ vi.spyOn(f.env.DB,'prepare').mockImplementation(sql=>{
+  if(sql.includes("'queue_unreserved_delivery','queue-accounting'"))extra++;
+  if(sql.includes("SELECT ?,'queue_delivery',"))throw Error('fictional-private-normal-error');return prepare(sql);
+ });
+ const a=f.msg();await worker.queue(f.batch(a),f.env);
+ expect(a.retry).toHaveBeenCalledWith({delaySeconds:120});expect(a.ack).not.toHaveBeenCalled();expect(extra).toBe(0);
+ expect(f.rows()[0]).toMatchObject({completed:false,reason:'delivery_reservation_unconfirmed',providerCalls:0});
+ expect(JSON.stringify(f.rows())).not.toContain('fictional-private-normal-error');
+});
 it('recovery locked branch acknowledges all messages and never invokes send or retry',async()=>{
  const f=fixture(),a=f.msg(),b=f.msg();
  await worker.queue(f.batch(a,b),{...f.env,RECOVERY_LOCK:'fictional-lock'});

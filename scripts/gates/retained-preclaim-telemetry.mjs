@@ -41,6 +41,13 @@ export async function associateRetainedPreclaimTelemetry({custody,preclaim,evide
   const q=(current?readRetainedPreclaimRecord:readHistoricalPreclaimRecord)(preclaim,'quiescence');
   fail(q.receipt.sha256===preclaim.digests.quiescence&&hash(q.bytes)===q.receipt.sha256);
   const projected=decode(q.bytes);
+  // Read the already verified retained headroom record from the same in-memory
+  // brand, with no new fetch/association. V2 no longer asserts a fixed set of
+  // known quota proof slots. Preserve the historical v1 categorical count.
+  const h=(current?readRetainedPreclaimRecord:readHistoricalPreclaimRecord)(preclaim,'headroom');
+  fail(h.receipt.sha256===preclaim.digests.headroom&&hash(h.bytes)===h.receipt.sha256);
+  const capacity=decode(h.bytes);
+  fail([1,2].includes(capacity.schemaVersion));
   const digests=roles.map(role=>projected[role+'Digest']);
   fail(digests.every(d=>hex(d,64))&&digests[0]!==digests[1]);
   const scope='cohort-'+custody.targetDigest.slice(0,32),identity=custody.privateIdentity,anchor=custody.privateArchiveReceipt;
@@ -85,7 +92,7 @@ export async function associateRetainedPreclaimTelemetry({custody,preclaim,evide
   fail(out[0].receipt.assetId!==out[1].receipt.assetId&&same(inventoryWithoutCountValue(await inventory()),inventoryWithoutCountValue(initial)));
   const value=freeze({disposition:'retrospective_preclaim_two_raw_telemetry_bytes_only',targetDigest:custody.targetDigest,privateIdentity:structuredClone(identity),privateMain:preclaim.privateMain,
    custodyResultReceipt:structuredClone(custody.resultReceipt),preclaimResultReceipt:structuredClone(result),quiescenceReceipt:structuredClone(q.receipt),preclaimAssociation:current?'current_tip_storage':'historical_metadata',
-   roles:out,otherRoleSlots:'unresolved_20',historicalAssetPresence:'not_evaluated',assetImmutability:'not_evaluated',rawSemantics:'not_evaluated',ownerReview:'not_evaluated',headroom:'not_qualified',quiescence:'not_evaluated',effectAuthority:false});
+   roles:out,otherRoleSlots:capacity.schemaVersion===1?'unresolved_20':'unresolved_risk_managed',historicalAssetPresence:'not_evaluated',assetImmutability:'not_evaluated',rawSemantics:'not_evaluated',ownerReview:'not_evaluated',headroom:'not_qualified',quiescence:'not_evaluated',effectAuthority:false});
   verified.set(value,records);return value;
  }catch{gateError('retained_preclaim_telemetry_unverified');}
 }

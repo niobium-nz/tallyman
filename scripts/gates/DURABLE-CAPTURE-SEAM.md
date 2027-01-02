@@ -38,6 +38,52 @@ still require their specific witnessed-window/actual-workload controllers;
 protected collection refuses them before querying instead of trusting a caller
 plan. This source does not create those missing live phases.
 
+### Intended quarter-hour tick candidate (source only)
+
+The separate staging-fixture diagnostic emits a bounded
+`tallyman_scheduled_tick` record for the fixed collector Cron only, using
+Cloudflare's documented [ScheduledController.scheduledTime](https://developers.cloudflare.com/workers/runtime-apis/handlers/scheduled/)
+in UTC milliseconds. It is a supplied intended tick, **not** actual start,
+finish, completed work, quiet state, or permission. No production marker, no
+business/provider/private identity fields, no dispatch/scheduling change. Existing
+workload and Queue API logs stay unchanged. An absent/invalid marker or logging
+failure never changes runtime behavior.
+
+`deriveScheduledTickWitness` is a separate pure offline candidate reader
+for dispatch/repair scenarios. It accepts exact canonical supplied raw capture
+bytes with the matching digest plus an independently supplied first intended
+tick, reuses the original complete native-record/workload checks, and
+requires one exact marker per native request identity, exactly 100 distinct
+consecutive 15-minute intended ticks beginning at that supplied reference.
+String markers must exactly match the compact emitter bytes, so duplicate
+JSON members or alternate encodings cannot be silently parsed. It rejects
+missing/duplicate/foreign, shifted or malformed markers, retains
+the complete raw evidence identity and uses only hashed invocation/event
+references. A high CPU observation is not filtered or reclassified.
+It does not establish actual capture-window boundaries, source/current
+admission provenance, elapsed runtime, completed maximum workload, full
+native custody, or successful CPU qualification. Old captures without
+these markers remain valid for their existing narrow interpretations, not
+this new candidate. Actual independently witnessed first tick, stable
+closed observed version/time interval, native capture and held controller
+are still required; existing `verifyFixedCapturePlan` refuses both
+dispatch/repair scenarios unchanged. No new query, producer workflow,
+effect path or gate authority.
+
+The same shared fixed marker recognition also guards existing scheduled
+completion, Fetch, oversized Queue and full-pilot Queue evidence readers.
+Known structured native records retain their original shapes and the Fetch
+native null restoration. Text evidence markers require an unambiguous compact
+JSON representation; a complete marker mention in malformed, escaped, or
+shadowed text must not disappear beside a valid record. Only actual valid
+records contribute to the existing pure receipts. Ordinary unrelated logs
+retain their prior behavior. Fictional full-population regressions verify
+extra malformed candidates refuse without discarding any raw invocation or
+changing acceptance thresholds. No query, permission or protected capture
+path is introduced by this source check.
+
+
+
 `recordProtectedCaptureSummary` is a separate native phase after all nine
 scenario phases. It re-derives samples and supported scheduled/oversized
 workload from every retained raw capture and the exact facts; it checks each

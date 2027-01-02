@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
-import { SCENARIOS, CHECKS, QUOTAS, matchesSchema } from './contract.mjs';
+import { SCENARIOS, CHECKS, matchesSchema } from './contract.mjs';
+import { validateRiskManagedCapacity } from './risk-managed-capacity.mjs';
 export const sha256 = value => createHash('sha256').update(value).digest('hex');
 const hour = 3600000, day = 24 * hour;
 const recent = (at, now, age = 7 * day) => at <= now && at >= now - age;
 const sameSet = (items, expected) => items.length === expected.length && new Set(items).size === expected.length && expected.every(id => items.includes(id));
 const percentile = (values, p) => [...values].sort((a, b) => a - b)[Math.max(0, Math.ceil(values.length * p) - 1)];
-const statuses = () => Object.fromEntries(['schema', 'provenance', 'artifact', 'telemetry', 'cpu', 'completion', 'controls', 'headroom', 'proofs'].map(key => [key, 'failed']));
+const statuses = () => Object.fromEntries(['schema', 'provenance', 'artifact', 'telemetry', 'cpu', 'completion', 'controls', 'capacity_review', 'proofs'].map(key => [key, 'failed']));
 
 export function assessScenario(scenario, deploymentIds, now, verifiedQueueLoss = false) {
   const samples = scenario.samples;
@@ -60,22 +61,28 @@ export function evaluate(evidence, release, { now = Date.now(), verifiedProofs =
   checks.cpu = Object.values(detail.scenarios).every(result => result.cpu) ? 'passed' : 'failed';
   const run = evidence.syntheticRun;
   checks.completion = run.planned === 245 && run.completed === 245 && run.failed === 0 && run.unknown === 0 &&
-    run.duplicateAttempts === 0 && run.externalProviderCalls === 0 && run.maxDispatchBatch === 25 &&
+    run.duplicateAttempts === 0 && run.externalProviderCalls === 0 && run.quotaLimitFailures === 0 && run.maxDispatchBatch === 25 &&
     run.maxQueueBatch === 1 && run.maxQueueConcurrency >= 1 && run.maxQueueConcurrency <= 2 ? 'passed' : 'failed';
   checks.controls = sameSet(evidence.checks.map(check => check.id), CHECKS) && evidence.checks.every(check => check.result === 'passed' && recent(check.observedAt, now)) ? 'passed' : 'failed';
-  checks.headroom = sameSet(evidence.quotas.map(quota => quota.id), Object.keys(QUOTAS)) &&
-    evidence.forecast.queueRetryRepairMultiplier >= 10 && evidence.forecast.plannedJobs === 245 &&
-    evidence.quotas.every(quota => {
-      const expected = QUOTAS[quota.id];
-      return quota.scope === expected.scope && recent(quota.observedAt, now, hour) && quota.windowEnd <= quota.observedAt &&
-        quota.windowEnd >= quota.observedAt - hour && quota.windowStart <= quota.windowEnd &&
-        (!expected.daily || quota.windowStart === Math.floor(now / day) * day) &&
-        quota.used + quota.plannedAdditional < expected.limit &&
-        (!quota.id.endsWith('queue_operations') || quota.plannedAdditional >= 245 * 3 * evidence.forecast.queueRetryRepairMultiplier);
-    }) ? 'passed' : 'failed';
-  const references = [];
+  try {
+    const { counts } = validateRiskManagedCapacity({ schemaVersion: evidence.schemaVersion, environment: evidence.environment,
+      capacityPolicy: evidence.capacityPolicy, capturedAt: evidence.capturedAt, quotas: evidence.quotas },
+      { now, jobs: 245, queueMultiplier: evidence.forecast.queueRetryRepairMultiplier, requireProof: true });
+    if (evidence.forecast.plannedJobs === 245) checks.capacity_review = 'passed';
+    detail.capacityReview = counts;
+    if (counts.partialOrEstimated) advisories.push('capacity_partial_or_estimated');
+    if (counts.unknown) advisories.push('capacity_unknown');
+    if (counts.stale) advisories.push('capacity_stale');
+  } catch (error) {
+    if (!['risk_managed_capacity_invalid', 'risk_managed_capacity_forecast_invalid', 'risk_managed_capacity_known_pressure'].includes(error.code)) throw error;
+    detail.failures.push(error.code);
+  }
+  // Schema-validated unknown quota rows have explicit null proof; never
+  // skip a missing hash for any known quota or other mandatory proof role.
+  const references = evidence.quotas.filter(quota => quota.quality !== 'unknown').map(quota => quota.proofSha256);
   function refs(value) { if (!value || typeof value !== 'object') return; for (const [key, item] of Object.entries(value)) { if (key.endsWith('ProofSha256') || key === 'proofSha256') references.push(item); else if (key !== 'proofs') refs(item); } }
-  refs(evidence);
+  const { quotas, ...nonQuotaEvidence } = evidence;
+  refs(nonQuotaEvidence);
   for (const scenario of evidence.scenarios) if (scenario.id === 'queue_over_limit' && verifiedQueueWorkloads.has(scenario.workloadProofSha256)) {
     references.push(verifiedQueueWorkloads.get(scenario.workloadProofSha256));
   }

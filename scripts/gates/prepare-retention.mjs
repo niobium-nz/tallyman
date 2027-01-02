@@ -51,7 +51,7 @@ async function inspectBudget(operator, month, additional) {
 async function inspectTarget(context) {
   const { api, accountId, state, peer, operator, request, ownerEmail, clientId, now, bytesDigest, batch } = context;
   const deployed = await inspectDeployment(api, accountId, state, peer,
-    { after: true, commit: request.release.commit, ownerEmail, clientId, nowMs: now() * 1000 });
+    { requireNoExternalStagingLogSinks: true, after: true, commit: request.release.commit, ownerEmail, clientId, nowMs: now() * 1000 });
   check(deployed.hardOff && deployed.version === request.release.versionId, 'retention_source_version_mismatch');
   const { bindings } = await operator.bindings(), text = name => bindings.find(b => b.name === name && b.type === 'plain_text')?.text;
   check(!bindings.some(b => b.name.toUpperCase().startsWith('DATAFORSEO')) && text('SCANS_ENABLED') === 'false' &&

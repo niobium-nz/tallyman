@@ -4,18 +4,40 @@ import type { QueueApiObservation } from './queue-api-observation';
 
 export const DAILY_QUEUE_ENVELOPE = 7_500;
 const DAY_SECONDS = 86_400;
-const queueEvents = "('queue_publication','queue_delivery')";
+export const QUEUE_ACCOUNTING_EVENTS = "('queue_publication','queue_delivery','queue_unreserved_delivery')";
+const RECOVERY_INACTIVE = 'EXISTS(SELECT 1 FROM recovery_control WHERE id=1 AND active=0)';
+const EXCEPTIONAL_REASONS = ['extra_batch', 'invalid_message', 'delivery_budget'] as const;
+type ExceptionalReason = typeof EXCEPTIONAL_REASONS[number];
 
 export async function reserveDeliveryOperations(repository: TallymanRepository, jobId: string, now: number,
   publicationId: string | null = null): Promise<string | null> {
   const day = Math.floor(now / DAY_SECONDS) * DAY_SECONDS;
   const deliveryId = crypto.randomUUID();
   const result = await repository.db.prepare(`INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json)
-    SELECT ?,'queue_delivery',?,?,? WHERE COALESCE((SELECT SUM(json_extract(details_json,'$.estimatedOps'))
-      FROM audit_events WHERE event_type IN ${queueEvents} AND created_at>=? AND created_at<?),0)+2<=?`)
+    SELECT ?,'queue_delivery',?,?,? WHERE ${RECOVERY_INACTIVE} AND COALESCE((SELECT SUM(json_extract(details_json,'$.estimatedOps'))
+      FROM audit_events WHERE event_type IN ${QUEUE_ACCOUNTING_EVENTS} AND created_at>=? AND created_at<?),0)+2<=?`)
     .bind(deliveryId, jobId, now, JSON.stringify({ estimatedOps: 2, publicationId }), day, day + DAY_SECONDS, DAILY_QUEUE_ENVELOPE).run();
-  return result.success && result.meta.changes === 1 ? deliveryId : null;
+  // Only a confirmed zero-row result proves no normal reservation was made.
+  // A failed or malformed acknowledgement may hide an accepted write; never
+  // treat it as a budget refusal and debit the same delivery a second time.
+  if (result?.success !== true || ![0, 1].includes(result.meta?.changes)) throw new Error('delivery_reservation_unconfirmed');
+  return result.meta.changes === 1 ? deliveryId : null;
 }
+
+/** Bound the local estimate of an already received unreserved delivery.
+ * No message body or identity, no new admission, no measured-cost claim. */
+export async function recordExceptionalDeliveryOperations(repository: TallymanRepository, receivedMessages: number,
+  reason: ExceptionalReason, now: number): Promise<boolean> {
+  if (!Number.isSafeInteger(receivedMessages) || receivedMessages < 1 || receivedMessages > 100 ||
+      !EXCEPTIONAL_REASONS.includes(reason) || !Number.isSafeInteger(now) || now <= 0) return false;
+  try {
+    const result = await repository.db.prepare(`INSERT INTO audit_events(id,event_type,subject_id,created_at,details_json)
+      SELECT ?,'queue_unreserved_delivery','queue-accounting',?,? WHERE ${RECOVERY_INACTIVE}`)
+      .bind(crypto.randomUUID(), now, JSON.stringify({ estimatedOps: 4 * receivedMessages, receivedMessages, reason })).run();
+    return result?.success === true && result.meta?.changes === 1;
+  } catch { return false; }
+}
+
 
 /** Reserve a conservative queue envelope before publishing; an ambiguous send remains counted. */
 export async function dispatchPending(repository: TallymanRepository, env: Pick<Env, 'JOBS' | 'SCANS_ENABLED'>, now: number,
@@ -43,7 +65,7 @@ export async function dispatchPending(repository: TallymanRepository, env: Pick<
       AND NOT EXISTS(SELECT 1 FROM audit_events a WHERE a.subject_id=j.id AND a.event_type='queue_publication' AND a.created_at>?)
       AND (SELECT COUNT(*) FROM audit_events a WHERE a.subject_id=j.id AND a.event_type='queue_publication')<4
       AND COALESCE((SELECT SUM(json_extract(details_json,'$.estimatedOps')) FROM audit_events
-        WHERE event_type IN ${queueEvents} AND created_at>=? AND created_at<?),0)+3<=?`)
+        WHERE event_type IN ${QUEUE_ACCOUNTING_EVENTS} AND created_at>=? AND created_at<?),0)+3<=?`)
       .bind(publicationId, now, JSON.stringify({ estimatedOps: 3, status: 'intent' }), candidate.id,
         now, now - 3600, now - 60, day, day + DAY_SECONDS, DAILY_QUEUE_ENVELOPE).run();
     if (admitted.success && admitted.meta.changes === 1) {

@@ -2,15 +2,11 @@
 // live reads/writes or gate authorization. Local Git reads verify exact
 // public owned manifests against the genuine retained source.
 import {createHash} from 'node:crypto';
-import {execFile} from 'node:child_process';
-import {promisify} from 'node:util';
-import {readFile,lstat,realpath} from 'node:fs/promises';
-import {resolve,join} from 'node:path';
 import {QUOTAS} from './contract.mjs';
 import {isVerifiedRetainedCustody} from './original-custody-rehydrate.mjs';
-import {validateManifest} from '../infra/reconcile.mjs';
 import {gateError} from './private-files.mjs';
-const exec=promisify(execFile),HOUR=3600000;
+import {readOriginalD1IdentityProjection} from './original-d1-identity-projection.mjs';
+const HOUR=3600000;
 const fail=(v,code='partial_headroom_unverified')=>{if(!v)gateError(code);};
 const obj=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 const exact=(v,k)=>obj(v)&&Object.keys(v).length===k.length&&k.every(x=>Object.hasOwn(v,x));
@@ -27,30 +23,6 @@ function parse(bytes,digest,limit){
  let v;try{v=JSON.parse(bytes);}catch{gateError('partial_headroom_unverified');}
  fail(Buffer.from(JSON.stringify(v,null,2)+'\n').equals(bytes));return v;
 }
-const childEnv=Object.freeze({PATH:process.env.PATH||'/usr/bin:/bin',LANG:'C',LC_ALL:'C',
- GIT_NO_LAZY_FETCH:'1',GIT_TERMINAL_PROMPT:'0',GIT_PROTOCOL_FROM_USER:'0',GIT_ALLOW_PROTOCOL:'',
- GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_OPTIONAL_LOCKS:'0'});
-async function manifests(custody,sourceRoot){
- fail(typeof sourceRoot==='string'&&sourceRoot.length>0);
- const root=resolve(sourceRoot);fail(await realpath(root)===root);
- const git=async(args)=>{try{return (await exec('git',['-C',root,...args],{encoding:'buffer',timeout:15000,maxBuffer:262144,env:childEnv})).stdout;}catch{gateError('partial_headroom_source_unverified');}};
- fail((await git(['rev-parse','HEAD'])).toString().trim()===custody.source.commit,'partial_headroom_source_unverified');
- const states={};
- for(const env of ['staging','production']){
-  const path='infra/environments/'+env+'.json',file=join(root,path),st=await lstat(file);
-  fail(st.isFile()&&!st.isSymbolicLink()&&st.size<=65536&&await realpath(file)===file,'partial_headroom_source_unverified');
-  const bytes=await readFile(file),tracked=await git(['cat-file','blob',custody.source.commit+':'+path]);
-  fail(bytes.equals(tracked),'partial_headroom_source_unverified');
-  try{states[env]=JSON.parse(bytes);}catch{gateError('partial_headroom_source_unverified');}
- }
- const {staging,production}=states;
- validateManifest(staging,'staging',production);validateManifest(production,'production',staging);
- fail(staging.ownership.workerCreated&&production.ownership.workerCreated&&uuid(staging.database.id)&&uuid(production.database.id)&&
-  staging.database.id!==production.database.id&&staging.database.id===custody.target.databaseId&&
-  staging.queue.id===custody.target.queueId&&staging.workerName===custody.target.workerName&&
-  staging.ownership.marker===custody.target.ownershipMarker,'partial_headroom_source_unverified');
- return {staging,production};
-}
 // Single closed first-page inventory; no unknown continuation field or
 // ambiguous errors/messages/truncation. Optional per_page is exact 50.
 function rows(envelope){
@@ -63,16 +35,16 @@ function rows(envelope){
   (Object.hasOwn(i,'per_page')&&i.per_page!==50))return null;
  return r;
 }
-function d1Candidates(e,staging,production){
+function d1Candidates(e,stagingDatabase,peerDatabase){
  const r=rows(e);
  if(!r||!r.every(x=>obj(x)&&clean(x)&&uuid(x.uuid)&&typeof x.name==='string'&&x.name.length>0&&x.name.length<=128&&
   !Object.hasOwn(x,'errors')&&!Object.hasOwn(x,'messages'))||new Set(r.map(x=>x.uuid)).size!==r.length||
   new Set(r.map(x=>x.name)).size!==r.length)return {};
- for(const m of [staging,production]){
-  const d=r.find(x=>x.uuid===m.database.id);
-  fail(d?.name===m.database.name,'partial_headroom_inventory_target_mismatch');
+ for(const m of [stagingDatabase,peerDatabase]){
+  const d=r.find(x=>x.uuid===m.id);
+  fail(d?.name===m.name,'partial_headroom_inventory_target_mismatch');
  }
- const owned=r.find(x=>x.uuid===staging.database.id);
+ const owned=r.find(x=>x.uuid===stagingDatabase.id);
  const total=r.every(x=>nat(x.file_size))?r.reduce((a,x)=>a+x.file_size,0):NaN;
  return {account_d1_databases:r.length,...nat(total)?{account_d1_bytes:total}:{},
   ...nat(owned.file_size)?{database_bytes:owned.file_size}:{}};
@@ -100,9 +72,9 @@ export async function derivePartialFreeHeadroom({custody,sourceRoot,observationB
   fail(exact(q,['id','scope','plannedAdditional'])&&Object.hasOwn(QUOTAS,q.id)&&!plans.has(q.id)&&q.scope===QUOTAS[q.id].scope&&nat(q.plannedAdditional)&&q.plannedAdditional>0);
   plans.set(q.id,q.plannedAdditional);
  }
- const {staging,production}=await manifests(custody,sourceRoot);
+ const {stagingDatabase,peerDatabase}=await readOriginalD1IdentityProjection({custody,sourceRoot});
  const obs=(value)=>{if(value===null)return null;fail(exact(value,['observedAt','envelope'])&&fresh(value.observedAt,now));return value;};
- const d=obs(o.d1),a=obs(o.access),candidates={...d?d1Candidates(d.envelope,staging,production):{},...a?accessCandidate(a.envelope):{}};
+ const d=obs(o.d1),a=obs(o.access),candidates={...d?d1Candidates(d.envelope,stagingDatabase,peerDatabase):{},...a?accessCandidate(a.envelope):{}};
  const quotas=Object.entries(QUOTAS).map(([id,q])=>{
   const plannedAdditional=plans.get(id),used=candidates[id];
   if(q.daily||used===undefined)return {id,scope:q.scope,status:'unknown',reason:q.daily?'daily_analytics_not_qualified':'inventory_unavailable'};

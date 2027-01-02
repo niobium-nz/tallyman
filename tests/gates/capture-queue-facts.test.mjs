@@ -10,6 +10,29 @@ function options(f) {
   return { ...f.options, runFile: f.runFile, closedFile: f.closedFile,
     outputDir: join(f.privateDir, 'captured-facts') };
 }
+test('qualified read-only Queue evidence refuses external log sink drift after safe closure',async t=>{
+  const f=await setupClosedQueueCapture(t),writes=[...f.remote.closeWrites];
+  f.remote.settings.logpush=true;
+  await assert.rejects(captureQueueLossFacts(options(f)),{code:'staging_external_log_sink_unverified'});
+  assert.deepEqual(f.remote.closeWrites,writes);assert.deepEqual(f.remote.cron,[]);assert.equal(f.remote.queue.settings.delivery_paused,true);
+});
+test('qualified capture refuses any known unlinked exceptional aggregate within exact activation/closure window, no mutation or output',async t=>{
+ const f=await setupClosedQueueCapture(t),writes=[...f.remote.closeWrites],requested=options(f);
+ const insert=f.db.prepare('INSERT INTO audit_events VALUES(?,?,?,?,?)'),details=JSON.stringify({estimatedOps:4,receivedMessages:1,reason:'invalid_message'});
+ insert.run('known-anomaly','queue_unreserved_delivery','queue-accounting',f.activation.createdAt,details);
+ await assert.rejects(captureQueueLossFacts(requested),{code:'queue_accounting_anomaly'});
+ assert.deepEqual(f.remote.closeWrites,writes);await assert.rejects(lstat(join(requested.outputDir,'facts.json')),{code:'ENOENT'});
+ const old=await setupClosedQueueCapture(t);old.db.prepare('INSERT INTO audit_events VALUES(?,?,?,?,?)').run('earlier-anomaly','queue_unreserved_delivery','queue-accounting',old.activation.createdAt-1,details);
+ await captureQueueLossFacts(options(old));
+});
+test('qualified second snapshot rejects newly appearing known aggregate within exact closed window',async t=>{
+ const f=await setupClosedQueueCapture(t),requested=options(f),original=requested.api.get;let queueReads=0;
+ requested.api={...requested.api,async get(path,...args){const result=await original(path,...args);
+  if(path.endsWith(`/queues/${f.state.queue.id}`)&&++queueReads===2)f.db.prepare('INSERT INTO audit_events VALUES(?,?,?,?,?)').run('late-known-anomaly','queue_unreserved_delivery','queue-accounting',f.closed.completedAt,'{}');
+  return result;}};
+ await assert.rejects(captureQueueLossFacts(requested),{code:'queue_accounting_anomaly'});assert.ok(queueReads>=2);
+ await assert.rejects(lstat(join(requested.outputDir,'facts.json')),{code:'ENOENT'});
+});
 test('read-only capture preserves actual begin ownership and exact closure journals in private facts', async t => {
   const f = await setupClosedQueueCapture(t), writes = [...f.remote.closeWrites];
   const requested = options(f), facts = await captureQueueLossFacts(requested);

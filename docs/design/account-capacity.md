@@ -25,7 +25,9 @@ Treat access errors and missing datasets as unknown, not zero. If Free onboardin
 
 References: [Workers analytics](https://developers.cloudflare.com/analytics/graphql-api/tutorials/querying-workers-metrics/), [D1 metrics](https://developers.cloudflare.com/d1/observability/metrics-analytics/), [Queues metrics](https://developers.cloudflare.com/queues/observability/metrics/), [cost model](cost-model.md).
 
-## Qualification of current-day headroom and telemetry (2026-12-30)
+## Qualification of current-day headroom and telemetry (2026-12-30, historical)
+
+**Superseding owner decision (2 January 2027 NZDT):** the [risk-managed Free-tier capacity criterion](free-capacity-acceptance.md) replaces the prior requirement for complete measured daily counters. The observations and vendor limitations below remain true historical evidence, not the new gate. Incomplete telemetry is explicitly partial/unknown, never zero or guaranteed headroom; actual Free plans, known-pressure refusal, conservative forecast, actual representative workload and all other gates remain required.
 
 Do not confuse an account's confirmed Free subscription, inventory capacity or a
 low observed metric with a complete UTC-day usage counter. Cloudflare's

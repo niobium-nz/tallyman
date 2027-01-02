@@ -3,6 +3,7 @@
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { QUOTAS } from './contract.mjs';
+import { validateRiskManagedCapacity } from './risk-managed-capacity.mjs';
 import { retentionFixtureTiming } from './retention-fixture.mjs';
 import { gateError, readPrivateJSON, writePrivateJSON } from './private-files.mjs';
 
@@ -60,10 +61,21 @@ function usageChecks(values, now) {
     interpretation: 'Caller-supplied observations only. Recheck current account usage before every work window; future-day headroom is unknown.' };
 }
 
+function riskCapacityPlan(value, now) {
+  const interpretation = 'Caller-supplied current-day risk review only; unknown usage and future days have no established remaining capacity.';
+  try {
+    const { counts } = validateRiskManagedCapacity(value, { now, jobs: PLAN_LIMITS.jobsPerScan });
+    return { status: 'reviewed_risk_only', counts, verifiedCloudflareMeasurements: false, interpretation };
+  } catch (error) {
+    if (error.code !== 'risk_managed_capacity_known_pressure') throw error;
+    return { status: 'insufficient', verifiedCloudflareMeasurements: false, interpretation };
+  }
+}
+
 /** Build a bounded, synthetic staging proposal; it grants no authority to execute it. */
 export function planWorkload(input, { now = Date.now() } = {}) {
   requireValue(integer(now) && keys(input, ['schemaVersion', 'environment', 'startAt', 'ledger', 'usage']) &&
-    input.schemaVersion === 1 && input.environment === 'staging', 'invalid_plan_input');
+    [1, 2].includes(input.schemaVersion) && input.environment === 'staging', 'invalid_plan_input');
   requireValue(integer(input.startAt) && input.startAt >= now && input.startAt <= now + DAY, 'invalid_plan_start');
   const ledger = input.ledger;
   requireValue(keys(ledger, ['observedAt', 'developmentReservedMicrousd', 'monthly', 'utcDayStart', 'paidAttemptsToday']) &&
@@ -127,9 +139,10 @@ export function planWorkload(input, { now = Date.now() } = {}) {
       freshReadbackRequiredBeforeDispatch: true }));
   requireValue(new Set(daily.map(day => day.utcDayStart)).size === daily.length &&
     daily.every(day => day.plannedAttempts + (day.observedAttempts ?? 0) <= PLAN_LIMITS.dailyPaidAttempts), 'daily_attempt_plan_exceeded');
-  const headroom = usageChecks(input.usage, now);
-  return { schemaVersion: 1, kind: 'staging_workload_plan', environment: 'staging', providerMode: 'fixture',
-    validationGate: 'not_evaluated', executionAuthorized: false, status: headroom.status === 'insufficient' ? 'blocked_headroom' : 'plan_only',
+  const risk = input.schemaVersion === 2;
+  const review = risk ? riskCapacityPlan(input.usage, now) : usageChecks(input.usage, now);
+  return { schemaVersion: input.schemaVersion, kind: 'staging_workload_plan', environment: 'staging', providerMode: 'fixture',
+    validationGate: 'not_evaluated', executionAuthorized: false, status: review.status === 'insufficient' ? (risk ? 'blocked_capacity' : 'blocked_headroom') : 'plan_only',
     limits: PLAN_LIMITS, budget: { jobs, queueJobs, retentionJobs, plannedReservationMicrousd: reservation,
       developmentReservedBeforeMicrousd: ledger.developmentReservedMicrousd,
       developmentRemainingAfterMicrousd: PLAN_LIMITS.developmentMicrousd - ledger.developmentReservedMicrousd - reservation, monthly },
@@ -163,7 +176,8 @@ export function planWorkload(input, { now = Date.now() } = {}) {
     fetchSamples: { fetch_cold_auth: 100, fetch_protected_assets: 100, fetch_max_grid: 100,
       maximumGridSource: 'oversized_grid', maximumGridPoints: 81, maximumGridQuality: 'explicit_unknown_not_successful_measurements' },
     usage: { nominalQueueOperationsLowerBound: queueJobs * 3, measuredD1Operations: 'unknown', measuredQueueOperations: 'unknown',
-      note: 'The queue lower bound excludes extra delivery/repair activity and is not a full quota forecast.', headroom },
+      note: 'The queue lower bound excludes extra delivery/repair activity and is not a full quota forecast.',
+      ...(risk ? { capacityReview: review } : { headroom: review }) },
     requiredWorkloadControls: [
       'Keep executable bytes identical. Use one near_limit version for the complete pilot/dispatch window, then pause and drain before the oversized repair window; record version readback.',
       'Retain per-invocation workload counts; the 100 scheduled samples are a representative mix, never 100 claimed full batches.',
@@ -173,7 +187,8 @@ export function planWorkload(input, { now = Date.now() } = {}) {
       'Reserve setup before the first proposed Cron tick. Derive capture windows from actual first invocations and observe all 100 ticks; installation and propagation delays do not count as samples.',
       'Use a finite benchmark expiry strictly after the last observed tick. The proposed 26-hour deadline leaves room after the 100th tick at scheduledAt plus 25 hours; expiry at exactly that tick excludes it. A delayed capture must still fit the existing 26-hour cohort limit.',
       'Do not replay or reset paid jobs, remove reservations, increase budgets, import production identities, or attach provider credentials.',
-      'Recheck budgets, UTC-day attempts and measured account headroom before each work window; stop if the allocation no longer fits.',
+      risk ? 'Recheck budgets, UTC-day attempts and risk-managed capacity using latest available honest usage before every work window; stop on known pressure or insufficient forecast, never treat unknown as zero.' :
+        'Recheck budgets, UTC-day attempts and measured account headroom before each work window; stop if the allocation no longer fits.',
       'The 395 held jobs include 50 explicitly aged retention jobs that are never published or paid. Import with the actual clock; recheck the historical budget month and all recovery offsets rather than assuming zero.',
       'Keep both pauses during five ordinary maintenance ticks. Observe 50 unpaid cancellations and 50 summaries before operations capture; never rewrite prior timestamps or outcomes to create old history.',
       'The aged schedule must exceed recovery blocked_before. Refuse an advanced barrier, never lower it; order recovery rehearsal accordingly.',
@@ -193,8 +208,8 @@ export async function main(argv = process.argv.slice(2)) {
     jobs: plan.budget.jobs, reserved_microusd: plan.budget.plannedReservationMicrousd,
     queue_jobs: plan.budget.queueJobs, retention_jobs: plan.budget.retentionJobs,
     development_remaining_microusd: plan.budget.developmentRemainingAfterMicrousd,
-    headroom: plan.usage.headroom.status }));
-  return plan.status === 'blocked_headroom' ? 1 : 0;
+    ...(plan.schemaVersion === 2 ? { capacity_review: plan.usage.capacityReview.status } : { headroom: plan.usage.headroom.status }) }));
+  return ['blocked_headroom', 'blocked_capacity'].includes(plan.status) ? 1 : 0;
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   main().then(code => { process.exitCode = code; }).catch(() => {

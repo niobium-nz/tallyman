@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSync, readdirSync } from 'node:fs';
 import { RemoteOperations, validateCheckpoint } from '../../scripts/ops/control.mjs';
+import { retentionCutoffs, RETENTION_DELETE_JOBS, RETENTION_DELETE_SUMMARIES, RETENTION_DELETE_AUDIT } from '../../src/worker/retention.ts';
 
 const NOW = Date.parse('2027-01-06T12:00:00Z') / 1000;
 const manifest = { environment: 'production', workerName: 'tallyman-production', database: { id: '00000000-0000-4000-8000-000000000001' }, queue: { id: '00000000-0000-4000-8000-000000000002', name: 'tallyman-production-jobs' } };
@@ -73,6 +74,79 @@ function fixture(current = database(), previous = current) {
   const operations = new RemoteOperations({ api, manifest, accountId: '0'.repeat(32), now: () => NOW });
   return { api, operations };
 }
+
+test('retention preview is one read, bounded and matches actual local maintenance candidates', async () => {
+  const { api, operations } = fixture();
+  const { detail, paidDay, audit } = retentionCutoffs(NOW);
+  const first = detail - 100, second = detail - 10;
+  addScan(api.db, 'candidate-a', first, 'manual:a', 24);
+  addScan(api.db, 'candidate-b', second, 'manual:b', 3);
+  addScan(api.db, 'boundary', detail, 'manual:boundary', 1);
+  api.db.exec("UPDATE scans SET state='partial' WHERE id IN ('candidate-a','candidate-b','boundary'); UPDATE jobs SET state='cancelled',finished_at=1700000000 WHERE scan_id IN ('candidate-a','candidate-b','boundary');");
+  api.db.prepare("UPDATE jobs SET state='unknown',paid_attempts=1,started_at=?,finished_at=? WHERE id='candidate-b:1'").run(second, second + 1);
+  api.db.prepare("UPDATE jobs SET state='failed',paid_attempts=1,started_at=?,finished_at=? WHERE id='candidate-b:2'").run(paidDay + 1, paidDay + 2);
+  api.db.exec("INSERT INTO scan_summaries SELECT id,'keyword',expected_jobs,0,0,0,0,1700000000 FROM scans WHERE id IN ('candidate-a','candidate-b','boundary');");
+  const addAudit = api.db.prepare("INSERT INTO audit_events VALUES(?,'queue_delivery',?,?, '{}')");
+  for (let i=0; i<101; i++) addAudit.run(`audit-${i}`, 'terminal', audit - 101 + i);
+  addAudit.run('audit-boundary', 'terminal', audit);
+  addAudit.run('audit-unknown', 'candidate-b:1', audit - 200);
+  const addMarker = api.db.prepare("INSERT INTO audit_events VALUES(? , ? ,'fictional-epoch',?,'{}')");
+  addMarker.run('epoch-claim-fixture', 'staging_gate_epoch_claim', audit - 200);
+  addMarker.run('epoch-closed-fixture', 'staging_gate_epoch_closed', audit - 190);
+  const countChanges = () => api.db.prepare('SELECT total_changes() AS n').get().n;
+  const changes = countChanges(), write = api.write.bind(api);
+  let reads = 0;
+  api.write = async (method, path, body) => {
+    reads++;
+    assert.match(body.sql, /^WITH selected_jobs AS/);
+    assert.ok(!/\b(?:DELETE|UPDATE|INSERT|REPLACE|DROP)\b/i.test(body.sql));
+    return write(method, path, body);
+  };
+  const iso = s => new Date(s * 1000).toISOString();
+  const result = await operations.retentionPreview();
+  assert.deepEqual(result, { observedAt: iso(NOW), recoveryActive: false,
+    jobsByScanDate: { count: 25, from: iso(first), to: iso(second) },
+    summariesByScanDate: { count: 1, from: iso(first), to: iso(first) },
+    auditByEventDate: { count: 100, from: iso(audit - 101), to: iso(audit - 2) } });
+  assert.equal(reads, 1); assert.equal(countChanges(), changes); assert.equal(api.patchCalls, 0);
+  assert.equal(api.db.prepare(RETENTION_DELETE_JOBS).run(detail, paidDay, detail).changes, result.jobsByScanDate.count);
+  assert.equal(api.db.prepare(RETENTION_DELETE_SUMMARIES).run(detail).changes, result.summariesByScanDate.count);
+  assert.equal(api.db.prepare(RETENTION_DELETE_AUDIT).run(audit).changes, result.auditByEventDate.count);
+  assert.deepEqual(api.db.prepare("SELECT id FROM jobs WHERE scan_id IN ('candidate-b','boundary') ORDER BY id").all().map(row => row.id),
+    ['boundary:0','candidate-b:1','candidate-b:2']);
+  assert.deepEqual(api.db.prepare("SELECT id FROM audit_events WHERE id LIKE 'audit-%' ORDER BY id").all().map(row => row.id),
+    ['audit-100','audit-boundary','audit-unknown']);
+  assert.equal(api.db.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE id LIKE 'epoch-%'").get().n, 2);
+});
+test('retention preview returns empty ranges during active recovery, and fails on missing or malformed observation', async () => {
+  const { api, operations } = fixture();
+  const { detail } = retentionCutoffs(NOW);
+  addScan(api.db, 'candidate', detail - 1, 'manual:preview-candidate', 1);
+  api.db.exec("UPDATE scans SET state='partial' WHERE id='candidate'; UPDATE jobs SET state='cancelled',finished_at=1700000000 WHERE scan_id='candidate'; UPDATE recovery_control SET active=1;");
+  const summary = await operations.retentionPreview();
+  assert.equal(summary.recoveryActive, true);
+  for (const name of ['jobsByScanDate','summariesByScanDate','auditByEventDate']) assert.deepEqual(summary[name], { count: 0, from: null, to: null });
+  operations.query = async () => [];
+  await assert.rejects(operations.retentionPreview(), { code: 'retention_preview_unavailable' });
+  operations.query = async () => [{ recovery_active: 0, jobs_count: 26, jobs_from: detail - 2, jobs_to: detail - 1 }];
+  await assert.rejects(operations.retentionPreview(), { code: 'retention_preview_invalid' });
+});
+test('a recent-only ledger skips job cleanup but still previews and cleans expired ephemeral audit', async () => {
+  const { api, operations } = fixture();
+  const { detail, paidDay, audit } = retentionCutoffs(NOW);
+  addScan(api.db, 'at-cutoff', detail, 'manual:at-cutoff', 2);
+  api.db.exec("UPDATE scans SET state='partial'; UPDATE jobs SET state='cancelled';");
+  api.db.prepare("INSERT INTO audit_events VALUES('expired','queue_delivery','no-job',?,'{}')").run(audit - 1);
+  const result = await operations.retentionPreview();
+  assert.deepEqual(result.jobsByScanDate, { count: 0, from: null, to: null });
+  assert.equal(result.auditByEventDate.count, 1);
+  assert.equal(api.db.prepare(RETENTION_DELETE_JOBS).run(detail, paidDay, detail).changes, 0);
+  assert.equal(api.db.prepare(RETENTION_DELETE_AUDIT).run(audit).changes, 1);
+  assert.equal(api.db.prepare("SELECT COUNT(*) AS n FROM jobs").get().n, 4);
+});
+test('shared retention date cutoff clamps to the end of the target calendar month', () => {
+  assert.equal(retentionCutoffs(Date.parse('2027-03-31T12:05:00Z') / 1000).detail, Date.parse('2026-02-28T12:05:00Z') / 1000);
+});
 
 test('pause attempts the durable stop even if the Worker switch fails and never prints credentials', async () => {
   const { api, operations } = fixture(); api.failSwitch = true;

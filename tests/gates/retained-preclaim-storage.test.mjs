@@ -6,7 +6,7 @@ import {verifyRetainedPreclaimStorage,isVerifiedRetainedPreclaimStorage,readReta
 import {proposeHeldEpochClaim} from '../../scripts/gates/held-epoch-contract.mjs';
 import {verifyRetainedEpochEvidence,isVerifiedRetainedEpochEvidence} from '../../scripts/gates/retained-phase-evidence.mjs';
 const at=1800000000000,digest='d'.repeat(64),names=['intent','headroom','quiescence','review','result'];
-async function fixture(t){
+async function fixture(t,{risk=false,changeHeadroom}={}){
  const base=await retainedFixture(t),custody=await base.verify(),files=new Map(),calls=[];
  let parent=custody.resultReceipt.commit,seq=0;
  const binding={target:custody.target,targetDigest:custody.targetDigest,source:{...custody.source,bytesDigest:custody.release.bytesDigest,recordDigest:custody.recordDigest},
@@ -17,10 +17,17 @@ async function fixture(t){
   files.set(name,{receipt,parent,bytes});parent=commit;return receipt;
  };
  const intent=put('intent',{schemaVersion:1,state:'intent',binding,createdAt:at-60000});
- const headroom=put('headroom',{schemaVersion:1,state:'candidate_retained',binding,capturedAt:at-20000,forecastReceiptDigest:digest,plannedJobs:245,
+ const headroomValue={schemaVersion:1,state:'candidate_retained',binding,capturedAt:at-20000,forecastReceiptDigest:digest,plannedJobs:245,
   quotas:Object.entries(QUOTAS).map(([id,q])=>({id,scope:q.scope,source:q.daily?'native_metered_utc':id==='account_access_seats'?'zero_trust_overview_aggregate':'native_d1_inventory',
    quality:'measured',coverage:'complete',used:1,plannedAdditional:id.endsWith('queue_operations')?7350:1,windowStart:q.daily?Math.floor(at/86400000)*86400000:at-30000,
-   windowEnd:at-21000,observedAt:at-20500,proofSha256:digest}))});
+   windowEnd:at-21000,observedAt:at-20500,proofSha256:digest}))};
+ if(risk){headroomValue.schemaVersion=2;headroomValue.capacityPolicy='risk_managed_free';
+  for(const q of headroomValue.quotas){q.reason=null;if(!QUOTAS[q.id].daily)q.windowStart=q.windowEnd=q.observedAt;}
+  Object.assign(headroomValue.quotas[0],{source:'cloudflare_graphql_workers',quality:'estimated',coverage:'partial',used:12.5});
+  Object.assign(headroomValue.quotas[1],{source:'unavailable',quality:'unknown',coverage:'unknown',reason:'not_collected',used:null,
+   observedAt:null,windowStart:null,windowEnd:null,proofSha256:null});}
+ changeHeadroom?.(headroomValue);
+ const headroom=put('headroom',headroomValue);
  const quiescence=put('quiescence',{schemaVersion:1,state:'candidate_retained',binding,observedAt:at-50000,capturedAt:at-10000,markerRowsDigest:binding.markerRowsDigest,
   ...Object.fromEntries(['beforeReceiptDigest','afterReceiptDigest','firstRawDigest','secondRawDigest','ingestionWitnessDigest','ledgerDigest','queueConfigDigest','workerConfigDigest'].map(k=>[k,digest]))});
  const review=put('review',{schemaVersion:1,state:'review_reference_retained',binding,reviewedAt:at-5000,headroomReceiptDigest:headroom.sha256,quiescenceReceiptDigest:quiescence.sha256,reviewAuthorityReceiptDigest:digest});
@@ -52,6 +59,16 @@ test('genuine custody and five exact private records produce storage-only curren
  assert.throws(()=>readRetainedPreclaimRecord({...v},'intent'));assert.throws(()=>readRetainedPreclaimRecord(v,'other'));
  assert.equal(f.calls.filter(u=>u.includes('/commits?')).length,5);
  assert.equal(f.calls.filter(u=>u.includes('/contents/')&&u.endsWith('?ref=main')).length,5);
+});
+test('version 2 five-record storage linkage allows explicit unknown only, never actual measurement, authority or known pressure',async t=>{
+ const f=await fixture(t,{risk:true}),v=await f.verify();assert.ok(isVerifiedRetainedPreclaimStorage(v));
+ assert.equal(v.headroom,'not_qualified');assert.equal(v.ownerReview,'not_evaluated');assert.equal(v.effectAuthority,false);
+ const h=JSON.parse(readRetainedPreclaimRecord(v,'headroom').bytes);assert.equal(h.schemaVersion,2);assert.equal(h.quotas[1].used,null);
+ assert.equal(h.quotas[1].proofSha256,null);assert.equal(h.quotas[0].used,12.5);
+ for(const changeHeadroom of [h=>h.quotas[0].used=100000,h=>h.quotas[0].proofSha256=null,h=>h.quotas[1].proofSha256=digest,
+  h=>h.quotas[1].used=0,h=>h.quotas[1].plannedAdditional=1,h=>delete h.capacityPolicy,h=>h.schemaVersion=1,h=>h.quotas[0].plannedAdditional=0]){
+  const one=await fixture(t,{risk:true,changeHeadroom});await assert.rejects(one.verify());
+ }
 });
 test('wrong repo/owner/tip/lineage/missing record or forged custody refuses',async t=>{
  for(const mutate of [
