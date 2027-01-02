@@ -863,3 +863,117 @@ custody/extra selector, wrong HEAD, missing/altered/oversized/symlink
 manifest and mismatched canonical target; existing partial output
 and held candidate tests remain in force. This is a local source
 verification primitive, not actual native evidence or admission.
+
+### Proposed supplied daily D1 partial report receipt (design only)
+
+The reviewed reusable `projectReportedD1DailyUsage` and original-source
+`readOriginalD1IdentityProjection` now resolve the two missing local
+source prerequisites for an independently supplied partial report. The
+[documented beta response](https://developers.cloudflare.com/api/d1/insights/methods/databases/)
+has the success/errors/messages/result/result_info envelope, the five
+row fields used by the current projection, and count/order/query_window
+metadata. The vendor describes a descending, bounded top-list without
+pagination, including deleted databases with usage and delayed completed
+batches. The existing operational `captureD1Usage` sends limit 100 and
+retains only derived metrics, not raw transport bytes. Therefore a future
+independent receipt must rederive partial amounts from separately
+supplied source-bound response content, never accept the saved scalars
+or call the operational capture again.
+
+Propose one private source-only `verifyPreclaimD1DailyReportCandidate`
+with explicit genuine completed unclaimed coordinator, genuine verified
+retained custody, sourceRoot, referenceMs, requestReceipt and
+reportResponse. Each latter input is exactly `{bytes,sha256}`, with
+positive bounded Buffer copied before any asynchronous source checks;
+request is at most 64 KiB and response at most 1 MiB. Each uses the
+existing pretty JSON plus LF exact canonical serialization, strict UTF-8,
+and independent SHA-256. The two digests must differ, and malformed,
+noncanonical, duplicate/shadowed-member or substituted input refuses.
+These are proposed canonical supplied receipt representations, *not*
+proof of the original HTTP wire bytes, independent producer or custody.
+No supplied path, credential, client, request/response headers, raw
+transport or new native interface. Actual native envelope normalization
+and independently trusted producer/capture remain open.
+
+The completed coordinator and custody must agree on the same full
+before/after binding (exact target, targetDigest, source/release/record
+and resultReceipt as in the existing D1 point-time candidate). The
+closed request receipt contains exactly `schemaVersion:1`,
+`role:preclaim_d1_daily_report_request`, `binding`, `method:GET`,
+`path`, `query`, `requestedAt`, `observedAt`, `responseStatus:200`, and
+`reportSha256` referring to the exact independently supplied response.
+`path` must equal the fixed existing account endpoint
+`/accounts/{binding.target.accountId}/d1/insights/databases`. `query`
+contains exactly the existing `since`, `until`, `order_by:rows_read`,
+`limit:100`; no selected database filter, alternate account, query or
+pagination. `requestedAt` and `observedAt` are positive safe integer
+UTC seconds, and `requestedAt` is the exclusive request end; `since`
+is the UTC midnight of that second, strictly before `until`. Both
+query strings match the exact current caller ISO serialization. Require
+`observedAt >= requestedAt`, both within the UTC day and one-hour
+freshness of the explicit referenceMs, and the existing coordinator
+completion/freshness checks (reference at or after capturedAt, before
+read at most one hour old). These are supplied-clock consistency only,
+not actual time/provenance. No assumption of continuous quiet or
+currentness, including across midnight, ordinary delayed ingestion or
+stale native response. The actual HTTP 200 origin is not established.
+
+For this limited *prospective receipt* accept only the documented
+success shape, not a new general Cloudflare parser: exact five envelope
+fields, `success:true`, empty errors and messages, exact three
+result_info fields and its exact two query_window fields. Every row has
+exactly the five documented fields used by the existing projection
+(database_id, database_name, queries, rows_read, rows_written). Reject
+unknown or contradictory metadata fields, including error, pagination,
+sampling, truncation or continuation, rather than interpreting an
+undocumented wire variant. The existing pure projection still owns
+nonempty/below-limit, count, order, UUID, counter, name, duplicate,
+missing selected-row and safe aggregation semantics. Independently
+check that both resolved window strings are exactly the expected UTC
+seconds (canonical ISO, or the same UTC spelling with fractional zeros
+shortened/omitted) to avoid date rollover/zone ambiguity. If a row's
+casefolded ID matches the verified selected or peer database, require
+its exact verified ID and name, never count an alias as another DB.
+Keep all other valid rows in account projection, including deleted
+DBs. No omitted owned row becomes zero. Require at least one
+non-null projected amount; reject structurally invalid or entirely
+unusable report rather than generate a receipt claiming a valid report.
+Per-field missing/overflow remains null, explicit reported zero remains
+zero. This stricter supplied shape does not change the existing actual
+capture caller or other partial helpers.
+
+Derive one bounded canonical private `preclaim_d1_daily_partial_report`
+receipt from exact binding and before/after receipt digests, independent
+request and response SHA-256, exact requested/observed window seconds,
+and the four fixed rederived reported values only. The receipt digest
+must be distinct from the input and coordinator digests. No raw
+response, names, IDs outside existing binding, path or caller strings
+propagate to output. Return proposed receipt bytes/digest and partial
+values with disposition `d1_daily_partial_report_candidate_only`.
+All actual origin/currentness/coverage/role-association and measurement
+remain not evaluated, knownQuotaCount zero, ownerReviewVerified,
+headroomQualified, quiescenceVerified, activationReady and
+effectAuthority false. In particular do not map this digest into any
+of the four daily measured-complete quota proofSha256 slots, add a
+new slot, modify a retained five-record reader, validate actual headroom,
+or infer a complete account amount or safe upper bound. An independent
+actual producer and authoritative completeness/cutoff evidence are still
+required before the corresponding daily quota proofs. Other quota roles
+and Access remain unchanged. No capture, operational caller, storage,
+network query, waiting, credential, release or recovery is introduced.
+
+Fictional qualification obligations: exact fully bound coordinator and
+retained source verification with original stage/peer IDs/names;
+independent canonical receipt and report hashes, fixed unfiltered
+request/limit/interval, supplied clock and reference consistency,
+nonempty below-limit results, exact reported values/zero and missing
+selected/overflow behavior, deleted database inclusion. Refuse
+rehashed wrong source/target/account/path/window/day/time/role,
+wrong HTTP status, filtered query, duplicate identity, alias,
+recomputed contradictory envelope/result_info/window/row fields,
+ambiguous raw serialization and forged/held custody/coordinator. Confirm
+no source reads beyond the fixed reviewed manifest verifier, no adapter
+or capture call, no raw identities outside existing binding or retained
+role/actual proof/authority asserted. Preserve existing operational and
+partial-reader regressions. Review this exact design before code; no
+actual bytes or measurement are represented by these fictional tests.
