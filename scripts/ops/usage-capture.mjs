@@ -7,6 +7,7 @@ import { validateManifest } from '../infra/reconcile.mjs';
 import { privatePath, writePrivateJSON } from '../gates/private-files.mjs';
 import { readWorkerAnalytics } from './worker-analytics.mjs';
 import { readQueueAnalytics } from './queue-analytics.mjs';
+import { D1_DAILY_REPORT_LIMIT, projectReportedD1DailyUsage } from './d1-daily-usage-projection.mjs';
 import { parseUsageObservation, USAGE_METRICS } from '../../src/worker/usage.ts';
 
 const DAY = 86400;
@@ -93,7 +94,7 @@ async function captureStorage(api, account, manifest, peer, metrics, now) {
 }
 async function captureD1Usage(api, account, manifest, peer, metrics, now) {
   const keys = ['d1RowsRead', 'd1RowsWritten', 'accountD1RowsRead', 'accountD1RowsWritten'];
-  const end = now(), start = Math.floor(end / DAY) * DAY, limit = 100;
+  const end = now(), start = Math.floor(end / DAY) * DAY, limit = D1_DAILY_REPORT_LIMIT;
   if (end === start) { mark(metrics, keys, INSIGHTS, 'incomplete'); return; }
   const since = new Date(start * 1000).toISOString(), until = new Date(end * 1000).toISOString();
   let envelope;
@@ -102,44 +103,15 @@ async function captureD1Usage(api, account, manifest, peer, metrics, now) {
       since, until, order_by: 'rows_read', limit,
     });
   } catch (error) { mark(metrics, keys, INSIGHTS, failureReason(error)); return; }
-  const observed = now(), rows = envelope?.result, info = envelope?.result_info;
-  const utc = (value, expected) => typeof value === 'string' &&
-    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(value) &&
-    Date.parse(value) === expected * 1000;
-  const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
-  // Insights is a top-N list, not pagination. A result at the cap may omit
-  // billed databases (including deleted ones) and must not be treated as total.
-  if (!Array.isArray(rows) || rows.length === 0 || rows.length >= limit ||
-      !object(info) || info.count !== rows.length || info.order_by !== 'rows_read' ||
-      !object(info.query_window) || !utc(info.query_window.from, start) || !utc(info.query_window.to, end) ||
-      !rows.every((row, i) => object(row) && uuid(row.database_id) &&
-        (row.database_name === null || (typeof row.database_name === 'string' && row.database_name.length > 0)) &&
-        integer(row.queries) && integer(row.rows_read) && integer(row.rows_written) &&
-        (i === 0 || rows[i - 1].rows_read >= row.rows_read)) ||
-      new Set(rows.map(row => row.database_id.toLowerCase())).size !== rows.length) {
-    mark(metrics, keys, INSIGHTS, 'incomplete'); return;
-  }
-  const owned = rows.find(row => row.database_id === manifest.database.id);
-  const other = rows.find(row => row.database_id === peer.database.id);
-  if ((owned && owned.database_name !== manifest.database.name) ||
-      (other && other.database_name !== peer.database.name)) {
-    mark(metrics, keys, INSIGHTS, 'incomplete'); return;
-  }
-  // Reported usage includes deletes, imports/exports and failed batches. Do
-  // not filter by current inventory, or infer zero for an omitted database.
-  // Even positive exact counters are partial because completed batches can
-  // arrive late; they can still trigger the existing conservative stop rules.
-  for (const [field, localKey, accountKey] of [
-    ['rows_read', 'd1RowsRead', 'accountD1RowsRead'],
-    ['rows_written', 'd1RowsWritten', 'accountD1RowsWritten'],
-  ]) {
-    metrics[localKey] = owned
-      ? known(localKey, INSIGHTS, 'measured', 'partial', owned[field], start, end, observed)
-      : unknown(localKey, INSIGHTS, 'incomplete');
-    const total = rows.reduce((sum, row) => sum + row[field], 0);
-    metrics[accountKey] = integer(total)
-      ? known(accountKey, INSIGHTS, 'measured', 'partial', total, start, end, observed)
-      : unknown(accountKey, INSIGHTS, 'incomplete');
+  const observed = now();
+  const { values } = projectReportedD1DailyUsage({ envelope, selectedDatabase: manifest.database,
+    peerDatabase: peer.database, start, end });
+  // The reported values are still partial; the helper has no authority to
+  // alter metric quality, coverage, observation clocks or unknown reasons.
+  for (const key of keys) {
+    metrics[key] = values[key] === null
+      ? unknown(key, INSIGHTS, 'incomplete')
+      : known(key, INSIGHTS, 'measured', 'partial', values[key], start, end, observed);
   }
 }
 async function captureLogs(api, account, worker, metrics, now) {

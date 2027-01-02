@@ -768,3 +768,19 @@ envelope/row flags; those are review obligations for the future
 receipt, not a change to the existing operational usage behavior in
 this extraction. No live capture, acquisition, actual role association,
 admission, provider spend, release or recovery is authorized or invoked.
+
+The source extraction now lives in
+[`d1-daily-usage-projection.mjs`](../ops/d1-daily-usage-projection.mjs).
+It returns `{disposition:reported_partial_values,values}` where values
+contain only the four fixed reported counts or null. The supplied seam
+additionally refuses non-JSON sparse/extra array coordinates and
+non-UTC-midnight/empty window inputs without contacting a service.
+The original capture caller keeps the same fixed limit, request and
+clock ordering, permission/error categories, observed time, measured
+partial coverage and unknown handling. Direct fictional tests compare
+the four projections with existing capture metrics, below-cap bounds,
+exact windows, casefold duplicate IDs, missing owner, explicit zero,
+deleted DB inclusion and independent overflow; the caller clock
+regression verifies the original response/observation ordering and
+unchanged seven GET fixture calls. This does not retain a raw native
+receipt, fill a daily proof slot, qualify full usage or authorize work.
