@@ -5,16 +5,16 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readdir } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
-import { verifyStatusDiagnosticNative } from './status-diagnostic-native.mjs';
+import { verifyStatusDiagnosticNative, verifyPilotCapacityNative } from './status-diagnostic-native.mjs';
 import { validateManifest } from '../infra/reconcile.mjs';
 import { CloudflareAPI } from '../infra/cloudflare.mjs';
 import { loadManifests } from '../release/artifact.mjs';
 import { deploymentCredentials, inspectDeployment } from '../release/deploy.mjs';
-import { verifyProtection, stagingReadinessContext, stagingStatusDiagnosticContext, initialPauseContext } from '../release/protection.mjs';
+import { verifyProtection, stagingReadinessContext, stagingStatusDiagnosticContext, initialPauseContext, pilotCapacityPlanContext } from '../release/protection.mjs';
 import { isMain } from '../release/common.mjs';
 import { inspectFixtureQueue } from './queue-readonly.mjs';
 import { expectedSchema } from './schema-readonly.mjs';
-import { captureUsage } from '../ops/usage-capture.mjs';
+import { captureUsage, capturePilotUsage } from '../ops/usage-capture.mjs';
 import { checkHealth } from '../ops/health.mjs';
 import { verifyCustodyProtection, verifyArchiveQualificationProtection } from './custody-protection.mjs';
 import { deriveEpochTargetDigest, verifyOrdinaryEpochGuard } from './epoch-guard.mjs';
@@ -57,12 +57,23 @@ const SQL = Object.freeze({
     (SELECT COUNT(*) FROM recovery_evidence WHERE review_state='unreviewed') AS unreviewed_recovery_jobs
     FROM operational_control o JOIN recovery_control r ON r.id=o.id
     JOIN spending_phases p ON p.id='production' JOIN spending_phases d ON d.id='development' WHERE o.id=1`,
+  pilot_ledger: `SELECT
+    (SELECT cumulative_cap_microusd FROM spending_phases WHERE id='development' AND enabled=1) AS development_cap,
+    COALESCE((SELECT SUM(reserved_microusd) FROM scans WHERE spend_phase='development'),0)+
+    COALESCE((SELECT SUM(amount_microusd) FROM recovery_reservations WHERE kind='phase' AND group_key='development'),0) AS development_reserved,
+    (SELECT cap_microusd FROM monthly_budgets WHERE month=?) AS monthly_cap,
+    COALESCE((SELECT SUM(reserved_microusd) FROM scans WHERE budget_month=?),0)+
+    COALESCE((SELECT SUM(amount_microusd) FROM recovery_reservations WHERE kind='month' AND group_key=?),0) AS monthly_reserved,
+    (SELECT COUNT(*) FROM (SELECT id AS job_id FROM jobs WHERE paid_attempts=1 AND started_at>=? AND started_at<?
+      UNION SELECT job_id FROM recovery_evidence WHERE started_at>=? AND started_at<?)) AS paid_attempts_today`,
   release: `SELECT id,details_json FROM audit_events WHERE event_type='release_record' AND subject_id='release'
     AND json_extract(details_json,'$.deployedVersion')=? LIMIT 2`,
 });
 async function fixedRead(api, accountId, state, key, params = [], diagnostic = false) {
   check(state.environment === 'staging' && Object.hasOwn(SQL,key) &&
-    (key === 'release' ? params.length === 1 && /^[A-Za-z0-9-]{8,128}$/.test(params[0]) : params.length === 0), 'database_inventory');
+    (key === 'release' ? params.length === 1 && /^[A-Za-z0-9-]{8,128}$/.test(params[0]) :
+      key==='pilot_ledger' ? params.length===7&&/^\d{4}-\d{2}$/.test(params[0])&&params[1]===params[0]&&params[2]===params[0]&&
+       integer(params[3])&&params[3]%86400===0&&params[4]===params[3]+86400&&params[5]===params[3]&&params[6]===params[4] : params.length === 0), 'database_inventory');
   // Never pass a caller-supplied SQL string or remote database ID.
   const envelope = await api.request('POST', `/accounts/${accountId}/d1/database/${state.database.id}/query`,
     { sql: SQL[key], params });
@@ -202,10 +213,10 @@ function summarizeUsage(observation) {
 
 /** Synthetic adapter injection for tests only; CLI accepts no arguments except readiness. */
 async function observeReadiness({ env=process.env, api, ghFetch=fetch, statusFetch=fetch, analyticsFetch=fetch,
-  now=()=>Math.floor(Date.now()/1000), load=()=>loadManifests(join(root,'infra/environments'),'staging') }={}, initialPause = false, custody = false, qualification=false, diagnostic=null) {
-  const strict=initialPause||custody||diagnostic!==null;
+  now=()=>Math.floor(Date.now()/1000), load=()=>loadManifests(join(root,'infra/environments'),'staging') }={}, initialPause = false, custody = false, qualification=false, diagnostic=null, pilotPlan=false) {
+  const strict=initialPause||custody||diagnostic!==null||pilotPlan;
   const protectOriginal=qualification?verifyArchiveQualificationProtection:verifyCustodyProtection;
-  const operation=diagnostic?'staging-status-diagnostic':initialPause?'initial-pause':'staging-readiness';
+  const operation=pilotPlan?'pilot-capacity':diagnostic?'staging-status-diagnostic':initialPause?'initial-pause':'staging-readiness';
   // This private mode is reachable only from diagnosticReadiness, never
   // from arbitrary option properties passed to existing public wrappers.
   const protectedMain=async(commit)=>{
@@ -219,20 +230,21 @@ async function observeReadiness({ env=process.env, api, ghFetch=fetch, statusFet
   };
   const identity=await phase('source',async()=>{
     if(custody)return protectOriginal(env,ghFetch);
-    const id=diagnostic?stagingStatusDiagnosticContext(env):initialPause?initialPauseContext(env):stagingReadinessContext(env);
+    const id=pilotPlan?pilotCapacityPlanContext(env):diagnostic?stagingStatusDiagnosticContext(env):initialPause?initialPauseContext(env):stagingReadinessContext(env);
     await verifyProtection({environment:'staging',token:env.GH_TOKEN,fetcher:ghFetch,context:env,operation});
     if(diagnostic){await protectedMain(id.commit);await verifyStatusDiagnosticNative(env,ghFetch,'diagnostic');}
+    if(pilotPlan){await protectedMain(id.commit);await verifyPilotCapacityNative(env,ghFetch);}
     return id;
   });
   const {state,peer,accountId,token,ownerEmail,clientId,clientSecret}=await phase('configuration',async()=>{
     check(!Object.keys(env).some(k=>k.toUpperCase().startsWith('DATAFORSEO')), 'configuration');
     const credential=deploymentCredentials(env), loaded=await load();
-    const {state,peer}=diagnostic?structuredClone(loaded):loaded;
+    const {state,peer}=diagnostic||pilotPlan?structuredClone(loaded):loaded;
     check(state.environment==='staging' && peer.environment==='production' &&
       typeof env.ACCESS_SERVICE_TOKEN_ID==='string' && env.ACCESS_SERVICE_TOKEN_ID.trim() &&
       typeof env.ACCESS_SERVICE_TOKEN_SECRET==='string' && env.ACCESS_SERVICE_TOKEN_SECRET.trim(), 'configuration');
-    if(diagnostic){validateManifest(state,'staging',peer);validateManifest(peer,'production',state);}
-    if(diagnostic) check(state.hostname==='staging.tallyman.niobium.co.nz' && state.workerName==='tallyman-staging' && env.TALLYMAN_STAGING_GATE_HOLD==='unclaimed-v1', 'configuration');
+    if(diagnostic||pilotPlan){validateManifest(state,'staging',peer);validateManifest(peer,'production',state);}
+    if(diagnostic||pilotPlan) check(state.hostname==='staging.tallyman.niobium.co.nz' && state.workerName==='tallyman-staging' && env.TALLYMAN_STAGING_GATE_HOLD==='unclaimed-v1', 'configuration');
     return {...credential,state,peer,clientId:env.ACCESS_SERVICE_TOKEN_ID,clientSecret:env.ACCESS_SERVICE_TOKEN_SECRET};
   });
   const connection=api??new CloudflareAPI(token);
@@ -246,12 +258,12 @@ async function observeReadiness({ env=process.env, api, ghFetch=fetch, statusFet
     },
   });
   const inspect=async()=>{
-    const result=await inspectDeployment(reads,accountId,state,peer,{after:true,commit:identity.commit,ownerEmail,clientId,nowMs:now()*1000});
+    const result=await inspectDeployment(reads,accountId,state,peer,{after:true,commit:identity.commit,ownerEmail,clientId,nowMs:now()*1000,...(pilotPlan?{requireNoExternalStagingLogSinks:true}:{})});
     check(result.hardOff && typeof result.version==='string' && result.secretNames.length===0,'deployment');
     const settings=await reads.get(`/accounts/${accountId}/workers/scripts/${state.workerName}/settings`);
     check(Array.isArray(settings.bindings) && !settings.bindings.some(b=>
       b.name.toUpperCase().startsWith('DATAFORSEO') || b.name==='STAGING_BENCHMARK_UNTIL' || b.name==='FIXTURE_SCENARIO'), 'deployment');
-    if(diagnostic){
+    if(diagnostic||pilotPlan){
       const db=await reads.get(`/accounts/${accountId}/d1/database/${state.database.id}`);
       check(db?.uuid===state.database.id&&db.name===state.database.name,'database_inventory');
     }
@@ -260,22 +272,22 @@ async function observeReadiness({ env=process.env, api, ghFetch=fetch, statusFet
   const version=await phase('deployment',inspect);
   const queue=await phase('queue_inventory',()=>inspectFixtureQueue({api:reads,accountId,state,allowUnknownPause:true}));
   if(initialPause) check(queue.currentPaused===null,'queue_inventory');
-  if(custody||diagnostic)check(queue.currentPaused===true,'queue_inventory');
+  if(custody||diagnostic||pilotPlan)check(queue.currentPaused===true,'queue_inventory');
   const inventory=await phase('database_inventory',async()=>{
     const expected=await schemaInventory();
-    const objects=normalizeInventory(await fixedRead(connection,accountId,state,'schema',[],!!diagnostic));
-    const migrations=await fixedRead(connection,accountId,state,'migrations',[],!!diagnostic);
+    const objects=normalizeInventory(await fixedRead(connection,accountId,state,'schema',[],!!diagnostic||pilotPlan));
+    const migrations=await fixedRead(connection,accountId,state,'migrations',[],!!diagnostic||pilotPlan);
     check(same(objects,expected.objects) && same(migrations.map(row=>row.name),expected.paths),'database_inventory');
     return { migrationCount:expected.paths.length,indexCount:objects.filter(row=>row.type==='index').length };
   });
   const readControls=async()=>{
-    const rows=await fixedRead(connection,accountId,state,'controls',[],!!diagnostic), summary=validateControls(rows);
-    if(diagnostic)check(Object.keys(rows[0]).length===11&&Object.values(rows[0]).every(v=>integer(v)&&!Object.is(v,-0)),'database_controls');
-    return diagnostic?{...summary,raw:structuredClone(rows)}:summary;
+    const rows=await fixedRead(connection,accountId,state,'controls',[],!!diagnostic||pilotPlan), summary=validateControls(rows);
+    if(diagnostic||pilotPlan)check(Object.keys(rows[0]).length===11&&Object.values(rows[0]).every(v=>integer(v)&&!Object.is(v,-0)),'database_controls');
+    return diagnostic||pilotPlan?{...summary,raw:structuredClone(rows)}:summary;
   };
   const controls=await phase('database_controls',readControls);
   if(strict) check(controls.unknownJobs===0 && controls.unreviewedRecoveryJobs===0,'database_controls');
-  const record=await phase('release_record',async()=>releaseRecord(await fixedRead(connection,accountId,state,'release',[version],!!diagnostic),version,identity.commit));
+  const record=await phase('release_record',async()=>releaseRecord(await fixedRead(connection,accountId,state,'release',[version],!!diagnostic||pilotPlan),version,identity.commit));
   await phase('release_artifacts',()=>verifyReleaseMetadata(record,env.GH_TOKEN,ghFetch,strict));
   let health;
   if(!diagnostic){
@@ -293,38 +305,63 @@ async function observeReadiness({ env=process.env, api, ghFetch=fetch, statusFet
     check(env.TALLYMAN_STAGING_GATE_HOLD==='unclaimed-v1','database_controls');
     await verifyOrdinaryEpochGuard({hold:env.TALLYMAN_STAGING_GATE_HOLD,target,query:async(sql,params)=>{
       const r=await connection.request('POST',`/accounts/${accountId}/d1/database/${state.database.id}/query`,{sql,params});
-      if(diagnostic)return diagnosticRows(r);
+      if(diagnostic||pilotPlan)return diagnosticRows(r);
       check(r?.success===true&&Array.isArray(r.result)&&r.result.length===1&&r.result[0].success===true&&Array.isArray(r.result[0].results),'database_inventory');
       return r.result[0].results;
     }});
     return {target,targetDigest};
   };
-  const epoch=custody||diagnostic?await phase('database_controls',epochTarget):null;
+  const epoch=custody||diagnostic||pilotPlan?await phase('database_controls',epochTarget):null;
   if(diagnostic){
     await phase('authenticated_status',async()=>{
       for(let i=0;i<11;i++)await diagnosticStatus({statusFetch,clientId,clientSecret,commit:identity.commit,schemaVersion:String(inventory.migrationCount),clock:diagnostic});
     });
   }
-  const observation=strict?null:await phase('usage',()=>captureUsage({
+  const planClock=pilotPlan?await phase('usage',async()=>{
+    const observedAt=now(),day=Math.floor(observedAt/86400)*86400,plannedAt=Math.ceil((observedAt+60)/900)*900;
+    const parts=Object.fromEntries(new Intl.DateTimeFormat('en-NZ',{timeZone:'Pacific/Auckland',year:'numeric',month:'2-digit'})
+      .formatToParts(new Date(plannedAt*1000)).map(p=>[p.type,p.value]));
+    const month=parts.year+'-'+parts.month;
+    check(integer(observedAt)&&/^\d{4}-\d{2}$/.test(month),'usage');
+    return {observedAt,day,plannedAt,month};
+  }):null;
+  const readPilotLedger=async()=>{
+    const {day,month}=planClock;
+    const rows=await fixedRead(connection,accountId,state,'pilot_ledger',[month,month,month,day,day+86400,day,day+86400],true);
+    const r=rows[0],keys=['development_cap','development_reserved','monthly_cap','monthly_reserved','paid_attempts_today'];
+    check(rows.length===1&&object(r)&&Object.keys(r).length===keys.length&&keys.every(k=>Object.hasOwn(r,k))&&
+      keys.filter(k=>k!=='monthly_cap').every(k=>integer(r[k])&&!Object.is(r[k],-0))&&
+      (r.monthly_cap===null||integer(r.monthly_cap)&&!Object.is(r.monthly_cap,-0)), 'usage');
+    return r;
+  };
+  const ledger=pilotPlan?await phase('usage',readPilotLedger):null;
+  const capture=strict&&!pilotPlan?null:await phase('usage',()=>(pilotPlan?capturePilotUsage:captureUsage)({
     api:reads,accountId,manifest:state,peer,now,queueAnalytics:{token,fetcher:analyticsFetch},
+    ...(pilotPlan?{workerAnalytics:{token,fetcher:analyticsFetch}}:{}),
   }));
+  const observation=pilotPlan?capture.observation:capture;
+  const databaseInventory=pilotPlan?capture.inventory:null;
   await phase('final_readback',async()=>{
     check(await inspect()===version,'final_readback');
     const finalQueue=await inspectFixtureQueue({api:reads,accountId,state,allowUnknownPause:true});
     check(same(finalQueue,queue),'final_readback');
     check(same(await readControls(),controls),'final_readback');
-    check(same(releaseRecord(await fixedRead(connection,accountId,state,'release',[version],!!diagnostic),version,identity.commit),record),'final_readback');
-    if(diagnostic)check(same(await epochTarget(),epoch),'database_controls');
+    check(same(releaseRecord(await fixedRead(connection,accountId,state,'release',[version],!!diagnostic||pilotPlan),version,identity.commit),record),'final_readback');
+    if(diagnostic||pilotPlan)check(same(await epochTarget(),epoch),'database_controls');
     if(custody){
       check(same(await epochTarget(),epoch),'database_controls');
       check(same(await protectOriginal(env,ghFetch),identity),'source');
     }else await verifyProtection({environment:'staging',token:env.GH_TOKEN,fetcher:ghFetch,context:env,operation});
     if(diagnostic){await verifyStatusDiagnosticNative(env,ghFetch,'diagnostic');await protectedMain(identity.commit);}
+    if(pilotPlan){check(same(await readPilotLedger(),ledger)&&Math.floor(now()/86400)*86400===planClock.day,'usage');
+      await verifyPilotCapacityNative(env,ghFetch);await protectedMain(identity.commit);}
   });
   if(diagnostic){
     diagnostic();
     return Object.freeze({ok:true,operation:'staging_status_diagnostic',baselineReads:1,additionalReads:10,activationReady:false,quotaHeadroom:'not_qualified',deployedAcceptance:'not_evaluated',physicalQuiescence:'not_evaluated'});
   }
+  if(pilotPlan)return {source:{commit:record.commit,runId:record.runId,runAttempt:record.runAttempt,artifactDigest:record.artifactDigest,versionId:version,recordDigest:record.recordDigest},
+    targetDigest:epoch.targetDigest,observation,databaseInventory,planClock,ledger};
   if(strict) return {
     ...(custody?{...epoch,repositoryId:identity.repositoryId}:{}),
     source:{ commit:record.commit,runId:record.runId,runAttempt:record.runAttempt,artifactDigest:record.artifactDigest,versionId:version },
@@ -398,9 +435,11 @@ export async function diagnosticReadiness({env,api,ghFetch,statusFetch,load,wall
   return observeReadiness({env:snapshot,api,ghFetch,statusFetch,load,now:()=>Math.floor(clock()/1000)},false,false,false,clock);
 }
 function refuseDiagnosticSelector(options){
-  check(options===undefined||options!==null&&!Object.hasOwn(options,'diagnostic'),'configuration');
+  check(options===undefined||options!==null&&!Object.hasOwn(options,'diagnostic')&&!Object.hasOwn(options,'pilotPlan'),'configuration');
 }
 // The public readiness entrypoint never returns private source or Queue fields.
+// Only the fixed protected capacity runner receives this private preparation.
+export async function pilotPlanReadiness(options){refuseDiagnosticSelector(options);return observeReadiness(options,false,false,false,null,true);}
 export async function readiness(options) { refuseDiagnosticSelector(options); return observeReadiness(options, false); }
 // In-process protected initial-pause runner only; separate strict workflow context.
 export async function initialPauseReadiness(options) { refuseDiagnosticSelector(options); return observeReadiness(options, true); }
