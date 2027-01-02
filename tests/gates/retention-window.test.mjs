@@ -69,6 +69,32 @@ test('paused maintenance -> explicit quiescence review -> 100-hour operations ->
   const privateStop = await json(join(f.privateDir, 'stop/result.json'));
   assert.ok(privateStop.completedAt > privateStop.until); assert.equal(privateStop.measurementGate, 'not_evaluated');
 });
+test('external sink drift blocks new admission but cannot prevent owned expired maintenance finish or stop', async t => {
+  const before = await setup(t); before.remote.settings.logpush = true;
+  await assert.rejects(startRetentionMaintenance(before.maintenanceOptions), { code: 'staging_external_log_sink_unverified' });
+  assert.deepEqual(before.remote.cron, []); paused(before);
+  const f = await setup(t); await startRetentionMaintenance(f.maintenanceOptions); terminalize(f);
+  f.remote.settings.logpush = true;
+  const complete = await finishRetentionMaintenance(finishOptions(f));
+  assert.equal(complete.state, 'finished'); assert.equal(complete.measurementGate, 'not_evaluated');
+  assert.equal(complete.ownerReviewRequired, true); assert.deepEqual(f.remote.cron, []); paused(f);
+  await f.refreshHeadroom();
+  await assert.rejects(startRetentionOperations(operationsOptions(f)), { code: 'staging_external_log_sink_unverified' });
+  assert.deepEqual(f.remote.cron, []); paused(f);
+  // An already owned operations window can be stopped after drift without
+  // adopting/modifying the foreign sink or accepting any new workload.
+  delete f.remote.settings.logpush; await startRetentionOperations(operationsOptions(f));
+  f.remote.settings.logpush = true;const expectedVersion=f.remote.version;
+  const stopped = await stopRetentionWindow(stopOptions(f));
+  assert.equal(stopped.state,'stopped');assert.equal(stopped.measurementGate,'not_evaluated');
+  assert.equal(stopped.ownerReviewRequired,true);assert.deepEqual(f.remote.cron,[]);paused(f);
+  assert.equal(f.remote.settings.logpush,true);assert.equal(f.remote.version,expectedVersion);assert.equal(held(f),125000);
+  const expired = await setup(t);await startRetentionMaintenance(expired.maintenanceOptions);terminalize(expired);
+  expired.remote.now=expired.maintenanceOptions.until+1;expired.remote.settings.logpush=true;
+  assert.equal((await finishRetentionMaintenance(finishOptions(expired))).state,'finished');
+  assert.deepEqual(expired.remote.cron,[]);paused(expired);
+  assert.equal((await stopRetentionWindow(stopOptions(expired,expired.finishedFile))).measurementGate,'not_evaluated');
+});
 test('operations requires fresh explicit quiescence/headroom review and the actual finished maintenance receipt', async t => {
   const f = await finished(t), writes = f.remote.cronWrites;
   for (const extra of [{ quiescenceVerified: false }, { headroomReviewed: false }, { finishedFile: f.maintenanceFile }]) {

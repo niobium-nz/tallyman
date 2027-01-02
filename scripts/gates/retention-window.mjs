@@ -91,8 +91,10 @@ function profileGuard(profile, prepared) {
     AND subject_id=? AND created_at=? AND details_json=?) THEN 1 ELSE json_extract('retention_profile_changed','$') END AS profileVerified`,
   params: [profile.journalId, prepared.approvalId, profile.completedAt, JSON.stringify(record)] };
 }
-async function inspect(c, profile, expectedCron, { expired = false, stopping = false } = {}) {
-  const deployed = await inspectDeployment(c.api, c.accountId, c.state, c.peer, { requireNoExternalStagingLogSinks: true, after: false, clientId: c.clientId, ownerEmail: c.ownerEmail, nowMs: c.now() * 1000 });
+async function inspect(c, profile, expectedCron, { expired = false, stopping = false, cleanup = false } = {}) {
+  // An admission policy drift must not prevent exact owned containment.
+  // Cleanup receipts remain not_evaluated and never establish a Free pass.
+  const deployed = await inspectDeployment(c.api, c.accountId, c.state, c.peer, { requireNoExternalStagingLogSinks: cleanup !== true, after: false, clientId: c.clientId, ownerEmail: c.ownerEmail, nowMs: c.now() * 1000 });
   const { bindings } = await c.operator.bindings(), text = name => bindings.find(b => b.name === name && b.type === 'plain_text')?.text;
   check(deployed.hardOff && text('SCANS_ENABLED') === 'false' && text('PROVIDER_MODE') === 'fixture' && text('LOCAL_IDENTITY') === 'false' &&
     text('APPLICATION_VERSION') === c.prepared.request.release.commit && !bindings.some(b => b.name.toUpperCase().startsWith('DATAFORSEO')) &&
@@ -241,7 +243,7 @@ export async function finishRetentionMaintenance(options) {
   const maintenance = await readRun(options.maintenanceFile, clock(), ['started'], 'maintenance');
   const c = await context(options, maintenance.prepared, { artifact: false }), output = await outputDirectory(options.outputDir);
   await requireRecord(c, maintenance); await requireUnused(c, 'maintenance', 'finish_intent');
-  const before = await inspect(c, maintenance.profile, CRON.maintenance, { expired: true });
+  const before = await inspect(c, maintenance.profile, CRON.maintenance, { expired: true, cleanup: true });
   check(same(proof(before.source), maintenance.source), 'retention_window_source_changed');
   const terminal = await inspectRetentionJobs({ operator: c.operator, prepared: c.prepared, batch: c.batch, phase: 'terminal', now: c.now() });
   const intent = runRecord(c, 'maintenance', 'finish_intent', maintenance.profile, before, { parent: maintenance,
@@ -250,10 +252,10 @@ export async function finishRetentionMaintenance(options) {
   let removalAttempted = false;
   try {
     await appendJournal(c, intent, before, { jobs: terminal, prior: maintenance, review: false });
-    sameSnapshot(before, await inspect(c, maintenance.profile, CRON.maintenance, { expired: true }));
+    sameSnapshot(before, await inspect(c, maintenance.profile, CRON.maintenance, { expired: true, cleanup: true }));
     removalAttempted = true;
     await c.api.write('PUT', `${c.operator.worker}/schedules`, []);
-    const after = await inspect(c, maintenance.profile, null, { expired: true }); sameSnapshot(before, after);
+    const after = await inspect(c, maintenance.profile, null, { expired: true, cleanup: true }); sameSnapshot(before, after);
     const result = { ...intent, state: 'finished', journalId: journalId(c.prepared, 'maintenance', 'finished'), completedAt: c.now(),
       executionVersion: after.version, scansPaused: true, workerHardOff: true, queuePaused: true };
     await appendJournal(c, result, after, { jobs: terminal, prior: intent, review: false });
@@ -321,7 +323,7 @@ async function inspectStopOwnership(c, run) {
       if (records.length) profile = { ...JSON.parse(records[0].details_json), bindingsAfter: (await c.operator.bindings()).bindings };
     }
     check(schedules.length === 0 || (profile && prior), 'retention_window_cron_ownership_unconfirmed');
-    const before = await inspect(c, profile, schedules.length ? CRON[run.phase] : null, { expired: true, stopping: profile === null });
+    const before = await inspect(c, profile, schedules.length ? CRON[run.phase] : null, { expired: true, stopping: profile === null, cleanup: true });
     check(same(proof(before.source), run.source), 'retention_window_source_changed');
     const guard = preparedGuard(c); await c.operator.query(guard.sql, guard.params);
     if (prior) await requireRecord(c, prior);
@@ -347,7 +349,7 @@ export async function stopRetentionWindow(options) {
   } catch { incomplete = true; }
   if (incomplete) gateError('retention_window_stop_incomplete_review_private_intent');
   const { profile, prior } = owned;
-  const after = await inspect(c, profile, null, { expired: true, stopping: true });
+  const after = await inspect(c, profile, null, { expired: true, stopping: true, cleanup: true });
   check(same(proof(after.source), run.source), 'retention_window_source_changed');
   const result = { ...intent, profile, state: 'stopped', journalId: journalId(c.prepared, run.phase, 'stopped'), completedAt: c.now(),
     executionVersion: after.version, scansPaused: true, workerHardOff: true, queuePaused: true, quiescenceVerified: false, ownerReviewRequired: true };

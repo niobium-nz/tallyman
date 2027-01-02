@@ -32,6 +32,15 @@ test('begin pauses D1, removes only dispatcher and pauses Queue without changing
   }
   assert.equal((await lstat(f.outputDir)).mode & 0o777, 0o700);
 });
+test('sink drift cannot prevent exact owned Queue pause and Cron removal; no acceptance promotion or setting mutation', async t => {
+  const f=await setupQueueCaptureClose(t),before=immutable(f),version=f.remote.version;
+  f.remote.settings.logpush=true;const settings=structuredClone(f.remote.settings);
+  const result=await beginQueueCaptureClose(f.options);
+  assert.equal(result.state,'paused');assert.equal(result.quiescenceVerified,false);assert.equal(Object.hasOwn(result,'gateAdmission'),false);
+  assert.deepEqual(f.remote.closeWrites,['database','cron','queue','paused']);assert.deepEqual(f.remote.cron,[]);
+  assert.equal(f.remote.queue.settings.delivery_paused,true);assert.equal(f.db.prepare('SELECT scans_paused FROM operational_control').get().scans_paused,1);
+  assert.equal(f.remote.version,version);assert.deepEqual(f.remote.settings,settings);assert.equal(immutable(f),before);
+});
 test('fresh owner quiescence closes an exact fixed capture window and passes full private facts consistency', async t => {
   const f = await setupClosedQueueCapture(t), closed = f.closed;
   assert.deepEqual(closed, await f.read('result.json', true));

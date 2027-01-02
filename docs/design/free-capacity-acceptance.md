@@ -243,7 +243,12 @@ establish actual or future-day capacity. Existing subscription inspection
 continues to refuse paid/unverified Free plans, independent of review
 quality. Existing staging phase deployment inspections now also apply the
 already implemented no-external-log-sink predicate to their same settings
-readback, without a new request or changing production. The additional final plan/deferral proofs and zero quota-limit
+readback for admission and qualified evidence. Exact owned pause, Cron
+removal and expired cleanup paths preserve their original containment
+ownership checks without requiring a clean sink policy; their receipts
+remain not evaluated and cannot establish the final Free-plan control.
+Subsequent start and evidence inspection remain strict. No new request or
+production change. The additional final plan/deferral proofs and zero quota-limit
 failures in the successful representative run remain actual evidence
 requirements. Fictional SQLite/adapter tests exercise ordinary bounded
 publication reservation, throttled send and D1 persistence failure before

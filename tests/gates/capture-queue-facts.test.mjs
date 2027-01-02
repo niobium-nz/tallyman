@@ -10,6 +10,12 @@ function options(f) {
   return { ...f.options, runFile: f.runFile, closedFile: f.closedFile,
     outputDir: join(f.privateDir, 'captured-facts') };
 }
+test('qualified read-only Queue evidence refuses external log sink drift after safe closure',async t=>{
+  const f=await setupClosedQueueCapture(t),writes=[...f.remote.closeWrites];
+  f.remote.settings.logpush=true;
+  await assert.rejects(captureQueueLossFacts(options(f)),{code:'staging_external_log_sink_unverified'});
+  assert.deepEqual(f.remote.closeWrites,writes);assert.deepEqual(f.remote.cron,[]);assert.equal(f.remote.queue.settings.delivery_paused,true);
+});
 test('read-only capture preserves actual begin ownership and exact closure journals in private facts', async t => {
   const f = await setupClosedQueueCapture(t), writes = [...f.remote.closeWrites];
   const requested = options(f), facts = await captureQueueLossFacts(requested);

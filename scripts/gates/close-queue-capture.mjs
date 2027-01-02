@@ -64,7 +64,10 @@ async function contextFrom(value, options) {
   return { prepared, claims, activation, resume, source: value.source, api, accountId, state, peer, ownerEmail, clientId, operator, now };
 }
 async function workerReadback(c, crons) {
-  const result = await inspectRepairWorker(c, { crons });
+  // This is owned pause/closure, not new workload admission. Sink drift
+  // cannot justify leaving the dispatcher or Queue running. Final evidence
+  // capture uses the strict default inspection independently.
+  const result = await inspectRepairWorker(c, { crons, containmentOnly: true });
   return { observedAt: c.now(), latestVersion: result.version,
     deployments: [{ version_id: result.version, percentage: 100 }], settingsBindings: result.settingsBindings, versionBindings: result.bindings };
 }
