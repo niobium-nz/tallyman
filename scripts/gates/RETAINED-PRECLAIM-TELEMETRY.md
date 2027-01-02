@@ -804,7 +804,8 @@ codes. No caller-supplied manifest document, alternate path, Git
 revision, selector, command, credential or default root is accepted.
 The only local reads are the same existing fixed original source
 `infra/environments/staging.json` and `production.json` files: explicit
-absolute resolved non-symlink root, HEAD exactly the custody source
+root resolved exactly as before (relative or absolute input accepted,
+resolved path must equal realpath), HEAD exactly the custody source
 commit, regular nonsymlink files with the existing 64 KiB bound and
 exact realpath, exact bytes equal to the original commit's Git blobs.
 Keep the existing isolated child Git environment, no protocol/lazy
@@ -847,3 +848,18 @@ wrong source HEAD and target identity drift, preserving existing
 partial reader's categorical refusals. Reuse existing fixture source
 root and exact local Git reads only, no actual account, live source,
 new access, native operation, release or gate qualification.
+
+The shared source check now lives in
+[`original-d1-identity-projection.mjs`](original-d1-identity-projection.mjs),
+with the same fixed reads and Git invocation bounds, exact source and
+mutual manifest checks, explicit retained-custody brand and frozen
+narrow identity coordinates. The existing partial reader consumes
+only those coordinates; no new consumer or actual read path is activated.
+Explicit existing refusal categories are preserved; formerly raw local
+filesystem exceptions now use the existing categorical source-unverified
+error rather than expose local paths. Fictional source tests cover
+relative/absolute resolved roots, immutable exact output, forged
+custody/extra selector, wrong HEAD, missing/altered/oversized/symlink
+manifest and mismatched canonical target; existing partial output
+and held candidate tests remain in force. This is a local source
+verification primitive, not actual native evidence or admission.

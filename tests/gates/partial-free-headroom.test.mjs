@@ -1,10 +1,13 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {writeFile,readFile} from 'node:fs/promises';
-import {join} from 'node:path';
+import {writeFile,readFile,unlink,rename,symlink} from 'node:fs/promises';
+import {join,dirname,relative} from 'node:path';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
 import {QUOTAS} from '../../scripts/gates/contract.mjs';
 import {derivePartialFreeHeadroom} from '../../scripts/gates/partial-free-headroom.mjs';
+import {readOriginalD1IdentityProjection} from '../../scripts/gates/original-d1-identity-projection.mjs';
 import {retainedFixture,target} from './fictional-retained-custody.mjs';
 const now=1800000000000,pretty=v=>Buffer.from(JSON.stringify(v,null,2)+'\n'),hash=b=>createHash('sha256').update(b).digest('hex');
 function envelope(result){return {success:true,errors:[],messages:[],result,result_info:{count:result.length,page:1,total_count:result.length,total_pages:1,per_page:50}};}
@@ -73,4 +76,38 @@ test('zero reference or observation/forecast clocks cannot qualify even within a
  f.observation.d1.observedAt=1;await assert.rejects(f.derive({now:1}));
  f.observation.access.observedAt=1;assert.equal((await f.derive({now:1})).quotas.filter(q=>q.status==='candidate').length,4);
  f.forecast.observedAt=0;await assert.rejects(f.derive({now:1}));
+});
+
+test('shared source identity projection reads exact original fictional manifests, only narrow immutable coordinates',async t=>{
+ const f=await fixture(t),sourceRoot=f.f.s.sourceRoot,args={custody:f.custody,sourceRoot};
+ const expected={disposition:'original_d1_identity_projection_only',targetDigest:f.custody.targetDigest,sourceCommit:f.custody.source.commit,
+  stagingDatabase:{id:target.databaseId,name:'tallyman-staging'},peerDatabase:{id:'33333333-3333-3333-3333-333333333333',name:'tallyman-production'}};
+ const result=await readOriginalD1IdentityProjection(args);
+ assert.deepEqual(result,expected);assert.equal(Object.isFrozen(result),true);
+ for(const k of ['stagingDatabase','peerDatabase']){assert.equal(Object.isFrozen(result[k]),true);assert.throws(()=>{result[k].id='foreign';});}
+ assert.equal(Object.hasOwn(result,'sourceRoot'),false);assert.equal(Object.hasOwn(result,'manifest'),false);
+ assert.deepEqual(await readOriginalD1IdentityProjection({...args,sourceRoot:relative(process.cwd(),sourceRoot)}),expected);
+ assert.deepEqual(await readOriginalD1IdentityProjection(args),expected);
+ await assert.rejects(readOriginalD1IdentityProjection({...args,custody:{...f.custody}}),{code:'partial_headroom_custody_required'});
+ await assert.rejects(readOriginalD1IdentityProjection({...args,manifest:expected}),{code:'partial_headroom_unverified'});
+ await assert.rejects(readOriginalD1IdentityProjection({...args,sourceRoot:undefined}),{code:'partial_headroom_unverified'});
+ const link=join(dirname(sourceRoot),'linked-source');await symlink(sourceRoot,link);
+ await assert.rejects(readOriginalD1IdentityProjection({...args,sourceRoot:link}),{code:'partial_headroom_unverified'});
+ await assert.rejects(readOriginalD1IdentityProjection({...args,sourceRoot:sourceRoot+'/missing'}),{code:'partial_headroom_source_unverified'});
+ assert.equal((await f.derive()).knownQuotaCount,0);
+});
+test('original identity extraction preserves source mismatch refusals for altered, missing, symlink, oversized or wrong HEAD',async t=>{
+ const f=await fixture(t),sourceRoot=f.f.s.sourceRoot,args={custody:f.custody,sourceRoot};
+ const file=join(sourceRoot,'infra/environments/production.json'),raw=await readFile(file),backup=file+'.fixture-backup';
+ const refused=()=>assert.rejects(readOriginalD1IdentityProjection(args),{code:'partial_headroom_source_unverified'});
+ for(const bytes of [Buffer.concat([raw,Buffer.from(' ')]),Buffer.from('null'),Buffer.alloc(65537)]){
+  try{await writeFile(file,bytes);await refused();}finally{await writeFile(file,raw);}
+ }
+ await rename(file,backup);
+ try{await refused();await symlink(backup,file);await refused();await unlink(file);}finally{await rename(backup,file);}
+ const exec=promisify(execFile);
+ await exec('git',['-C',sourceRoot,'-c','user.name=Fictional','-c','user.email=fictional@example.invalid','commit','--allow-empty','-qm','foreign fictional HEAD']);
+ await refused();await assert.rejects(f.derive(),{code:'partial_headroom_source_unverified'});
+ const foreign=await retainedFixture(t,'1',false),custody=await foreign.verify();
+ await assert.rejects(readOriginalD1IdentityProjection({custody,sourceRoot:foreign.s.sourceRoot}),{code:'partial_headroom_source_unverified'});
 });
