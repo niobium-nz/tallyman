@@ -99,6 +99,8 @@ Ten businesses can exceed the daily D1 write allowance even though normal Queue 
 
 ## Release gates and stop thresholds
 
+**Accepted capacity-criterion update (2 January 2027 NZDT):** use the [risk-managed Free-tier review](free-capacity-acceptance.md) for [#11](https://github.com/niobium-nz/tallyman/issues/11) rather than require complete measured daily account usage. Verify intended actual Free plans, keep existing limits and conservative forecasts, use latest available UTC-day usage with explicit partial/unknown quality, refuse known pressure, and prove representative deployed load and bounded quota/rate-limit deferral. Incomplete telemetry alone does not fail the capacity criterion and does not establish guaranteed shared-account headroom. All CPU, recovery, auth, paid-intent and downstream gates remain.
+
 These approved operating thresholds sit below platform limits and must be reduced if the account's other applications consume the margin:
 
 | Signal | Action |
