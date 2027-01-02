@@ -977,3 +977,18 @@ or capture call, no raw identities outside existing binding or retained
 role/actual proof/authority asserted. Preserve existing operational and
 partial-reader regressions. Review this exact design before code; no
 actual bytes or measurement are represented by these fictional tests.
+
+The supplied implementation is
+[`preclaim-d1-daily-report-candidate.mjs`](preclaim-d1-daily-report-candidate.mjs).
+Both bounded independent byte roles are snapshotted; canonical exact
+JSON, closed documented native success shape and supplied UTC seconds
+and reference consistency are checked before the existing no-fetch
+source verifier and pure partial projection. Output binds the exact
+request/report digests, genuine matching coordinator/custody and four
+fixed partial values, with at least one independently reported value
+present, no raw response or additional identifiers and no complete
+proof-slot linkage. Fictional regression covers rehashed contradictory
+metadata, casefolded identity/duplicate, window/ref substitution,
+absent owned and explicit zero/overflow behavior, raw ambiguity and
+caller byte mutation without further adapter calls. No actual wire
+provenance, coverage, finality, quota or effect is established.

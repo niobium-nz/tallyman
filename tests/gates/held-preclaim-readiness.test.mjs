@@ -972,3 +972,106 @@ test('three D1 inventory quota candidate receipt digests link exact independent 
  try{await writeFile(original,Buffer.concat([raw,Buffer.from(' ')]));await refused(params);}finally{await writeFile(original,raw);}
  assert.deepEqual([x.f.calls.length,x.nativeCalls.length,state.queries.length,state.waits.length],calls);
 });
+
+test('supplied daily D1 report independently repins and rederives four partial values without qualifying quota or origin',async t=>{
+ const {coordinateUnclaimedBackgroundCandidate,readUnclaimedBackgroundControlReceiptCandidates,coordinateHeldBackgroundCandidate}=await import('../../scripts/gates/held-background-coordinator.mjs');
+ const {verifyPreclaimD1DailyReportCandidate:verify}=await import('../../scripts/gates/preclaim-d1-daily-report-candidate.mjs');
+ const {readFile,writeFile}=await import('node:fs/promises');
+ const {x,args,state,start}=await unclaimedBackgroundFixture(t,true),p=await coordinateUnclaimedBackgroundCandidate(args),c=readUnclaimedBackgroundControlReceiptCandidates(p);
+ const calls=[x.f.calls.length,x.nativeCalls.length,state.queries.length,state.waits.length],binding=JSON.parse(c.beforeBytes).binding;
+ const pretty=v=>Buffer.from(JSON.stringify(v,null,2)+'\n'),hash=b=>createHash('sha256').update(b).digest('hex');
+ const referenceMs=c.capturedAt+1000,requestedAt=Math.floor((c.capturedAt-4000)/1000),observedAt=requestedAt+2;
+ const day=Math.floor(requestedAt/86400)*86400,since=new Date(day*1000).toISOString(),until=new Date(requestedAt*1000).toISOString();
+ const path='/accounts/'+target.accountId+'/d1/insights/databases';
+ const row=(database_id,database_name,rows_read,rows_written,queries=1)=>({database_id,database_name,queries,rows_read,rows_written});
+ const foreignId='abcdef12-3456-4567-89ab-abcdef123456',peerId='33333333-3333-3333-3333-333333333333';
+ const response={success:true,errors:[],messages:[],result:[row(target.databaseId,'tallyman-staging',100,7),
+  row(foreignId,'fictional-private-deleted-db',20,9),row(peerId,'tallyman-production',3,1)],
+  result_info:{count:3,order_by:'rows_read',query_window:{from:since,to:until}}};
+ const request={schemaVersion:1,role:'preclaim_d1_daily_report_request',binding,method:'GET',path,
+  query:{since,until,order_by:'rows_read',limit:100},requestedAt,observedAt,responseStatus:200,reportSha256:''};
+ const wrap=v=>{const bytes=Buffer.isBuffer(v)?v:pretty(v);return {bytes,sha256:hash(bytes)};};
+ const params=(r=request,n=response,{link=true}={})=>{
+  const reportResponse=wrap(n),requestReceipt=wrap(Buffer.isBuffer(r)?r:{...r,reportSha256:link?reportResponse.sha256:r.reportSha256});
+  return {coordinator:p,custody:args.custody,sourceRoot:x.f.sourceRoot,referenceMs,requestReceipt,reportResponse};
+ };
+ const input=params(),values={d1RowsRead:100,d1RowsWritten:7,accountD1RowsRead:123,accountD1RowsWritten:17};
+ const expected=pretty({schemaVersion:1,role:'preclaim_d1_daily_partial_report',binding,beforeReceiptDigest:c.beforeDigest,afterReceiptDigest:c.afterDigest,
+  requestReceiptSha256:input.requestReceipt.sha256,reportResponseSha256:input.reportResponse.sha256,requestedAt,windowStart:day,windowEnd:requestedAt,observedAt,values});
+ const result=await verify(input);
+ assert.equal(result.disposition,'d1_daily_partial_report_candidate_only');assert.deepEqual(result.dailyReportReceiptBytes,expected);
+ assert.equal(result.dailyReportReceiptDigest,hash(expected));assert.deepEqual(result.values,values);assert.equal(result.knownQuotaCount,0);
+ for(const k of ['ownerReviewVerified','headroomQualified','quiescenceVerified','activationReady','effectAuthority'])assert.equal(result[k],false);
+ for(const k of ['actualRoleAssociation','actualRequestOrigin','actualNativeOrigin','actualCoverage','actualMeasurement','currentness'])assert.equal(result[k],'not_evaluated');
+ for(const s of [foreignId,'fictional-private-deleted-db',peerId,'tallyman-production',path,'proofSha256'])assert.ok(!result.dailyReportReceiptBytes.toString().includes(s));
+ assert.equal(Object.hasOwn(result,'proofSha256'),false);assert.equal(Object.hasOwn(result,'quotas'),false);
+ result.dailyReportReceiptBytes[0]^=1;result.values.d1RowsRead=999;assert.deepEqual((await verify(input)).dailyReportReceiptBytes,expected);
+ const mutable=params(),pending=verify(mutable);mutable.requestReceipt.bytes[0]^=1;mutable.reportResponse.bytes[0]^=1;
+ mutable.requestReceipt.sha256='a'.repeat(64);mutable.reportResponse.sha256='b'.repeat(64);assert.deepEqual((await pending).dailyReportReceiptBytes,expected);
+ // Exact documented UTC spellings, no normalized query or rollover aliases.
+ for(const fraction of ['Z','.0Z','.00Z']){
+  const n=structuredClone(response);n.result_info.query_window.from=since.replace('.000Z',fraction);n.result_info.query_window.to=until.replace('.000Z',fraction);
+  assert.deepEqual((await verify(params(request,n))).values,values);
+ }
+ const missing=structuredClone(response);missing.result.shift();missing.result_info.count=2;missing.result[0].database_name=null;
+ assert.deepEqual((await verify(params(request,missing))).values,{d1RowsRead:null,d1RowsWritten:null,accountD1RowsRead:23,accountD1RowsWritten:10});
+ const zero=structuredClone(response);zero.result=zero.result.map(r=>({...r,rows_read:0,rows_written:0,queries:0}));
+ assert.deepEqual((await verify(params(request,zero))).values,{d1RowsRead:0,d1RowsWritten:0,accountD1RowsRead:0,accountD1RowsWritten:0});
+ const big=structuredClone(response);big.result[0].rows_read=Number.MAX_SAFE_INTEGER;big.result[0].rows_written=Number.MAX_SAFE_INTEGER;
+ assert.deepEqual((await verify(params(request,big))).values,{d1RowsRead:Number.MAX_SAFE_INTEGER,d1RowsWritten:Number.MAX_SAFE_INTEGER,
+  accountD1RowsRead:null,accountD1RowsWritten:null});
+ const independent=structuredClone(big);independent.result[0].rows_written=7;
+ assert.deepEqual((await verify(params(request,independent))).values,{d1RowsRead:Number.MAX_SAFE_INTEGER,d1RowsWritten:7,accountD1RowsRead:null,accountD1RowsWritten:17});
+ const refused=v=>assert.rejects(()=>verify(v),{code:'preclaim_d1_daily_report_candidate_unverified'});
+ // All semantic controls include recomputation of both independent hashes
+ // and the request/report cross-link; they cannot fail only on stale pins.
+ for(const mutate of [
+  r=>r.schemaVersion=2,r=>r.role='forecast',r=>r.binding.targetDigest='a'.repeat(64),r=>r.binding.target.accountId='9'.repeat(32),
+  r=>r.binding.source.commit='a'.repeat(40),r=>r.binding.source.versionId='foreign',r=>r.method='POST',r=>r.path+='/extra',
+  r=>r.path=r.path.replace(target.accountId,'9'.repeat(32)),r=>r.query.database_name='tallyman-staging',r=>r.query.exact=true,
+  r=>r.query.limit=1000,r=>r.query.order_by='rows_written',r=>r.query.since=r.query.since.replace('.000Z','Z'),r=>r.query.until=r.query.until.replace('.000Z','Z'),
+  r=>r.query.until=new Date((requestedAt+1)*1000).toISOString(),r=>r.responseStatus=201,r=>r.requestedAt=0,r=>r.requestedAt++,
+  r=>r.observedAt=requestedAt-1,r=>r.observedAt=Math.floor(referenceMs/1000)+1,r=>r.observedAt=day+86400,
+  r=>r.requestedAt=Number.MAX_SAFE_INTEGER,r=>r.observedAt=Number.MAX_SAFE_INTEGER,r=>r.requestedAt=day,r=>r.extra=true,
+ ]){const r=structuredClone(request);mutate(r);await refused(params(r));}
+ const stale=structuredClone(request);stale.requestedAt=requestedAt-3601;stale.observedAt=stale.requestedAt+1;
+ stale.query.until=new Date(stale.requestedAt*1000).toISOString();
+ const staleReport=structuredClone(response);staleReport.result_info.query_window.to=stale.query.until;
+ await refused(params(stale,staleReport));
+ const previous=structuredClone(request);previous.requestedAt=day-1;previous.observedAt=day-1;
+ previous.query.since=new Date((day-86400)*1000).toISOString();previous.query.until=new Date(previous.requestedAt*1000).toISOString();
+ const previousReport=structuredClone(response);previousReport.result_info.query_window={from:previous.query.since,to:previous.query.until};
+ await refused(params(previous,previousReport));
+ for(const mutate of [
+  n=>n.success=false,n=>n.errors=[{}],n=>n.messages=[{}],n=>n.error=null,n=>n.truncated=false,n=>n.result_info.cursor='other',
+  n=>n.result_info.has_more=true,n=>n.result_info.error=null,n=>n.result_info.order_by='rows_written',n=>n.result_info.count=2,
+  n=>n.result_info.query_window.extra=true,n=>n.result_info.query_window.from='2026-02-30T00:00:00Z',
+  n=>n.result_info.query_window.to=until.replace('Z','+00:00'),n=>n.result_info.query_window.to=new Date((requestedAt+1)*1000).toISOString(),
+  n=>n.result=[],n=>n.result=Array.from({length:100},(_,i)=>row(String(i).padStart(8,'0')+'-3333-3333-3333-333333333333',null,0,0)),
+  n=>delete n.result[0].queries,n=>n.result[0].success=false,n=>n.result[1].error=null,n=>n.result[2].errors=[],
+  n=>n.result[1].sampleInterval=2,n=>n.result[1].rows_read=-1,n=>n.result[1].rows_written=Number.MAX_SAFE_INTEGER+1,
+  n=>n.result[1].queries=1.5,n=>n.result[0].database_name='foreign',n=>n.result[2].database_name='foreign',
+  n=>n.result[1].database_id='bad',n=>n.result[2].database_id=foreignId.toUpperCase(),n=>n.result.reverse(),n=>n.result[1].database_name='',
+ ]){const n=structuredClone(response);mutate(n);await refused(params(request,n));}
+ const allUnknown=structuredClone(big);allUnknown.result.shift();allUnknown.result[0].rows_read=Number.MAX_SAFE_INTEGER;
+ allUnknown.result[0].rows_written=Number.MAX_SAFE_INTEGER;allUnknown.result_info.count=2;await refused(params(request,allUnknown));
+ const alias=structuredClone(response);alias.result[1].database_id=foreignId.toUpperCase();assert.deepEqual((await verify(params(request,alias))).values,values);
+ // Canonical byte representation is distinct from original HTTP wire; no
+ // duplicate/shadowed keys, alternate number spellings or malformed UTF-8.
+ for(const raw of [Buffer.from(input.reportResponse.bytes.toString().replace('"success": true','"success": false, "success": true')),
+  Buffer.from(input.reportResponse.bytes.toString().replace('"rows_written": 7','"rows_written": 7.0')),
+  Buffer.from(input.reportResponse.bytes.toString().replace('"queries": 1','"queries": 1, "queries": 1')),
+  Buffer.concat([input.reportResponse.bytes,Buffer.from(' ')]),Buffer.from([0xff]),Buffer.alloc(1048577)])await refused(params(request,raw));
+ const rawRequest=Buffer.from(input.requestReceipt.bytes.toString().replace('"responseStatus": 200','"responseStatus": 200, "responseStatus": 200'));
+ await refused(params(rawRequest));await refused(params(Buffer.alloc(65537)));
+ await refused(params({...request,reportSha256:'a'.repeat(64)},response,{link:false}));
+ for(const bad of [{...input,requestReceipt:input.reportResponse},{...input,requestReceipt:{...input.requestReceipt,sha256:'a'.repeat(64)}},
+  {...input,reportResponse:{...input.reportResponse,sha256:'b'.repeat(64)}},{...input,requestReceipt:{...input.requestReceipt,extra:true}},
+  {...input,referenceMs:c.capturedAt-1},{...input,referenceMs:start+3600001},{...input,referenceMs:Number.MAX_SAFE_INTEGER},
+  {...input,coordinator:{...p}},{...input,custody:{...args.custody}},{...input,sourceRoot:x.f.sourceRoot+'/absent'},{...input,proofSha256:'a'.repeat(64)}])await refused(bad);
+ const held=await coordinatorFixture(t),hp=await coordinateHeldBackgroundCandidate(held.args);await refused({...input,coordinator:hp});
+ const other=await unclaimedBackgroundFixture(t,false);await refused({...input,custody:other.args.custody});
+ const original=join(x.f.sourceRoot,'infra/environments/production.json'),raw=await readFile(original);
+ try{await writeFile(original,Buffer.concat([raw,Buffer.from(' ')]));await refused(input);}finally{await writeFile(original,raw);}
+ assert.deepEqual([x.f.calls.length,x.nativeCalls.length,state.queries.length,state.waits.length],calls);
+});
