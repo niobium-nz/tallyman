@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { emptyManifest } from '../../scripts/infra/reconcile.mjs';
 import { expectedSchema } from '../../scripts/gates/restore-artifact.mjs';
-import { readiness,initialPauseReadiness,custodyReadiness,archiveQualificationReadiness,diagnosticReadiness,main } from '../../scripts/gates/readiness.mjs';
+import { readiness,initialPauseReadiness,custodyReadiness,archiveQualificationReadiness,diagnosticReadiness,pilotPlanReadiness,main } from '../../scripts/gates/readiness.mjs';
 import { fileURLToPath } from 'node:url';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -658,4 +658,63 @@ test('diagnostic native metadata is bounded and callback errors remain categoric
    await assert.rejects(runStatusDiagnostic(['diagnostic'],opts.env,{...opts,ghFetch}),e=>e.message==='status_diagnostic_native_unverified');
    assert.ok(f.calls.every(c=>c[0]==='GITHUB'));
  }
+});
+
+// Fixed pilot planning native lifecycle; only invented remote adapters.
+async function pilotFixture(){
+ const {f,opts}=await diagnosticFixture();
+ const path='.github/workflows/staging-pilot-capacity.yml';
+ f.gh.diagnosticWorkflow={...f.gh.diagnosticWorkflow,path,name:'Protected staging pilot capacity preparation'};
+ f.gh.diagnosticRun.path=path;
+ f.gh.diagnosticJobs.jobs[0].name='pilot-capacity';
+ f.gh.diagnosticJobs.jobs[0].steps=[{name:'Read and retain current pilot capacity plan',status:'in_progress',conclusion:null}];
+ const originalGh=f.ghFetch,originalRequest=f.api.request.bind(f.api);
+ const ledger={development_cap:1000000,development_reserved:0,monthly_cap:null,monthly_reserved:0,paid_attempts_today:0};
+ let reads=0;
+ const api={...f.api,async request(method,url,body,query){
+   if(method==='POST'&&body?.sql?.includes('AS development_reserved')){
+    f.calls.push(['POST',url,body.sql]);assert.match(body.sql,/^SELECT/);assert.doesNotMatch(body.sql,/\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE)\b/i);
+    assert.equal(body.params.length,7);reads++;return {success:true,result:[{success:true,results:[structuredClone(ledger)]}]};
+   }
+   const result=await originalRequest(method,url,body,query);
+   return method==='GET'&&url.endsWith('/d1/database')?{success:true,...result}:result;
+ }};
+ const ghFetch=(url,options)=>originalGh(url.replace('actions/workflows/staging-pilot-capacity.yml','actions/workflows/staging-status-diagnostic.yml'),options);
+ const pilotEnv={...opts.env,GITHUB_WORKFLOW_REF:'niobium-nz/tallyman/.github/workflows/staging-pilot-capacity.yml@refs/heads/main',GITHUB_JOB:'pilot-capacity'};
+ const args={env:pilotEnv,api,ghFetch,statusFetch:f.statusFetch,analyticsFetch:async()=>new Response('invented permission unavailable',{status:403}),
+  now:()=>NOW,load:opts.load};
+ return {f,ledger,args,reads:()=>reads,run:extra=>pilotPlanReadiness({...args,...extra})};
+}
+test('pilot actual preparation reads exact native scope, explicit unclaimed/paused controls and current aggregate ledger; no effect',async()=>{
+ const p=await pilotFixture(),r=await p.run();
+ assert.equal(r.source.commit,COMMIT);assert.equal(r.source.runId,RID);assert.equal(r.observation.environment,'staging');
+ assert.deepEqual(r.databaseCount,{used:2,observedAt:NOW*1000});assert.equal(p.reads(),2);assert.deepEqual(r.ledger,p.ledger);
+ assert.equal(r.planClock.day,START);assert.equal(r.planClock.plannedAt,NOW+900);
+ assert.equal(p.f.calls.filter(c=>c[0]==='STATUS').length,1);
+});
+test('pilot refuses wrong native step, actual held state, unpaused Queue and ledger drift; no alternative route',async()=>{
+ for(const change of [p=>p.f.gh.diagnosticJobs.jobs[0].steps[0].name='wrong',p=>p.args.env.TALLYMAN_STAGING_GATE_HOLD='held-v1',p=>p.f.queue.settings.delivery_paused=false]){
+  const p=await pilotFixture();change(p);await assert.rejects(p.run());assert.equal(p.reads(),0);
+ }
+ const p=await pilotFixture(),original=p.args.api.request;
+ await assert.rejects(p.run({api:{...p.args.api,async request(...args){const r=await original(...args);if(p.reads()===1)p.ledger.monthly_reserved=1;return r;}}}),/final_readback/);
+});
+
+// Reuse actual fixed SELECT against an actual disposable migrated SQLite DB, not assumed aggregate counters.
+test('pilot fixed aggregate ledger includes all development/month recovery offsets and distinct current UTC paid intents',async()=>{
+ const {DatabaseSync}=await import('node:sqlite');const {readFile:read}=await import('node:fs/promises');
+ const db=new DatabaseSync(':memory:');
+ try{
+  for(const m of migrations)db.exec(await read(join(ROOT,'migrations',m),'utf8'));
+  db.exec("INSERT INTO monthly_budgets VALUES('2026-12',1000000,'fictional'); INSERT INTO recovery_reservations VALUES('inc','phase','development',1000,1); INSERT INTO recovery_reservations VALUES('inc','month','2026-12',1000,1)");
+  db.prepare("INSERT INTO recovery_evidence(recovery_id,job_id,scan_id,prior_state,started_at,review_state) VALUES('inc','old-job','old-scan','unknown',?,'reviewed_unknown')").run(NOW-1);
+  const p=await pilotFixture(),original=p.args.api.request;
+  const r=await p.run({api:{...p.args.api,async request(...args){
+   const response=await original(...args);const [method,,body]=args;
+   if(method==='POST'&&body?.sql?.includes('AS development_reserved')){
+    const rows=db.prepare(body.sql).all(...body.params);return {success:true,result:[{success:true,results:rows}]};
+   }return response;
+  }}});
+  assert.deepEqual({...r.ledger},{development_cap:1000000,development_reserved:1000,monthly_cap:1000000,monthly_reserved:1000,paid_attempts_today:1});
+ }finally{db.close();}
 });

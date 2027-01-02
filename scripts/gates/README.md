@@ -459,3 +459,12 @@ The record contains fixed categorical fields and counts, no message body,
 identifier, token, error text, or account-wide proof. Native request
 correlation, complete Queue/account usage, actual billable operations,
 remote acknowledgement and acceptance remain unevaluated.
+
+### Practical representative pilot preparation
+
+See the [practical protected pilot plan](../../docs/design/practical-staged-pilot.md).
+The isolated Workerd/D1 `near_limit` 245 fixture supplies a conservative local
+forecast basis only. The fixed protected pilot capacity preparation workflow
+is a no-Cloudflare-mutation current plan producer for independent private
+review, not an admitted fixture operation. Actual one-shot held admission,
+source/custody, safe stop and subsequent phase execution remain separate.

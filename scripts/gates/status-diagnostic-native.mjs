@@ -1,17 +1,22 @@
 // Read-only independent current Actions run/job/step verification. This is
 // diagnostic provenance only, not a gate/controller brand or admission.
 // Shape follows the repository's existing controller-provenance contract.
-import { stagingStatusDiagnosticContext } from '../release/protection.mjs';
+import { stagingStatusDiagnosticContext, pilotCapacityPlanContext } from '../release/protection.mjs';
 import { check } from '../release/common.mjs';
 
-const repo='niobium-nz/tallyman',path='.github/workflows/staging-status-diagnostic.yml';
-const steps=Object.freeze({preflight:'Verify current protected main and unclaimed staging hold',diagnostic:'Fixed paused status diagnostic'});
+const repo='niobium-nz/tallyman';
+const status=Object.freeze({file:'staging-status-diagnostic.yml',name:'Staging paused status diagnostic',job:'status-diagnostic',
+ context:stagingStatusDiagnosticContext,steps:Object.freeze({preflight:'Verify current protected main and unclaimed staging hold',diagnostic:'Fixed paused status diagnostic'})});
+const pilot=Object.freeze({file:'staging-pilot-capacity.yml',name:'Protected staging pilot capacity preparation',job:'pilot-capacity',
+ context:pilotCapacityPlanContext,steps:Object.freeze({plan:'Read and retain current pilot capacity plan'})});
 const id=v=>Number.isSafeInteger(v)&&v>0;
 const strId=v=>typeof v==='string'&&id(Number(v))&&String(Number(v))===v;
 const requireNative=v=>check(v,'status_diagnostic_native_unverified');
 
-export async function verifyStatusDiagnosticNative(env,fetcher,verb){
-  const identity=stagingStatusDiagnosticContext(env);
+export const verifyStatusDiagnosticNative=(env,fetcher,verb)=>verifyNative(env,fetcher,verb,status);
+export const verifyPilotCapacityNative=(env,fetcher)=>verifyNative(env,fetcher,'plan',pilot);
+async function verifyNative(env,fetcher,verb,profile){
+  const identity=profile.context(env),steps=profile.steps,path='.github/workflows/'+profile.file;
   requireNative(Object.hasOwn(steps,verb)&&typeof fetcher==='function'&&strId(identity.runId)&&strId(env.GITHUB_REPOSITORY_ID)&&
     env.GITHUB_WORKFLOW_SHA===identity.commit&&env.GITHUB_SERVER_URL==='https://github.com'&&env.GITHUB_API_URL==='https://api.github.com'&&
     typeof env.GH_TOKEN==='string'&&env.GH_TOKEN.length>0);
@@ -35,8 +40,8 @@ export async function verifyStatusDiagnosticNative(env,fetcher,verb){
       return JSON.parse(text);
     }catch{requireNative(false);}
   };
-  const workflow=await get('/actions/workflows/staging-status-diagnostic.yml');
-  requireNative(id(workflow?.id)&&workflow.path===path&&workflow.name==='Staging paused status diagnostic'&&workflow.state==='active');
+  const workflow=await get('/actions/workflows/'+profile.file);
+  requireNative(id(workflow?.id)&&workflow.path===path&&workflow.name===profile.name&&workflow.state==='active');
   const run=await get('/actions/runs/'+identity.runId+'/attempts/1');
   requireNative(run?.id===Number(identity.runId)&&run.workflow_id===workflow.id&&run.path===path&&run.event==='workflow_dispatch'&&
     run.head_branch==='main'&&run.head_sha===identity.commit&&run.run_attempt===1&&run.status==='in_progress'&&run.conclusion===null&&
@@ -44,7 +49,7 @@ export async function verifyStatusDiagnosticNative(env,fetcher,verb){
   const listed=await get('/actions/runs/'+identity.runId+'/attempts/1/jobs?per_page=100');
   requireNative(listed?.total_count===1&&Array.isArray(listed.jobs)&&listed.jobs.length===1);
   const job=listed.jobs[0],nativeSteps=Array.isArray(job?.steps)?job.steps:[],named=nativeSteps.filter(s=>s?.name===steps[verb]);
-  requireNative(id(job?.id)&&job.name==='status-diagnostic'&&job.run_id===run.id&&(job.run_attempt===undefined||job.run_attempt===1)&&
+  requireNative(id(job?.id)&&job.name===profile.job&&job.run_id===run.id&&(job.run_attempt===undefined||job.run_attempt===1)&&
     job.head_sha===identity.commit&&job.head_branch==='main'&&job.status==='in_progress'&&job.conclusion===null&&
     named.length===1&&named[0].status==='in_progress'&&named[0].conclusion===null&&nativeSteps.filter(s=>s?.status==='in_progress').length===1);
   // No run/job/step identity is returned publicly or branded as admission.
