@@ -784,3 +784,66 @@ deleted DB inclusion and independent overflow; the caller clock
 regression verifies the original response/observation ordering and
 unchanged seven GET fixture calls. This does not retain a raw native
 receipt, fill a daily proof slot, qualify full usage or authorize work.
+
+### Proposed shared original D1 identity projection (design only)
+
+The future independent daily raw report cannot safely use a
+caller-supplied peer database name or ID. The retained custody brand
+has the selected staging target and source, but not the validated peer
+database coordinates. The existing private `manifests` function in
+[partial-free-headroom.mjs](partial-free-headroom.mjs) already verifies
+those coordinates against the original exact local source. Re-running
+a native inventory or duplicating the Git/manifest validation would
+not be a substitute for that independent source check.
+
+Propose factoring that exact existing no-fetch source validation into
+a single shared `readOriginalD1IdentityProjection({custody,sourceRoot})`
+source function, with an explicit genuine retained-custody brand check.
+Keep the original byte/identity rules and existing categorical failure
+codes. No caller-supplied manifest document, alternate path, Git
+revision, selector, command, credential or default root is accepted.
+The only local reads are the same existing fixed original source
+`infra/environments/staging.json` and `production.json` files: explicit
+absolute resolved non-symlink root, HEAD exactly the custody source
+commit, regular nonsymlink files with the existing 64 KiB bound and
+exact realpath, exact bytes equal to the original commit's Git blobs.
+Keep the existing isolated child Git environment, no protocol/lazy
+fetch/prompt/global config, 15-second command and 256 KiB response
+bounds, same two commands and private parse errors; no new source
+acquisition or operation.
+
+Both original manifests still pass the same mutual
+`validateManifest` checks. Both owned Workers and exact distinct
+canonical D1 UUIDs remain required; the selected staging D1 ID, Queue
+ID, Worker name and ownership marker must match the genuine custody
+target. Only the needed verified database coordinates are projected:
+`{disposition:original_d1_identity_projection_only,targetDigest,
+sourceCommit,stagingDatabase:{id,name},peerDatabase:{id,name}}`. The
+projection is private, narrow, and immutable; do not return full
+manifest documents, source path, Git command results, unrelated
+resource identifiers, configuration or credentials. It has no actual
+account/native/currentness/coverage, truth, custody-issuer or effect
+authority. A future report consumer must independently invoke this
+existing checked source function for the genuine matching
+coordinator/custody; it cannot accept a caller-supplied projection as
+an authoritative identity.
+
+The current partial headroom caller alone is updated to consume only
+these two fixed database coordinates from this same verifier. Its
+D1 row matching and all inventory/forecast, partial/unknown,
+point-time semantics, receipt links and acceptance outputs remain
+unchanged. No new operational caller, route, workflow, data read or
+actual evidence acquisition. The later supplied daily raw receipt
+must separately review exact binding, canonical native bytes,
+window/source/coverage and privacy before using this reusable local
+identity result. No measured-complete quota proof slot can be filled
+from this projection or the reported partial value.
+
+Fictional source verification obligations: exact retained custody,
+matching committed source blobs and original selected/peer identities,
+narrow deterministic immutable result and no raw configuration; reject
+forged custody, changed/null/missing/symlink or oversized manifest,
+wrong source HEAD and target identity drift, preserving existing
+partial reader's categorical refusals. Reuse existing fixture source
+root and exact local Git reads only, no actual account, live source,
+new access, native operation, release or gate qualification.
