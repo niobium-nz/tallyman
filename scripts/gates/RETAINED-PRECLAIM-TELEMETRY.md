@@ -574,3 +574,105 @@ forged/held coordinator, and no additional adapter calls. All actual
 request/capture origin, header shape, currentness, finality, ledger,
 quiescence, headroom and authority remain explicitly unevaluated/false.
 No actual producer or network path is implemented.
+
+### Proposed D1 point-in-time quota proof links (design only)
+
+The existing partial inventory reader already independently rederives
+three D1 point-in-time inventory candidates from exact supplied private
+observation bytes, genuine retained custody and original exact public
+source manifests. It does not bind those source bytes to the three
+individual `proofSha256` fields in the supplied preclaim headroom
+candidate. The existing forecast receipt derives a separate forecast
+link and validates supplied amount/window/headroom shape, not the
+underlying measurement. This proposal closes that distinct candidate
+link gap without reimplementing the inventory or forecast validators.
+
+The official [List D1 Databases](https://developers.cloudflare.com/api/d1/methods/list/)
+documents the account-scoped listing and database byte-size field;
+[pricing](https://developers.cloudflare.com/d1/platform/pricing/) and
+[limits](https://developers.cloudflare.com/d1/platform/limits/) distinguish
+total account storage from daily reads/writes. An eventual native producer
+would need the exact independently authorized unfiltered account inventory
+(page 1, existing bound 50, explicit UUID/name/size fields), independently
+retained original bytes and current source/target association. The
+current strict one-page reader deliberately refuses other shapes,
+unknown pagination or missing/ambiguous data; documentation does not
+qualify deployed actual wire shape, scope, freshness or coverage. No
+native request, list route, credential, fallback or producer is added here.
+
+A separate source-only candidate reader may accept the genuine completed
+unclaimed coordinator, genuine retained custody, explicit original local
+public source root and exact canonical supplied observation, forecast and
+headroom bytes/digests with explicit reference time. Require independently
+verified custody's fixed target, target digest, exact source including
+release byte and record digest, and custody result receipt to equal the
+coordinator's existing before/after binding. Reuse
+`derivePreclaimForecastReceiptCandidate` with the exact forecast and
+headroom inputs and `derivePartialFreeHeadroom` with those exact forecast
+bytes and the observation, original-source root, custody and explicit
+reference. Do not trust a supplied projection, change either validator,
+or introduce another source-root reader. The existing no-fetch local
+Git/source manifest validation remains in force. Only invented local
+source checkouts and supplied fixture bytes are proposed for testing.
+
+Use the existing observation shape
+`{schemaVersion,source,accountId,targetDigest,sourceCommit,d1,access}`,
+with exact `source:cloudflare_inventory_candidate`, non-null D1 and
+explicit null Access for this narrow D1 package. This refuses accidental
+seat projection and does not change the existing partial helper's
+Access behavior. Its D1 input remains the existing
+`{observedAt,envelope}` with 1 MiB whole observation bound, exact
+single complete first-page envelope and independently validated owned
+staging/production manifest identities. Do not infer missing/negative
+sizes or zero from absence. Require rederived disposition partial_only,
+activationReady false, knownQuotaCount zero, exact same observation and
+forecast digests, target/source, full 12 quota vocabulary. All eight
+daily roles and Access remain unknown; exactly three D1 expected
+candidates must be available (not insufficient). Require nonnegative
+safe integer used and positive safe integer forecast, exact matched
+row amount/plan/scope and time, no zero/negative remaining capacity.
+Each corresponding supplied headroom row must already have the existing
+`native_d1_inventory` source declaration and point measurement
+`windowStart === windowEnd === observedAt`, equal to the independent
+inventory observation time. The shared forecast validator continues
+to require full supplied schema shape; those caller-declared measured
+and complete labels are **not** actual qualification and are not
+generated from this partial result.
+
+For each of three fixed roles `account_d1_databases`,
+`account_d1_bytes`, `database_bytes`, independently derive exact
+canonical candidate bytes using the fixed field order
+`{schemaVersion:1,role:preclaim_d1_inventory_quota,binding,quotaId,scope,
+source:point_in_time_inventory_candidate,observationSha256,forecastSha256,
+forecastReceiptDigest,observedAt,windowStart,windowEnd,used,plannedAdditional}`.
+Each receipt is at most 64 KiB; link its own digest to only the
+corresponding supplied headroom row proofSha256. The exact distinct
+role-specific bytes avoid conflating one common source input with three
+different quota facts. Do not include the containing headroom digest
+inside the receipt (circular reference), or raw inventory rows,
+resource/user IDs outside the existing binding, private header/body,
+other account information. Require distinct receipt hashes and refuse
+a selected digest copied into any other quota proof slot or conflated
+with existing observation/forecast/forecast-receipt digests. This
+does not assign semantics to any unknown role. Return only three
+candidate links, private fresh receipt copies/digests and explicit
+remaining nine unqualified quota roles; actual native read/provenance,
+coverage, measurement, owner review, headroom, quiescence and effect
+authority remain unevaluated/false.
+
+Fictional test obligations: genuine vs forged/held coordinator or
+custody, exact original local source and owned manifests, independent
+observation/forecast/hash and bound changes, noncanonical/extra
+scope, missing/null D1 or non-null Access, malformed/foreign/ambiguous
+or clipped inventory and missing file size, insufficient capacity,
+wrong role/scope/source/value/plan/time/window, cross-quota digest
+substitution and receipt corruption, input digest reuse, no fallback
+from unknown quota. Assert all unqualified roles remain unknown and
+no new network, store or actual association. No change to actual
+retained five-record reader, forecast, partial inventory, admission
+or gate validation is needed. A future independently qualified native
+producer and measured account storage/total completeness remain
+separate obligations; the existing actual hold, daily counters,
+Access aggregate, positive finality and actual owner evidence are
+unresolved. No real source acquisition, route/operation, capture,
+deployment, recovery, collection or costs follow this design.
