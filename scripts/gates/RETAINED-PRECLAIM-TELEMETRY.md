@@ -558,3 +558,19 @@ accepted bounds still require separate evidence. No capture, new route,
 network, storage, runtime change, permission, workload, release or
 recovery is implemented or authorized here. All existing acceptance
 and refusal conditions remain.
+
+The separate pure `verifyPreclaimIngestionWitnessCandidate` now checks
+those two proposed supplied-record shapes after the unchanged six-link
+verifier. It verifies the existing strict event-view ingestion and page
+metadata, including clean/unit-sampling indications on the recognized
+native event, request, response and series aggregate subobjects (not
+arbitrary request headers), exact status and native header correlation, input/role/link
+hashes and fixed time bounds, while retaining only candidate digest
+references and hashed identities. Its fictional regression includes
+missing or alternate headers, duplicate/shadowed representation,
+malformed/duplicate/extra native events, source/time/role mismatch,
+non-200 or conflicting HTTP responses, truncation/sampling/errors,
+forged/held coordinator, and no additional adapter calls. All actual
+request/capture origin, header shape, currentness, finality, ledger,
+quiescence, headroom and authority remain explicitly unevaluated/false.
+No actual producer or network path is implemented.

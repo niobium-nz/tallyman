@@ -765,3 +765,119 @@ test('unclaimed background rejects final closed/native drift and second partial 
  ]){const x=await unclaimedBackgroundFixture(t),get=x.args.telemetryFetch;await assert.rejects(coordinateUnclaimedBackgroundCandidate({...x.args,telemetryFetch:async(...a)=>{const r=await get(...a);if(x.state.queries.length===2)change(x);return r;}}));assert.equal(x.state.queries.length,2);}
  const x=await unclaimedBackgroundFixture(t),get=x.args.telemetryFetch;await assert.rejects(coordinateUnclaimedBackgroundCandidate({...x.args,telemetryFetch:async(...a)=>{const r=await get(...a);if(x.state.queries.length===2)return Response.json(x.page([],1));return r;}}));assert.equal(x.state.queries.length,2);
 });
+test('proposed positive ingestion receipt matches one independently supplied fictional native invocation and status receipt without actual acquisition or finality',async t=>{
+ const {coordinateUnclaimedBackgroundCandidate,readUnclaimedBackgroundControlReceiptCandidates,coordinateHeldBackgroundCandidate}=await import('../../scripts/gates/held-background-coordinator.mjs');
+ const {derivePreclaimQueueConfigReceiptCandidate}=await import('../../scripts/gates/preclaim-queue-config-receipt-candidate.mjs');
+ const {derivePreclaimWorkerConfigReceiptCandidate}=await import('../../scripts/gates/preclaim-worker-config-receipt-candidate.mjs');
+ const {verifyPreclaimIngestionWitnessCandidate:verify}=await import('../../scripts/gates/preclaim-ingestion-witness-candidate.mjs');
+ const {x,args,state}=await unclaimedBackgroundFixture(t),p=await coordinateUnclaimedBackgroundCandidate(args),c=readUnclaimedBackgroundControlReceiptCandidates(p),
+  queue=derivePreclaimQueueConfigReceiptCandidate({coordinator:p}),worker=derivePreclaimWorkerConfigReceiptCandidate({coordinator:p});
+ const calls=[x.f.calls.length,x.nativeCalls.length,state.queries.length,state.waits.length],binding=JSON.parse(c.beforeBytes).binding;
+ const pretty=v=>Buffer.from(JSON.stringify(v,null,2)+'\n'),hash=b=>createHash('sha256').update(b).digest('hex'),M=60000;
+ const HEADER='x-tallyman-observation-id',URL='https://staging.tallyman.niobium.co.nz/api/v1/status',correlationId='1234567890abcdef'.repeat(2);
+ const start=p.observation.quietTailFrom+100,end=start+500,query=p.observation.to+2*M;
+ const status={service:'paused',scansEnabled:false,applicationVersion:binding.source.commit,schemaVersion:'3',checkedAt:new Date(end).toISOString(),
+  unknownJobs:0,unfinishedScans:0,staleBusinesses:0,lastDispatcherAt:null};
+ // Two separate supplied fictional records. Neither was acquired by any
+ // actual transport, and no native event is generated from a real request.
+ const request={schemaVersion:1,role:'preclaim_ingestion_request',binding,method:'GET',url:URL,correlationId,requestStartedAtMs:start,
+  requestCompletedAtMs:end,responseStatus:200,statusBody:JSON.stringify(status)};
+ const window={workerName:binding.target.workerName,allVersions:true,handler:'fetch',eventType:'cf-worker-event',fromMs:p.observation.quietTailFrom,
+  toMs:p.observation.to,headerName:HEADER,correlationId};
+ const event={timestamp:start+200,sampleInterval:1,$metadata:{id:'fictional-native-event',requestId:'fictional-native-request',type:'cf-worker-event',
+  rayId:'fictional-not-a-correlation-key'},$workers:{scriptName:binding.target.workerName,scriptVersion:{id:binding.source.versionId},eventType:'fetch',
+  outcome:'ok',requestId:'fictional-native-request',event:{request:{method:'GET',url:URL,headers:{[HEADER]:correlationId,'unrelated':'fictional-private-header'}},
+   response:{status:200}}}};
+ const native={schemaVersion:1,role:'preclaim_ingestion_native_capture',binding,window,queryStartedAtMs:query,capturedAtMs:query+100,
+  page:{success:true,result:{run:{status:'COMPLETED',timeframe:{from:window.fromMs,to:window.toMs}},events:{count:1,events:[event],has_more:false}}}};
+ const q={schemaVersion:1,state:'candidate_retained',binding,observedAt:c.observedAt,capturedAt:c.capturedAt,markerRowsDigest:binding.markerRowsDigest,
+  beforeReceiptDigest:c.beforeDigest,afterReceiptDigest:c.afterDigest,firstRawDigest:p.observation.firstRawDigest,secondRawDigest:p.observation.secondRawDigest,
+  ingestionWitnessDigest:'e'.repeat(64),ledgerDigest:'f'.repeat(64),queueConfigDigest:queue.queueConfigReceiptDigest,workerConfigDigest:worker.workerConfigReceiptDigest};
+ const wrap=value=>{const bytes=Buffer.isBuffer(value)?value:pretty(value);return {bytes,sha256:hash(bytes)};};
+ function input(r=request,n=native,qq=q,{link=true}={}){
+  const requestReceipt=wrap(r),nativeCapture=wrap(n),expected=pretty({schemaVersion:1,role:'ingestion_witness',binding,beforeReceiptDigest:c.beforeDigest,
+   afterReceiptDigest:c.afterDigest,requestReceiptSha256:requestReceipt.sha256,nativeCaptureSha256:nativeCapture.sha256,
+   correlationSha256:hash(correlationId),nativeRequestIdSha256:hash(event.$metadata.requestId),nativeEventIdSha256:hash(event.$metadata.id)});
+  qq=structuredClone(qq);if(link)qq.ingestionWitnessDigest=hash(expected);
+  const quiescenceBytes=pretty(qq);
+  return [{coordinator:p,requestReceipt,nativeCapture,quiescenceBytes,quiescenceSha256:hash(quiescenceBytes)},expected];
+ }
+ const [params,expected]=input(),r=verify(params);
+ assert.equal(r.disposition,'ingestion_witness_candidate_only');assert.equal(r.suppliedIngestionCandidateLinkMatches,true);
+ assert.equal(r.suppliedPositiveInvocationCount,1);assert.deepEqual(r.ingestionWitnessReceiptBytes,expected);
+ assert.equal(r.ingestionWitnessReceiptDigest,hash(expected));assert.equal(r.quiescenceSha256,params.quiescenceSha256);
+ for(const key of ['effectAuthority','quiescenceVerified','headroomQualified','ownerReviewVerified'])assert.equal(r[key],false);
+ for(const key of ['actualRoleAssociation','actualRequestOrigin','actualNativeCaptureOrigin','actualHeaderShape','actualIngestionFinality',
+  'actualLedger','physicalBacklog','continuousHold','currentness'])assert.equal(r[key],'not_evaluated');
+ for(const text of [correlationId,'fictional-native-event','fictional-native-request','fictional-private-header',URL])assert.ok(!r.ingestionWitnessReceiptBytes.toString().includes(text));
+ r.ingestionWitnessReceiptBytes[0]^=1;assert.deepEqual(verify(params).ingestionWitnessReceiptBytes,expected);
+ const refused=(r,n)=>assert.throws(()=>verify(input(r,n)[0]),{code:'preclaim_ingestion_witness_candidate_unverified'});
+ for(const mutate of [
+  v=>v.role='ledger',v=>v.schemaVersion=2,v=>v.binding.targetDigest='c'.repeat(64),v=>v.method='POST',v=>v.url=URL+'?q=fictional',
+  v=>v.correlationId='0'.repeat(32),v=>v.correlationId=correlationId.toUpperCase(),v=>v.correlationId='a'.repeat(32),
+  v=>v.responseStatus=201,v=>v.requestStartedAtMs=window.fromMs-1,v=>v.requestCompletedAtMs=window.toMs+1,
+  v=>v.requestCompletedAtMs=v.requestStartedAtMs,v=>v.requestCompletedAtMs=v.requestStartedAtMs+10001,v=>v.extra='forbidden',
+  v=>v.statusBody=JSON.stringify({...status,scansEnabled:true}),v=>v.statusBody=JSON.stringify({...status,service:'healthy'}),
+  v=>v.statusBody=JSON.stringify({...status,schemaVersion:'1'}),v=>v.statusBody=JSON.stringify({...status,applicationVersion:'foreign'}),
+  v=>v.statusBody=JSON.stringify({...status,unknownJobs:1}),v=>v.statusBody=JSON.stringify({...status,staleBusinesses:1}),
+  v=>v.statusBody=JSON.stringify({...status,unfinishedScans:1}),v=>v.statusBody=JSON.stringify({...status,extra:0}),
+  v=>v.statusBody=JSON.stringify({...status,checkedAt:new Date(end+300001).toISOString()}),v=>v.statusBody=JSON.stringify({...status,lastDispatcherAt:'malformed'}),
+  v=>v.statusBody=v.statusBody.replace('"unknownJobs":0','"unknownJobs":0,"unknownJobs":0'),v=>v.statusBody+=' ',
+ ]){const bad=structuredClone(request);mutate(bad);refused(bad,native);}
+ for(const mutate of [
+  v=>v.role='ledger',v=>v.schemaVersion=2,v=>v.binding.targetDigest='c'.repeat(64),v=>v.extra=true,v=>v.window.allVersions=false,
+  v=>v.window.correlationId='b'.repeat(32),v=>v.window.workerName='other',v=>v.window.fromMs++,v=>v.window.toMs++,v=>v.window.handler='queue',
+  v=>v.window.eventType='cf-worker-log',v=>v.window.headerName='cf-ray',v=>v.queryStartedAtMs=window.toMs+2*M-1,
+  v=>v.capturedAtMs=v.queryStartedAtMs+3*M+1,v=>v.capturedAtMs=c.capturedAt+1,v=>v.page.success=false,
+  v=>v.page.result.run.status='IN_PROGRESS',v=>v.page.result.run.timeframe.to++,v=>v.page.result.events.count=0,
+  v=>v.page.result.events.events=[],v=>v.page.result.events.events.push(structuredClone(event)),
+  v=>v.page.result.events.count=2,v=>v.page.result.events.has_more=true,v=>v.page.result.events.cursor='fictional',
+  v=>v.page.result.statistics={abr_level:2},v=>v.page.result.events.truncated=true,v=>v.page.result.events.series=[{data:[{sampleInterval:2}]}],
+  v=>v.page.result.events.series=[{data:[{sampleInterval:1,errors:1}]}],v=>v.page.result.events.series=[{data:[{sampleInterval:1,count:2}]}],
+ ]){const bad=structuredClone(native);mutate(bad);refused(request,bad);}
+ for(const mutate of [
+  v=>v.timestamp=start-1,v=>v.timestamp=end+1,v=>v.sampleInterval=2,v=>v.truncated=true,v=>v.error=null,v=>v.$metadata.error=null,
+  v=>v.$metadata.id='',v=>v.$metadata.requestId='',v=>v.$metadata.id=v.$metadata.requestId,v=>v.$metadata.type='cf-worker-log',
+  v=>v.$metadata.level='error',v=>v.$workers.requestId='different',v=>v.$workers.scriptName='other',v=>v.$workers.scriptVersion.id='other',
+  v=>v.$workers.eventType='queue',v=>v.$workers.outcome='exception',v=>v.$workers.event.response.status=201,
+  v=>delete v.$workers.event.response.status,v=>v.$workers.event.request.url=URL+'?x=fictional',v=>v.$workers.event.request.method='POST',
+  v=>delete v.$workers.event.request.headers,v=>v.$workers.event.request.headers={[HEADER]:[correlationId]},
+  v=>v.$workers.event.request.headers={[HEADER]:correlationId+','+correlationId},v=>v.$workers.event.request.headers={[HEADER]:'REDACTED'},
+  v=>v.$workers.event.request.headers={[HEADER.toUpperCase()]:correlationId},v=>v.$workers.event.request.headers[HEADER.toUpperCase()]=correlationId,
+  v=>v.$workers.event.request.headers={'cf-ray':correlationId},v=>v.$workers.event.request.headers={[HEADER]:'a'.repeat(32)},
+ ]){const bad=structuredClone(native);mutate(bad.page.result.events.events[0]);refused(request,bad);}
+ // Rehash every supplied wrapper and outer link after mutations. A
+ // contradictory nested native envelope must refuse on its own facts,
+ // not just because the previous digest happened to change.
+ for(const layer of ['event','request','response']){
+  for(const [field,value] of [['error',null],['errors',[{}]],['errors',1],['truncated',true],['sampleInterval',2]]){
+   const bad=structuredClone(native),details=bad.page.result.events.events[0].$workers.event;
+   (layer==='event'?details:details[layer])[field]=value;refused(request,bad);
+  }
+ }
+ for(const [field,value] of [['error',null],['errors',[{}]],['errors',1],['truncated',true],['sampleInterval',2]]){
+  const bad=structuredClone(native);bad.page.result.events.series=[{data:[{sampleInterval:1,count:1,errors:0,
+   aggregates:{_count:1,_interval:1,[field]:value}}]}];refused(request,bad);
+ }
+ const clean=structuredClone(native),details=clean.page.result.events.events[0].$workers.event;
+ for(const v of [details,details.request,details.response])Object.assign(v,{errors:[],truncated:false,sampleInterval:1});
+ // An unrelated header is not native response metadata.
+ details.request.headers.error='fictional ordinary header';
+ clean.page.result.events.series=[{data:[{sampleInterval:1,count:1,errors:0,aggregates:{_count:1,_interval:1,
+  errors:[],truncated:false,sampleInterval:1}}]}];
+ assert.equal(verify(input(request,clean)[0]).suppliedPositiveInvocationCount,1);
+ const bothBad=structuredClone(native);bothBad.page.result.events.events[0].$workers.event.response.status=201;
+ refused({...request,responseStatus:201},bothBad);
+ const duplicate=Buffer.from(params.nativeCapture.bytes.toString().replace('"'+HEADER+'": "'+correlationId+'"','"'+HEADER+'": "'+correlationId+'", "'+HEADER+'": "'+correlationId+'"'));
+ refused(request,duplicate);
+ const duplicateRequest=Buffer.from(params.requestReceipt.bytes.toString().replace('"responseStatus": 200','"responseStatus": 200, "responseStatus": 200'));
+ refused(duplicateRequest,native);
+ assert.throws(()=>verify(input(request,native,q,{link:false})[0]));
+ const substituted={...q,ledgerDigest:hash(expected)};assert.throws(()=>verify(input(request,native,substituted)[0]));
+ for(const bad of [{...params.requestReceipt,sha256:'a'.repeat(64)},{...params.requestReceipt,extra:true},params.nativeCapture,
+  {bytes:Buffer.alloc(65537),sha256:'a'.repeat(64)}])assert.throws(()=>verify({...params,requestReceipt:bad}));
+ assert.throws(()=>verify({...params,nativeCapture:{bytes:Buffer.alloc(8*1024**2+1),sha256:'a'.repeat(64)}}));
+ assert.throws(()=>verify({...params,coordinator:{...p}}));assert.throws(()=>verify({...params,role:'ingestion'}));
+ assert.deepEqual([x.f.calls.length,x.nativeCalls.length,state.queries.length,state.waits.length],calls);
+ const held=await coordinatorFixture(t),hp=await coordinateHeldBackgroundCandidate(held.args);assert.throws(()=>verify({...params,coordinator:hp}));
+});
