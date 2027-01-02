@@ -116,7 +116,7 @@ test('fresh-context loader rejects incomplete gate evidence before reading prote
   await assert.rejects(loadCalibrationContext({ ...f.options, requestFile, evidenceFile }), { code: 'calibration_free_gate_not_passed' });
   assert.equal(f.remote.queries, 0); assert.equal(f.remote.reads, 0);
 });
-test('code-only gate dependency supports offline lifecycle setup without a fabricated deployable proof file', async t => {
+test('code-only v2 gate result with honest incomplete-capacity advisories supports offline lifecycle setup, but production remains strict and no deployable proof is fabricated', async t => {
   const f = await setup(t), requestFile = join(f.dir, 'request.json'), evidenceFile = join(f.dir, 'synthetic-only.json'),
     headroomFile = join(f.dir, 'headroom.json'), providerReviewFile = join(f.dir, 'provider-review.json'), providerProofFile = join(f.dir, 'provider-proof.json');
   f.remote.now = NOW + 10;
@@ -127,13 +127,15 @@ test('code-only gate dependency supports offline lifecycle setup without a fabri
   await writeFile(providerReviewFile, JSON.stringify(input.review), { mode: 0o600 });
   await writeFile(providerProofFile, JSON.stringify(input.proof), { mode: 0o600 });
   let calls = 0;
-  const result = await loadCalibrationContext({ ...f.options, requestFile, evidenceFile, headroomFile, providerReviewFile, providerProofFile,
-    verifyGateEvidence: async args => {
-      calls++;
-      assert.deepEqual(args, { evidenceFile, artifactDir: f.artifactDir, lockfile: f.lockfile, commit: f.request.release.commit });
-      // The trusted verifier's result is stubbed in code only; this JSON cannot pass the real gate.
-      return { release: f.release, report: { public: { status: 'passed' } }, evidenceSha256: 'e'.repeat(64) };
-    } });
+  const verifyGateEvidence = async args => {
+    calls++;
+    assert.deepEqual(args, { evidenceFile, artifactDir: f.artifactDir, lockfile: f.lockfile, commit: f.request.release.commit });
+    // The trusted verifier's result is stubbed in code only; this JSON cannot pass the real gate.
+    return { release: f.release, report: { public: { status: 'passed', checks: { capacity_review: 'passed' },
+      advisories: ['capacity_partial_or_estimated', 'capacity_unknown'] } }, evidenceSha256: 'e'.repeat(64) };
+  };
+  const common = { ...f.options, requestFile, evidenceFile, headroomFile, providerReviewFile, providerProofFile };
+  const result = await loadCalibrationContext({ ...common, verifyGateEvidence });
   assert.equal(calls, 1); assert.equal(result.evidenceSha256, 'e'.repeat(64));
   assert.equal(result.providerProofSha256, input.proofSha256); assert.equal(result.now(), NOW + 10);
   assert.deepEqual(result.source, f.source); assert.equal(f.remote.queries, 1); assert.equal(f.remote.reads, 0);
@@ -141,6 +143,14 @@ test('code-only gate dependency supports offline lifecycle setup without a fabri
   await assert.rejects(loadCalibrationContext({ ...f.options, requestFile, evidenceFile, headroomFile, providerReviewFile, providerProofFile }),
     { code: 'calibration_free_gate_not_passed' });
   assert.equal(f.remote.queries, 1);
+  // The hypothetical passed staging result is unchanged; it cannot make a
+  // distinct v2/unknown current production review acceptable.
+  const invalid = headroom(f.remote.now);
+  invalid.schemaVersion = 2; invalid.capacityPolicy = 'risk_managed_free';
+  invalid.quotas[0].used = null;
+  await writeFile(headroomFile, JSON.stringify(invalid), { mode: 0o600 });
+  await assert.rejects(loadCalibrationContext({ ...common, verifyGateEvidence }), { code: 'calibration_headroom_invalid' });
+  assert.equal(calls, 2);
 });
 
 test('calibration verifies listed and embedded aliases against the same owned Queue and Worker', async t => {
