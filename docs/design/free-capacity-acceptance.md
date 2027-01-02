@@ -3,9 +3,9 @@
 Owner decision, 2 January 2027 NZDT: [#11](https://github.com/niobium-nz/tallyman/issues/11)
 and [#1](https://github.com/niobium-nz/tallyman/issues/1) no longer require
 complete measured current-UTC-day daily account-wide counters as the quota
-acceptance prerequisite. This document specifies the proposed source change
-for independent review; it is not an operational pass or permission to
-execute an activation. The owner accepts residual interruption risk on a
+acceptance prerequisite. This document records the reviewed source design
+and candidate implementation; it is not an operational pass or permission
+to execute an activation. The owner accepts residual interruption risk on a
 shared Free account, not unbounded work, a paid plan or false measurement.
 
 ## Acceptance and unchanged safeguards
@@ -59,13 +59,13 @@ status is categorical. See the retained investigation in
 acquire new scope or create a replacement native source merely to satisfy a
 synthetic completeness assertion.
 
-## Proposed versioned capacity contract
+## Versioned capacity contract
 
 Use one small shared pure `validateRiskManagedCapacity` in `scripts/gates`
 with the existing `QUOTAS` limits and an explicit reference in milliseconds,
 expected environment, cohort jobs and queue multiplier (default 10). No
 new endpoint, network, file acquisition or effect is part of this function.
-For the phase input, propose exact version-2 object:
+For the phase input, use the exact version-2 object:
 
 ```
 {schemaVersion:2,environment:"staging",capacityPolicy:"risk_managed_free",
@@ -102,7 +102,7 @@ safe integer, estimates may be fractional), no signed zero, and positive
 safe integer time coordinates. Daily `windowStart` is exactly current UTC
 midnight; `windowStart <= windowEnd <= observedAt <= capturedAt`.
 A point-time window has `windowStart===windowEnd===observedAt`. Mark older
-than one hour current-day values as stale advisory, not silently fresh;
+than one hour current-day values by observation time or window end as stale advisory, not silently fresh;
 retain known pressure even if stale. A prior-day daily value is not a
 current observation and must instead be explicitly unavailable/stale in
 the current-day review. Reject malformed, future or wrong-day supplied
@@ -229,3 +229,31 @@ collector, ops, calibration preflight, artifact, recovery and contract
 schema regression suites. Independent review of exact design and each
 source batch before ordinary draft publication/CI; no merge, release or
 runtime acceptance from this design.
+
+### Candidate implementation and remaining real evidence
+
+The draft implements common `risk-managed-capacity.mjs`, closed final v2
+schema/evaluator and explicit phase v1/v2 dispatch; the final proof reader
+still checks all listed bytes and required references. The v2 retained
+headroom/forecast records preserve the other four v1 private records, and
+the two established raw-role association is unchanged. Existing isolated
+D1/Access point candidates stay explicitly v1. The offline planner accepts
+v2 review input only for the bounded proposal; unknown/estimated does not
+establish actual or future-day capacity. Existing subscription inspection
+continues to refuse paid/unverified Free plans, independent of review
+quality. Existing staging phase deployment inspections now also apply the
+already implemented no-external-log-sink predicate to their same settings
+readback, without a new request or changing production. The additional final plan/deferral proofs and zero quota-limit
+failures in the successful representative run remain actual evidence
+requirements. Fictional SQLite/adapter tests exercise ordinary bounded
+publication reservation, throttled send and D1 persistence failure before
+provider submission. Current-UTC-day known account quota pressure (including
+a delayed partial estimate) and fresh account storage at the fixed existing
+limits now emit stop signals through existing operations pause; an unknown
+or previous-day daily amount does not. No new native capture path, authority,
+price, attempt ceiling, billing change or paid-calibration guard was added.
+
+The draft is unmerged and not deployed. Actual original retained custody,
+quiet/controlled restoration, current Free plan and available telemetry
+review, representative workload/CPU and deliberate bounded failure evidence
+remain outstanding. Source tests do not satisfy any of those actual gates.

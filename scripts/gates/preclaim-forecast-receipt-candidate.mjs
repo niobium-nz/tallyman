@@ -2,7 +2,8 @@
 // role association. No producer, transport, credentials, storage or effects.
 import {createHash} from 'node:crypto';
 import {isDeepStrictEqual as same} from 'node:util';
-import {QUOTAS} from './contract.mjs';
+import {QUOTAS,CAPACITY_POLICY} from './contract.mjs';
+import {validateRiskManagedCapacity} from './risk-managed-capacity.mjs';
 import {validateHeadroom} from './start.mjs';
 import {readUnclaimedBackgroundControlReceiptCandidates} from './held-background-coordinator.mjs';
 import {gateError} from './private-files.mjs';
@@ -27,8 +28,9 @@ export function derivePreclaimForecastReceiptCandidate({coordinator,forecastByte
   const binding=JSON.parse(controls.beforeBytes).binding;
   fail(controls.effectAuthority===false&&referenceMs>=controls.capturedAt&&referenceMs-controls.observedAt<=3600000);
   const f=parsed(forecastBytes,forecastSha256,65536),h=parsed(headroomBytes,headroomSha256,65536);
-  fail(exact(f,['schemaVersion','source','targetDigest','sourceCommit','observedAt','forecastProofSha256','quotas'])&&
-   f.schemaVersion===1&&f.source==='owner_reviewed_measured_forecast'&&f.targetDigest===binding.targetDigest&&f.sourceCommit===binding.source.commit&&
+  const risk=f?.schemaVersion===2;
+  fail(exact(f,['schemaVersion','source','targetDigest','sourceCommit','observedAt','forecastProofSha256','quotas',...(risk?['capacityPolicy']:[])])&&
+   (risk?f.capacityPolicy===CAPACITY_POLICY&&f.source==='owner_reviewed_risk_managed_forecast':f.schemaVersion===1&&f.source==='owner_reviewed_measured_forecast')&&f.targetDigest===binding.targetDigest&&f.sourceCommit===binding.source.commit&&
    positive(f.observedAt)&&f.observedAt<=referenceMs&&referenceMs-f.observedAt<=3600000&&digest(f.forecastProofSha256)&&f.forecastProofSha256!==forecastSha256&&
    Array.isArray(f.quotas)&&f.quotas.length===Object.keys(QUOTAS).length);
   const forecast=new Map();
@@ -37,18 +39,24 @@ export function derivePreclaimForecastReceiptCandidate({coordinator,forecastByte
     !forecast.has(q.id)&&positive(q.plannedAdditional)&&(!q.id.endsWith('queue_operations')||q.plannedAdditional>=7350));
    forecast.set(q.id,q.plannedAdditional);
   }
-  const bytes=pretty({schemaVersion:1,role:'forecast',binding,forecastSha256,forecast:f}),sha=hash(bytes);
-  fail(bytes.length<=8*1024**2&&exact(h,['schemaVersion','state','binding','capturedAt','forecastReceiptDigest','plannedJobs','quotas'])&&
-   h.schemaVersion===1&&h.state==='candidate_retained'&&same(h.binding,binding)&&positive(h.capturedAt)&&f.observedAt<=h.capturedAt&&
+  const bytes=pretty({schemaVersion:f.schemaVersion,role:'forecast',binding,forecastSha256,forecast:f}),sha=hash(bytes);
+  fail(bytes.length<=8*1024**2&&exact(h,['schemaVersion','state','binding','capturedAt','forecastReceiptDigest','plannedJobs','quotas',...(risk?['capacityPolicy']:[])])&&
+   h.schemaVersion===f.schemaVersion&&(!risk||h.capacityPolicy===CAPACITY_POLICY)&&h.state==='candidate_retained'&&same(h.binding,binding)&&positive(h.capturedAt)&&f.observedAt<=h.capturedAt&&
    h.forecastReceiptDigest===sha&&sha!==f.forecastProofSha256&&h.plannedJobs===245&&Array.isArray(h.quotas)&&h.quotas.length===forecast.size);
-  const quotas=h.quotas.map(q=>{
-   fail(exact(q,['id','scope','source','quality','coverage','used','plannedAdditional','windowStart','windowEnd','observedAt','proofSha256'])&&
-    Object.hasOwn(QUOTAS,q.id)&&q.quality==='measured'&&q.coverage==='complete'&&digest(q.proofSha256)&&
-    (QUOTAS[q.id].daily?['native_metered_utc','dashboard_metered_utc'].includes(q.source):q.source===(q.id==='account_access_seats'?'zero_trust_overview_aggregate':'native_d1_inventory'))&&
-    forecast.get(q.id)===q.plannedAdditional);
-   return {id:q.id,scope:q.scope,source:'cloudflare',observedAt:q.observedAt,windowStart:q.windowStart,windowEnd:q.windowEnd,used:q.used,plannedAdditional:q.plannedAdditional};
-  });
-  validateHeadroom({schemaVersion:1,environment:'staging',capturedAt:h.capturedAt,quotas},referenceMs,245);
+  if(risk){
+   validateRiskManagedCapacity({schemaVersion:2,environment:'staging',capacityPolicy:h.capacityPolicy,capturedAt:h.capturedAt,quotas:h.quotas},
+    {now:referenceMs,jobs:245,requireProof:true});
+   fail(h.quotas.every(q=>forecast.get(q.id)===q.plannedAdditional));
+  }else{
+   const quotas=h.quotas.map(q=>{
+    fail(exact(q,['id','scope','source','quality','coverage','used','plannedAdditional','windowStart','windowEnd','observedAt','proofSha256'])&&
+     Object.hasOwn(QUOTAS,q.id)&&q.quality==='measured'&&q.coverage==='complete'&&digest(q.proofSha256)&&
+     (QUOTAS[q.id].daily?['native_metered_utc','dashboard_metered_utc'].includes(q.source):q.source===(q.id==='account_access_seats'?'zero_trust_overview_aggregate':'native_d1_inventory'))&&
+     forecast.get(q.id)===q.plannedAdditional);
+    return {id:q.id,scope:q.scope,source:'cloudflare',observedAt:q.observedAt,windowStart:q.windowStart,windowEnd:q.windowEnd,used:q.used,plannedAdditional:q.plannedAdditional};
+   });
+   validateHeadroom({schemaVersion:1,environment:'staging',capturedAt:h.capturedAt,quotas},referenceMs,245);
+  }
   return {disposition:'forecast_receipt_candidate_only',forecastReceiptBytes:bytes,forecastReceiptDigest:sha,forecastSha256,headroomSha256,
    inputMeasurement:'not_evaluated',ownerReviewVerified:false,headroomQualified:false,quiescenceVerified:false,effectAuthority:false};
  }catch{gateError('preclaim_forecast_receipt_candidate_unverified');}

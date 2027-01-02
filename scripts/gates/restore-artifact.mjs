@@ -68,7 +68,7 @@ export async function databaseSnapshot(operator, schema, release, restorationRec
 
 async function inspectPaused({ api, accountId, state, peer, ownerEmail, clientId, operator, commit, now }) {
   const deployed = await inspectDeployment(api, accountId, state, peer,
-    { after: true, commit, ownerEmail, clientId, nowMs: now() * 1000 });
+    { requireNoExternalStagingLogSinks: true, after: true, commit, ownerEmail, clientId, nowMs: now() * 1000 });
   const { bindings } = await operator.bindings();
   check(!bindings.some(binding => binding.name.toUpperCase().startsWith('DATAFORSEO')), 'restoration_provider_binding_forbidden');
   const source = await verifyInheritanceSource(api, operator.worker, bindings);

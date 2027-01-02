@@ -8,7 +8,7 @@ import {proposeHeldEpochClaim} from '../../scripts/gates/held-epoch-contract.mjs
 import {verifyRetainedEpochEvidence,isVerifiedRetainedEpochEvidence} from '../../scripts/gates/retained-phase-evidence.mjs';
 const first=Buffer.from('invented first telemetry bytes'),second=Buffer.from('invented second telemetry bytes');
 const at=1800000000000,digest='d'.repeat(64),names=['intent','headroom','quiescence','review','result'];
-async function fixture(t){
+async function fixture(t,{risk=false,changeHeadroom}={}){
  const base=await retainedFixture(t),custody=await base.verify(),files=new Map(),calls=[];
  let parent=custody.resultReceipt.commit,seq=0;
  const binding={target:custody.target,targetDigest:custody.targetDigest,source:{...custody.source,bytesDigest:custody.release.bytesDigest,recordDigest:custody.recordDigest},
@@ -19,10 +19,17 @@ async function fixture(t){
   files.set(name,{receipt,parent,bytes});parent=commit;return receipt;
  };
  const intent=put('intent',{schemaVersion:1,state:'intent',binding,createdAt:at-60000});
- const headroom=put('headroom',{schemaVersion:1,state:'candidate_retained',binding,capturedAt:at-20000,forecastReceiptDigest:digest,plannedJobs:245,
+ const headroomValue={schemaVersion:1,state:'candidate_retained',binding,capturedAt:at-20000,forecastReceiptDigest:digest,plannedJobs:245,
   quotas:Object.entries(QUOTAS).map(([id,q])=>({id,scope:q.scope,source:q.daily?'native_metered_utc':id==='account_access_seats'?'zero_trust_overview_aggregate':'native_d1_inventory',
    quality:'measured',coverage:'complete',used:1,plannedAdditional:id.endsWith('queue_operations')?7350:1,windowStart:q.daily?Math.floor(at/86400000)*86400000:at-30000,
-   windowEnd:at-21000,observedAt:at-20500,proofSha256:digest}))});
+   windowEnd:at-21000,observedAt:at-20500,proofSha256:digest}))};
+ if(risk){headroomValue.schemaVersion=2;headroomValue.capacityPolicy='risk_managed_free';
+  for(const q of headroomValue.quotas){q.reason=null;if(!QUOTAS[q.id].daily)q.windowStart=q.windowEnd=q.observedAt;}
+  Object.assign(headroomValue.quotas[0],{source:'cloudflare_graphql_workers',quality:'estimated',coverage:'partial',used:12.5});
+  Object.assign(headroomValue.quotas[1],{source:'unavailable',quality:'unknown',coverage:'unknown',reason:'not_collected',used:null,
+   observedAt:null,windowStart:null,windowEnd:null,proofSha256:null});}
+ changeHeadroom?.(headroomValue);
+ const headroom=put('headroom',headroomValue);
  const quiescence=put('quiescence',{schemaVersion:1,state:'candidate_retained',binding,observedAt:at-50000,capturedAt:at-10000,markerRowsDigest:binding.markerRowsDigest,
   ...Object.fromEntries(['beforeReceiptDigest','afterReceiptDigest','ingestionWitnessDigest','ledgerDigest','queueConfigDigest','workerConfigDigest'].map(k=>[k,digest])),firstRawDigest:sha(first),secondRawDigest:sha(second)});
  const review=put('review',{schemaVersion:1,state:'review_reference_retained',binding,reviewedAt:at-5000,headroomReceiptDigest:headroom.sha256,quiescenceReceiptDigest:quiescence.sha256,reviewAuthorityReceiptDigest:digest});
@@ -112,6 +119,12 @@ test('genuine current and historical brands read exactly two distinct raw-role a
   assert.throws(()=>readRetainedPreclaimTelemetryRole({...v},'firstRaw'));assert.throws(()=>readRetainedPreclaimTelemetryRole(v,'forecast'));
   assert.ok(!a.calls.includes(priv+'/releases'));assert.ok(!a.calls.some(u=>u.includes('/contents/')));
  }
+});
+test('version 2 retained risk capacity has only the same two raw associations and no fixed measured proof-slot count',async t=>{
+ const f=await fixture(t,{risk:true}),p=await f.verify(),a=assetAdapter(f),v=await associate(f,p,a);
+ assert.equal(v.otherRoleSlots,'unresolved_risk_managed');assert.equal(v.roles.length,2);assert.equal(v.headroom,'not_qualified');
+ assert.equal(v.ownerReview,'not_evaluated');assert.equal(v.effectAuthority,false);
+ assert.ok(!a.calls.some(u=>u.includes('/contents/')));assert.throws(()=>readRetainedPreclaimTelemetryRole(v,'forecast'));
 });
 test('forged custody/preclaim, extra input, wrong pin and same digest refuse before asset access',async t=>{
  const f=await fixture(t),p=await f.verify(),a=assetAdapter(f);

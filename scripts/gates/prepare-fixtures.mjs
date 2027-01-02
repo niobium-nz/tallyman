@@ -50,7 +50,7 @@ export function argumentsFor(argv) {
 
 async function inspectTarget({ api, accountId, state, peer, operator, request, ownerEmail, clientId, now, bytesDigest }, expectedPending = 0) {
   const snapshot = await inspectDeployment(api, accountId, state, peer,
-    { after: true, commit: request.release.commit, ownerEmail, clientId, nowMs: now() * 1000 });
+    { requireNoExternalStagingLogSinks: true, after: true, commit: request.release.commit, ownerEmail, clientId, nowMs: now() * 1000 });
   check(snapshot.hardOff && snapshot.version === request.release.versionId, 'fixture_version_mismatch');
   const settings = await operator.bindings();
   check(!settings.bindings.some(binding => binding.name.toUpperCase().startsWith('DATAFORSEO')), 'fixture_provider_binding_forbidden');

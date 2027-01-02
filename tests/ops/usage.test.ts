@@ -45,6 +45,33 @@ describe('strict Cloudflare usage bridge', () => {
     expect(assessUsage(stale, undefined, NOW).some(a => a.severity === 'stop')).toBe(false);
     expect(assessUsage(stale, undefined, NOW).some(a => a.code === 'usage_observation_stale')).toBe(true);
   });
+  it('stops on available known current account limits, including delayed partial estimates but not old daily/unknown values', async () => {
+    const cases = [
+      ['accountD1RowsRead', 'cloudflare_d1_database_insights', 'measured', 5000000, 'account_d1_usage_stop'],
+      ['accountD1RowsWritten', 'cloudflare_graphql_d1', 'estimated', 100000, 'account_d1_usage_stop'],
+      ['accountDynamicRequests', 'cloudflare_graphql_workers', 'estimated', 100000, 'account_request_usage_stop'],
+      ['accountLogBytes', 'cloudflare_observability_usage', 'estimated', 500000000, 'account_log_usage_stop'],
+      ['accountQueueOperations', 'cloudflare_graphql_queues', 'estimated', 10000, 'account_queue_usage_stop'],
+      ['accountDatabaseBytes', 'cloudflare_d1_database_inventory', 'measured', 5 * 1024 ** 3, 'account_storage_stop'],
+    ] as const;
+    for (const [key, source, quality, limit, code] of cases) {
+      const v = observation(), point = key === 'accountDatabaseBytes';
+      const observedAt = point ? NOW : NOW - 3601;
+      v.metrics[key] = { quality, source, coverage: point ? 'complete' : 'partial', scope: 'account',
+        value: quality === 'estimated' ? limit - .25 : limit, observedAt,
+        windowStart: point ? observedAt : Math.floor(NOW / 86400) * 86400, windowEnd: observedAt, reason: null };
+      expect(assessUsage(parseUsageObservation(v, NOW), undefined, NOW)).toContainEqual({ code, severity:'stop' });
+      const { repository } = fixture();
+      expect((await runOperations(repository,NOW,v)).paused).toBe(true);
+      const below=structuredClone(v);below.metrics[key].value=limit-1;
+      expect(assessUsage(parseUsageObservation(below,NOW),undefined,NOW).some(a=>a.code===code)).toBe(false);
+      if (!point) {
+        const old=structuredClone(v);old.metrics[key].windowStart!-=86400;old.metrics[key].windowEnd!-=86400;old.metrics[key].observedAt!-=86400;
+        expect(assessUsage(parseUsageObservation(old,NOW),undefined,NOW).some(a=>a.code===code)).toBe(false);
+      }
+    }
+    expect(assessUsage(observation(),undefined,NOW).some(a=>a.severity==='stop')).toBe(false);
+  });
   it('retains CPU signals across missing/zero data and re-arms only beyond an explicit reviewed watermark', () => {
     const value = known(observation(), 'cpuLimitTerminations', 1), signal = nextCpuSignal(value, undefined, NOW)!;
     expect(nextCpuSignal(undefined, signal, NOW + 86400)).toEqual(signal);

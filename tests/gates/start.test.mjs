@@ -74,6 +74,36 @@ test('headroom must be complete, current, below caps and include the queue repai
   s.headroom.quotas[0].used = QUOTAS.account_requests.limit; await s.save(); await assert.rejects(startFixtures(s.options)); assert.deepEqual(s.remote.events, []);
 });
 
+test('explicit risk-managed v2 staging review does not replace owner review, actual plan, no external sinks, recovery or isolation fences', async t => {
+  const capacity=async s=>{
+    Object.assign(s.headroom,{schemaVersion:2,capacityPolicy:'risk_managed_free'});
+    for(const q of s.headroom.quotas)Object.assign(q,{source:'unavailable',quality:'unknown',coverage:'unknown',reason:'not_collected',
+      used:null,observedAt:null,windowStart:null,windowEnd:null,plannedAdditional:Math.max(1,q.plannedAdditional)});
+    await s.save();
+  };
+  const valid=await setup(t);await capacity(valid);
+  const result=await startFixtures(valid.options);assert.equal(result.measurementGate,'not_evaluated');
+  assert.equal((await valid.privateJSON('intent.json')).headroom.schemaVersion,2);
+  assert.equal((await valid.privateJSON('intent.json')).headroom.quotas[0].used,null);
+  for(const fail of ['owner','paid','unverified','recovery','cross_binding','known_pressure','external_sink']){
+    const s=await setup(t);await capacity(s);
+    if(fail==='owner')s.options.headroomReviewed=false;
+    if(fail==='paid'||fail==='unverified'){
+      const get=s.options.api.get;
+      s.options.api.get=async path=>path.endsWith('/subscriptions')?(fail==='paid'?
+        [{state:'Paid',price:1,rate_plan:{id:'workers_paid'}},{state:'Provisioned',price:0,rate_plan:{id:'teams_free'}}]:[]):get(path);
+    }
+    if(fail==='external_sink')s.remote.settings.logpush=true;
+    if(fail==='recovery')s.db.exec('UPDATE recovery_control SET active=1');
+    if(fail==='cross_binding')s.remote.settings.bindings.find(b=>b.name==='DB').id=s.peer.database.id;
+    if(fail==='known_pressure'){
+      Object.assign(s.headroom.quotas[0],{source:'cloudflare_graphql_workers',quality:'estimated',coverage:'partial',reason:null,
+        used:100000,observedAt:NOW*1000,windowStart:Math.floor(NOW/86400)*86400000,windowEnd:NOW*1000});await s.save();
+    }
+    await assert.rejects(startFixtures(s.options));assert.deepEqual(s.remote.events,[]);
+  }
+});
+
 test('sealed artifact bytes and private destination permissions are enforced before mutation', async t => {
   const s = await setup(t); await writeFile(join(s.artifactDir, 'build/workers/default/bundle/index.js'), 'tampered');
   await assert.rejects(startFixtures(s.options)); assert.deepEqual(s.remote.events, []);

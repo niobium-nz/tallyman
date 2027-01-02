@@ -34,7 +34,7 @@ async function inspectWorker(context) {
   // after:true also reads the Worker's actual /schedules and requires zero Cron,
   // independently of the D1 schedule inventory checked by inspectRetentionJobs.
   const deployed = await inspectDeployment(api, accountId, state, peer,
-    { after: true, commit: prepared.request.release.commit, ownerEmail, clientId, nowMs: at * 1000 });
+    { requireNoExternalStagingLogSinks: true, after: true, commit: prepared.request.release.commit, ownerEmail, clientId, nowMs: at * 1000 });
   const { bindings } = await operator.bindings();
   const text = name => bindings.find(binding => binding.name === name && binding.type === 'plain_text')?.text;
   check(!bindings.some(binding => binding.name.toUpperCase().startsWith('DATAFORSEO')) &&

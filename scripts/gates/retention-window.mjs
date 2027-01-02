@@ -92,7 +92,7 @@ function profileGuard(profile, prepared) {
   params: [profile.journalId, prepared.approvalId, profile.completedAt, JSON.stringify(record)] };
 }
 async function inspect(c, profile, expectedCron, { expired = false, stopping = false } = {}) {
-  const deployed = await inspectDeployment(c.api, c.accountId, c.state, c.peer, { after: false, clientId: c.clientId, ownerEmail: c.ownerEmail, nowMs: c.now() * 1000 });
+  const deployed = await inspectDeployment(c.api, c.accountId, c.state, c.peer, { requireNoExternalStagingLogSinks: true, after: false, clientId: c.clientId, ownerEmail: c.ownerEmail, nowMs: c.now() * 1000 });
   const { bindings } = await c.operator.bindings(), text = name => bindings.find(b => b.name === name && b.type === 'plain_text')?.text;
   check(deployed.hardOff && text('SCANS_ENABLED') === 'false' && text('PROVIDER_MODE') === 'fixture' && text('LOCAL_IDENTITY') === 'false' &&
     text('APPLICATION_VERSION') === c.prepared.request.release.commit && !bindings.some(b => b.name.toUpperCase().startsWith('DATAFORSEO')) &&

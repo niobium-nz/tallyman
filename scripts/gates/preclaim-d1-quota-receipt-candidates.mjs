@@ -45,6 +45,8 @@ export async function verifyPreclaimD1QuotaReceiptCandidates({coordinator,custod
   // helper; don't close the row to unrelated documented inventory fields.
   fail(Array.isArray(o.value.d1.envelope?.result)&&o.value.d1.envelope.result.every(v=>object(v)&&!Object.hasOwn(v,'error')&&
    (!Object.hasOwn(v,'success')||v.success===true)));
+  // Legacy point-role candidates remain bound to the exact v1 contract.
+  fail(f.value.schemaVersion===1&&h.value.schemaVersion===1);
   const fr=derivePreclaimForecastReceiptCandidate({coordinator,forecastBytes:f.bytes,forecastSha256,headroomBytes:h.bytes,headroomSha256,referenceMs});
   fail(fr.disposition==='forecast_receipt_candidate_only'&&fr.headroomQualified===false&&fr.effectAuthority===false&&
    fr.inputMeasurement==='not_evaluated'&&fr.forecastSha256===forecastSha256&&fr.headroomSha256===headroomSha256&&

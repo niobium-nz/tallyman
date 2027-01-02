@@ -187,6 +187,27 @@ describe('bounded durable queue delivery', () => {
     expect(db.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE event_type='queue_publication'").get()?.n).toBe(2);
   });
 
+  it('bounded Queue quota/rate-limit deferral retains counted reservations and pending work, with no work if D1 cannot reserve', async () => {
+    const { db, env, repository, sendBatch, queued } = await setup(1);
+    sendBatch.mockRejectedValue(new Error('Fictional Queue daily quota / HTTP 429'));
+    await expect(runScheduled(env,{now:NOW})).rejects.toThrow('Fictional Queue');
+    const row=db.sqlite.prepare('SELECT id,paid_attempts,state,last_enqueued_at FROM jobs').get()!;
+    expect(row).toMatchObject({paid_attempts:0,state:'pending',last_enqueued_at:null});
+    const publicationCount=()=>db.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE event_type='queue_publication'").get()?.n;
+    expect(publicationCount()).toBe(1);expect(sendBatch).toHaveBeenCalledTimes(1);expect(queued).toHaveLength(0);
+    expect(await dispatchPending(repository,env,NOW+1)).toBe(0);
+    const original=repository.db.prepare.bind(repository.db);
+    const unavailable=vi.spyOn(repository.db,'prepare').mockImplementation(sql=>{
+      if(sql.includes("'queue_publication',j.id"))throw new Error('Fictional D1 write quota');return original(sql);
+    });
+    await expect(dispatchPending(repository,env,NOW+900)).rejects.toThrow('Fictional D1 write quota');
+    expect(publicationCount()).toBe(1);expect(sendBatch).toHaveBeenCalledTimes(1);unavailable.mockRestore();
+    for (const time of [NOW+900,NOW+1800,NOW+2700]) await expect(dispatchPending(repository,env,time)).rejects.toThrow('Fictional Queue');
+    expect(publicationCount()).toBe(4);expect(sendBatch).toHaveBeenCalledTimes(4);
+    expect(await dispatchPending(repository,env,NOW+3600)).toBe(0);
+    expect(sendBatch).toHaveBeenCalledTimes(4);expect((await repository.getJob(String(row.id)))?.state).toBe('pending');
+    expect((await repository.getJob(String(row.id)))?.paid_attempts).toBe(0);
+  });
   it('stops publication and new provider work at the conservative daily queue envelope', async () => {
     const { db, env, repository } = await setup(1);
     db.sqlite.prepare("INSERT INTO audit_events VALUES('exhausted','queue_delivery','fixture',?,?)")
@@ -213,6 +234,24 @@ describe('consumer paid-intent boundary', () => {
     expect(db.sqlite.prepare('SELECT reserved_microusd FROM scans').get()?.reserved_microusd).toBe(2500);
   });
 
+  it('D1 quota failure before delivery reservation or durable intent never submits; bounded retry preserves pending/unspent work', async () => {
+    for(const boundary of ['delivery_reservation','intent'] as const){
+      const {db,env,repository,queued}=await setup(1);await runScheduled(env,{now:NOW});
+      const original=repository.db.prepare.bind(repository.db),collect=vi.fn((input:ProviderJob)=>collectFixture(input));
+      if(boundary==='delivery_reservation') vi.spyOn(repository.db,'prepare').mockImplementation(sql=>{
+        if(sql.includes("'queue_delivery',"))throw new Error('Fictional D1 quota');return original(sql);
+      });
+      else vi.spyOn(repository,'startPaidAttempt').mockRejectedValueOnce(new Error('Fictional D1 rate limit'));
+      const first=delivery(queued[0]!);await consumeBatch(first.batch,env,{now:()=>NOW,repository,collect});
+      expect(collect).not.toHaveBeenCalled();expect(first.message.ack).not.toHaveBeenCalled();expect(first.message.retry).toHaveBeenCalledTimes(1);
+      expect(first.message.retry).toHaveBeenCalledWith({delaySeconds:120});
+      expect(db.sqlite.prepare('SELECT paid_attempts FROM jobs').get()?.paid_attempts).toBe(0);
+      vi.restoreAllMocks();await maintainCollector(repository,NOW+121);
+      expect((await repository.getJob(queued[0]!.jobId))?.state).toBe('pending');
+      await consumeBatch(delivery(queued[0]!).batch,env,{now:()=>NOW+121,repository,collect});
+      expect(collect).toHaveBeenCalledTimes(1);
+    }
+  });
   it('never dispatches after an ambiguous paid-intent commit acknowledgement', async () => {
     const { env, repository, queued } = await setup(1); await runScheduled(env, { now: NOW });
     const original = repository.startPaidAttempt.bind(repository);

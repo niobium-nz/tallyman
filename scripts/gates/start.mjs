@@ -9,6 +9,7 @@ import { loadManifests, verifyArtifact } from '../release/artifact.mjs';
 import { deploymentCredentials, inspectDeployment } from '../release/deploy.mjs';
 import { CPU_RECORD_ID } from '../../src/worker/usage.ts';
 import { QUOTAS } from './contract.mjs';
+import { validateRiskManagedCapacity } from './risk-managed-capacity.mjs';
 import { buildFixtureActivation } from './activation.mjs';
 import { configureFixtureProfile } from './profile.mjs';
 import { inspectFixtureQueue } from './queue-control.mjs';
@@ -25,6 +26,8 @@ const integer = value => Number.isSafeInteger(value) && value >= 0;
 
 /** Trusted manual Cloudflare captures/forecasts, not an automatic measurement proof. Times are milliseconds. */
 export function validateHeadroom(value, now, jobs) {
+  if (value?.schemaVersion === 2) return validateRiskManagedCapacity(value, { now, jobs }).review;
+  // Preserve strict v1 historical/legacy semantics; no implicit migration.
   check(exact(value, ['schemaVersion', 'environment', 'capturedAt', 'quotas']) && value.schemaVersion === 1 &&
     value.environment === 'staging' && integer(value.capturedAt) && value.capturedAt <= now &&
     value.capturedAt >= now - 3600000 && Array.isArray(value.quotas) && value.quotas.length === Object.keys(QUOTAS).length,
@@ -121,7 +124,7 @@ export async function startFixtures({ preparedFile, claimsFile, artifactDir, hea
   check(clientId, 'activation_access_identity_missing');
   api ??= new CloudflareAPI(token);
   const operator = new RemoteOperations({ api, accountId, manifest: state, now });
-  const inspection = { after: true, commit: prepared.request.release.commit, ownerEmail, clientId, nowMs: now() * 1000 };
+  const inspection = { requireNoExternalStagingLogSinks: true, after: true, commit: prepared.request.release.commit, ownerEmail, clientId, nowMs: now() * 1000 };
   const before = await inspectDeployment(api, accountId, state, peer, inspection);
   check(before.hardOff && before.version === (claims?.profile.afterVersion ?? prepared.request.release.versionId), 'activation_source_version_mismatch');
   await requirePaused(operator);
@@ -169,7 +172,7 @@ export async function startFixtures({ preparedFile, claimsFile, artifactDir, hea
     const enabled = await operator.bindings(); requireBindings(enabled.bindings, prepared, until, true);
     check(bindingInventory(enabled.bindings, ['SCANS_ENABLED']) === bindingInventory(profile.bindingsAfter, ['SCANS_ENABLED']), 'activation_binding_drift');
     const deployed = await inspectDeployment(api, accountId, state, peer,
-      { after: false, ownerEmail, clientId, nowMs: now() * 1000 });
+      { requireNoExternalStagingLogSinks: true, after: false, ownerEmail, clientId, nowMs: now() * 1000 });
     check(!deployed.hardOff, 'activation_hard_switch_not_enabled');
     await requirePaused(operator);
     await cronInventory(api, accountId, state, !claims);
@@ -193,7 +196,7 @@ export async function startFixtures({ preparedFile, claimsFile, artifactDir, hea
     }
     const finalBindings = await operator.bindings(); requireBindings(finalBindings.bindings, prepared, until, true);
     check(bindingInventory(finalBindings.bindings) === bindingInventory(enabled.bindings), 'activation_final_binding_drift');
-    const final = await inspectDeployment(api, accountId, state, peer, { after: false, ownerEmail, clientId, nowMs: now() * 1000 });
+    const final = await inspectDeployment(api, accountId, state, peer, { requireNoExternalStagingLogSinks: true, after: false, ownerEmail, clientId, nowMs: now() * 1000 });
     check(final.version === deployed.version && !final.hardOff, 'activation_version_drift');
     const completedAt = now();
     check(integer(completedAt) && completedAt >= activation.expected.activatedAt && completedAt < until, 'activation_deadline_elapsed');

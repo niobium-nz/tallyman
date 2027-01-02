@@ -40,7 +40,7 @@ async function privateOutput(outputDir) {
 async function pausedSnapshot(context, wantedVersion, profile) {
   const { api, accountId, state, peer, prepared, ownerEmail, clientId, operator, now } = context;
   const deployed = await inspectDeployment(api, accountId, state, peer,
-    { after: true, commit: prepared.request.release.commit, ownerEmail, clientId, nowMs: now() * 1000 });
+    { requireNoExternalStagingLogSinks: true, after: true, commit: prepared.request.release.commit, ownerEmail, clientId, nowMs: now() * 1000 });
   check(deployed.hardOff && deployed.version === wantedVersion, 'claims_worker_version_mismatch');
   const { bindings } = await operator.bindings(), text = name => bindings.find(binding => binding.name === name && binding.type === 'plain_text')?.text;
   check(!bindings.some(binding => binding.name.toUpperCase().startsWith('DATAFORSEO')) &&

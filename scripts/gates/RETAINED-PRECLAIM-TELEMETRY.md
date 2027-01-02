@@ -50,7 +50,7 @@ is proven. Distinct bytes are not proof of two actual native captures.
 Existing prior historical metadata checks are not upgraded. Do not treat
 these bytes as real metered usage, complete raw-role preclaim association,
 actual owner review, physical backlog/quiet or ingestion finality. The
-external digest-reference slots total 22: twelve quota proof digests,
+legacy v1 external digest-reference slots total 22: twelve quota proof digests,
 one forecast-receipt digest, eight quiescence digests (before, after,
 first raw, second raw, ingestion witness, ledger, Queue configuration
 and Worker configuration), and one review-authority receipt digest.
@@ -1107,3 +1107,18 @@ source/account/value point/plan/aggregate, malformed canonical input,
 personal or extra fields and copied role digests. No Users list,
 Dashboard or source filesystem acquisition, actual plan/aggregate
 coverage, measured qualification or effect authority is introduced.
+
+### Risk-managed capacity version 2 (owner decision 2 January 2027)
+
+The [revised capacity criterion](../../docs/design/free-capacity-acceptance.md)
+keeps all actual proof and authority boundaries but no longer requires a
+complete measured current-day daily quota map. Version 2 retained headroom
+and its exact forecast candidate carry `capacityPolicy: risk_managed_free`;
+all twelve positive plans are still required, known rows retain exact source
+hashes and explicit unknown rows have an explicit reason and null proof,
+usage and times.
+The other four records retain their original exact version and linkage. The
+two established raw-role associations are unchanged; v2 reports other roles
+as `unresolved_risk_managed`, not an asserted fixed count of known quota
+proofs. All old v1 candidate and historical interpretations remain separate.
+No actual acquisition/owner review, native effect or gate is established.

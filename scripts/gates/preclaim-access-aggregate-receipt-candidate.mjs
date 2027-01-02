@@ -41,6 +41,8 @@ export function verifyPreclaimAccessAggregateReceiptCandidate({coordinator,custo
    Number.isSafeInteger(o.usedSeats+o.unusedSeats)&&o.usedSeats+o.unusedSeats===o.totalSeats);
   // All values are independently supplied canonical aggregate candidates.
   // Matching the fixed Free policy does not attest the actual plan.
+  // Legacy point-role candidates remain bound to the exact v1 contract.
+  fail(f.value.schemaVersion===1&&h.value.schemaVersion===1);
   const fr=derivePreclaimForecastReceiptCandidate({coordinator,forecastBytes:f.bytes,forecastSha256,headroomBytes:h.bytes,headroomSha256,referenceMs});
   fail(fr.disposition==='forecast_receipt_candidate_only'&&fr.inputMeasurement==='not_evaluated'&&fr.ownerReviewVerified===false&&
    fr.headroomQualified===false&&fr.quiescenceVerified===false&&fr.effectAuthority===false&&fr.forecastSha256===forecastSha256&&

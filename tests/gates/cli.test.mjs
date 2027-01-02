@@ -9,6 +9,7 @@ import { syntheticFixture } from './fixtures.mjs';
 import { queueWorkloadFixture } from './queue-workload-fixture.mjs';
 import { deriveQueueWorkload } from '../../scripts/gates/queue-workload.mjs';
 import { normalizeInvocations } from '../../scripts/gates/collect.mjs';
+import { QUOTAS } from '../../scripts/gates/contract.mjs';
 import { sha256 } from '../../scripts/gates/evaluate.mjs';
 import { verifyGateEvidence, main } from '../../scripts/gates/cli.mjs';
 
@@ -86,6 +87,20 @@ test('every proof hash is rechecked even when synthetic provenance already preve
   const f = await setup(t);
   await writeFile(join(f.directory, f.rawProof.file), '{"private":"PRIVATE-secret@example.invalid"}');
   await assert.rejects(verifyGateEvidence(f.input), { code: 'proof_digest_mismatch' });
+});
+test('private API omits only explicit unknown quota proof references; known and control proof bytes remain required', async t=>{
+  const f=await setup(t), at=f.evidence.capturedAt;
+  for(const q of f.evidence.quotas)Object.assign(q,{observedAt:at,windowEnd:at,windowStart:QUOTAS[q.id].daily?Math.floor(at/86400000)*86400000:at});
+  Object.assign(f.evidence.quotas[0],{source:'unavailable',quality:'unknown',coverage:'unknown',reason:'not_collected',used:null,
+    observedAt:null,windowEnd:null,windowStart:null,proofSha256:null});await f.save();
+  const result=await verifyGateEvidence(f.input);
+  assert.equal(result.report.public.checks.proofs,'passed');assert.equal(result.report.public.checks.capacity_review,'passed');
+  assert.equal(result.report.public.status,'failed');assert.equal(result.report.public.checks.provenance,'failed');
+  f.evidence.quotas[1].proofSha256='f'.repeat(64);await f.save();
+  assert.equal((await verifyGateEvidence(f.input)).report.public.checks.proofs,'failed');
+  f.evidence.quotas[1].proofSha256=f.rawProof.sha256;
+  f.evidence.checks.find(c=>c.id==='quota_rate_limit_safe_deferral').proofSha256=null;await f.save();
+  assert.equal((await verifyGateEvidence(f.input)).report.public.checks.schema,'failed');
 });
 test('rehashing edited telemetry cannot bypass independent sample rederivation', async t => {
   const f = await setup(t), oldHash = f.rawProof.sha256;

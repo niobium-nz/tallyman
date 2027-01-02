@@ -4,10 +4,10 @@ import { readFile, mkdtemp, writeFile, chmod, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { evidenceSchema, matchesSchema } from '../../scripts/gates/contract.mjs';
+import { evidenceSchema, matchesSchema, QUOTAS } from '../../scripts/gates/contract.mjs';
 import { evaluate } from '../../scripts/gates/evaluate.mjs';
 import { readPrivateJSON, writePrivateJSON } from '../../scripts/gates/private-files.mjs';
-import { syntheticFixture } from './fixtures.mjs';
+import { syntheticFixture, NOW } from './fixtures.mjs';
 
 const run = f => evaluate(f.evidence, f.release, f.options);
 test('synthetic evidence is explicitly labelled and cannot pass deployment validation', () => {
@@ -91,7 +91,7 @@ test('mismatched sealed commit, bundle, artifact or deployment association fails
   ]) { const f = syntheticFixture(); alter(f); assert.equal(run(f).public.checks.artifact, 'failed'); }
 });
 test('245 fixture jobs require complete outcomes, no paid calls or duplicate attempts, and bounded consumption', () => {
-  for (const metrics of [{ completed: 244 }, { failed: 1 }, { unknown: 1 }, { duplicateAttempts: 1 }, { externalProviderCalls: 1 }, { maxDispatchBatch: 26 }, { maxQueueBatch: 2 }, { maxQueueConcurrency: 3 }]) {
+  for (const metrics of [{ completed: 244 }, { failed: 1 }, { unknown: 1 }, { duplicateAttempts: 1 }, { externalProviderCalls: 1 }, { quotaLimitFailures: 1 }, { maxDispatchBatch: 26 }, { maxQueueBatch: 2 }, { maxQueueConcurrency: 3 }]) {
     const f = syntheticFixture(); Object.assign(f.evidence.syntheticRun, metrics); assert.equal(run(f).public.checks.completion, 'failed');
   }
 });
@@ -100,14 +100,61 @@ test('every auth, alternate-host, pause and recovery check must pass with recent
     const f = syntheticFixture(); alter(f.evidence); assert.equal(run(f).public.checks.controls, 'failed');
   }
 });
-test('headroom includes all account quotas, operational stops, current UTC windows and tenfold queue repair budget', () => {
+test('risk-managed capacity requires all roles, known pressure refusal, UTC windows and tenfold Queue allowance', () => {
   for (const alter of [
-    e => { e.quotas.pop(); }, e => { e.quotas[0].used = 100000; }, e => { e.quotas[0].observedAt -= 3600001; },
+    e => { e.quotas.pop(); }, e => { e.quotas[0].used = 100000; }, e => { e.quotas[0].windowEnd = e.capturedAt + 1; },
     e => { e.quotas[0].windowStart -= 86400000; }, e => { e.quotas[0].scope = 'application'; },
     e => { e.forecast.queueRetryRepairMultiplier = 9; }, e => { e.quotas.find(q => q.id === 'account_queue_operations').plannedAdditional = 735; },
     e => { e.quotas.find(q => q.id === 'application_queue_operations').used = 151; },
     e => { e.quotas.find(q => q.id === 'database_bytes').used = 350_000_000; },
-  ]) { const f = syntheticFixture(); alter(f.evidence); assert.equal(run(f).public.checks.headroom, 'failed'); }
+  ]) { const f = syntheticFixture(); alter(f.evidence); assert.equal(run(f).public.checks.capacity_review, 'failed'); }
+});
+test('explicit unknown/partial current usage permits only risk capacity review; no synthetic provenance or authority', () => {
+  const f = syntheticFixture(), q = f.evidence.quotas[0];
+  Object.assign(q, { source: 'cloudflare_graphql_workers', quality: 'estimated', coverage: 'partial', used: 12.5,
+    windowEnd: NOW - 3600001 });
+  Object.assign(f.evidence.quotas[1], { source: 'unavailable', quality: 'unknown', coverage: 'unknown', reason: 'not_collected',
+    used: null, observedAt: null, windowStart: null, windowEnd: null, proofSha256: null });
+  let report = run(f);
+  assert.equal(report.public.checks.capacity_review, 'passed');
+  assert.equal(report.public.checks.proofs, 'passed');
+  assert.equal(report.public.checks.provenance, 'failed');
+  assert.equal(report.public.status, 'failed');
+  assert.deepEqual(report.private.capacityReview, { knownComplete: 10, partialOrEstimated: 1, unknown: 1, stale: 1, knownPressureChecks: 11 });
+  assert.deepEqual(report.public.advisories, ['capacity_partial_or_estimated', 'capacity_unknown', 'capacity_stale']);
+  q.used = QUOTAS[q.id].limit - q.plannedAdditional - .5;
+  assert.equal(run(f).public.checks.capacity_review, 'failed');
+  assert.ok(run(f).private.failures.includes('risk_managed_capacity_known_pressure'));
+});
+test('old final evidence, missing plan/deferral proof, and unknown pretending zero are not valid v2', () => {
+  for (const alter of [e => { e.schemaVersion = 1; }, e => { delete e.capacityPolicy; },
+    e => { e.checks = e.checks.filter(c => c.id !== 'free_plan_no_paid_features'); },
+    e => { e.checks = e.checks.filter(c => c.id !== 'quota_rate_limit_safe_deferral'); },
+    e => { e.checks.find(c => c.id === 'quota_rate_limit_safe_deferral').result = 'unknown'; },
+    e => { e.freePlanConfirmed = false; },
+    e => { Object.assign(e.quotas[0], { quality: 'unknown', coverage: 'unknown', reason: 'unavailable', used: 0,
+      observedAt: null, windowStart: null, windowEnd: null, proofSha256: null }); }]) {
+    const f = syntheticFixture(); alter(f.evidence);
+    const report = run(f);
+    assert.equal(report.public.status, 'failed');
+    assert.ok(report.public.checks.schema === 'failed' || report.public.checks.controls === 'failed' || !f.evidence.freePlanConfirmed);
+  }
+});
+test('null proof allowed only for an explicit unknown quota; known and other required references remain exact', () => {
+  const unknown = q => Object.assign(q, { quality: 'unknown', coverage: 'unknown', reason: 'unavailable', source: 'unavailable',
+    used: null, observedAt: null, windowStart: null, windowEnd: null, proofSha256: null });
+  const f = syntheticFixture(); f.evidence.quotas.forEach(unknown);
+  assert.equal(run(f).public.checks.capacity_review, 'passed');
+  assert.equal(run(f).public.checks.proofs, 'passed');
+  assert.equal(run(f).private.capacityReview.knownPressureChecks, 0);
+  f.evidence.forecast.proofSha256 = null;
+  assert.equal(run(f).public.checks.schema, 'failed');
+  for (const alter of [e => { e.quotas[0].proofSha256 = null; }, e => { unknown(e.quotas[0]); e.quotas[0].proofSha256 = 'f'.repeat(64); },
+    e => { e.checks[0].proofSha256 = null; }]) {
+    const one = syntheticFixture(); alter(one.evidence); assert.equal(run(one).public.checks.schema, 'failed');
+  }
+  const known = syntheticFixture(); known.evidence.quotas[0].proofSha256 = 'f'.repeat(64);
+  assert.equal(run(known).public.checks.proofs, 'failed');
 });
 test('all private proofs must be present and byte verified; public output contains aggregate status only', () => {
   const f = syntheticFixture(); f.options.verifiedProofs.clear(); const report = run(f);

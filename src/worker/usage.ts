@@ -116,6 +116,21 @@ export function assessUsage(observation: UsageObservation | undefined, signal: C
     add(atLeast('databaseBytes', 250000000), 'storage_warning'); add(atLeast('databaseBytes', 350000000), 'storage_stop', 'stop');
     add(atLeast('dynamicRequests', 10000), 'worker_traffic_warning'); add(atLeast('logBytes', 50000000), 'log_usage_warning');
     add(atLeast('queueOperations', 5000), 'queue_usage_warning'); add(atLeast('queueOperations', 7500), 'queue_usage_stop', 'stop');
+    // A known current-UTC-day account total reaching its Free limit is
+    // actionable even if partial/estimated or delayed. A stale prior-day
+    // daily value is not current pressure; an unknown amount is never zero.
+    // Point-in-time storage keeps the existing fresh-read requirement.
+    const currentAccountDailyAtLeast = (name: UsageMetricName, limit: number): boolean => {
+      const metric = metrics[name];
+      return metric.quality !== 'unknown' && metric.value !== null && metric.observedAt !== null && metric.windowEnd !== null &&
+        metric.windowStart === Math.floor(now / DAY) * DAY && metric.windowEnd <= metric.observedAt && metric.observedAt <= now &&
+        Math.ceil(metric.value) >= limit;
+    };
+    add(currentAccountDailyAtLeast('accountD1RowsWritten', 100000) || currentAccountDailyAtLeast('accountD1RowsRead', 5000000), 'account_d1_usage_stop', 'stop');
+    add(currentAccountDailyAtLeast('accountDynamicRequests', 100000), 'account_request_usage_stop', 'stop');
+    add(currentAccountDailyAtLeast('accountLogBytes', 500000000), 'account_log_usage_stop', 'stop');
+    add(currentAccountDailyAtLeast('accountQueueOperations', 10000), 'account_queue_usage_stop', 'stop');
+    add(atLeast('accountDatabaseBytes', 5 * 1024 ** 3), 'account_storage_stop', 'stop');
   }
   add(signal !== undefined && signal.reviewedAt === null, 'cpu_limit_termination', 'stop');
   return alerts;

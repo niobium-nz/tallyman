@@ -158,3 +158,20 @@ test('production, credentials, missing/stale reservations and duplicate usage so
   ]) { const value = input(); mutate(value); assert.throws(() => planWorkload(value, { now: NOW })); }
   assert.equal(PLAN_LIMITS.publicationsPerJob, 4); assert.equal(PLAN_LIMITS.reservationPerJobMicrousd, 2500);
 });
+
+test('version 2 planning applies risk review only, with no measured or execution authority', () => {
+  const v=input();v.schemaVersion=2;v.usage={schemaVersion:2,environment:'staging',capacityPolicy:'risk_managed_free',capturedAt:NOW,
+    quotas:Object.entries(QUOTAS).map(([id,q])=>({id,scope:q.scope,source:'unavailable',quality:'unknown',coverage:'unknown',reason:'unavailable',
+      observedAt:null,windowStart:null,windowEnd:null,used:null,plannedAdditional:id.endsWith('queue_operations')?7350:1}))};
+  const p=run(v);assert.equal(p.schemaVersion,2);assert.equal(p.status,'plan_only');assert.equal(p.validationGate,'not_evaluated');
+  assert.equal(p.executionAuthorized,false);assert.equal(Object.hasOwn(p.usage,'headroom'),false);
+  assert.equal(p.usage.capacityReview.status,'reviewed_risk_only');assert.equal(p.usage.capacityReview.counts.unknown,12);
+  assert.equal(p.usage.capacityReview.verifiedCloudflareMeasurements,false);
+  Object.assign(v.usage.quotas[0],{source:'cloudflare_graphql_workers',quality:'estimated',coverage:'partial',reason:null,used:99999.1,
+    windowStart:Math.floor(NOW/DAY)*DAY,windowEnd:NOW-HOUR-1,observedAt:NOW});
+  const blocked=run(v);assert.equal(blocked.status,'blocked_capacity');assert.equal(blocked.usage.capacityReview.status,'insufficient');
+  assert.equal(blocked.executionAuthorized,false);
+  v.usage.quotas[0].used=2;v.usage.quotas.find(q=>q.id==='application_queue_operations').plannedAdditional=1;
+  assert.throws(()=>run(v),{code:'risk_managed_capacity_forecast_invalid'});
+  assert.throws(()=>run({...v,schemaVersion:1}));assert.throws(()=>run({...v,usage:[]}));
+});

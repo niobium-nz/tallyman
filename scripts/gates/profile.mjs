@@ -50,7 +50,7 @@ async function validatePrepared(prepared, state, peer, at, until) {
 async function inspectWorker(context) {
   const { api, accountId, state, peer, prepared, ownerEmail, clientId, operator, at } = context;
   const deployed = await inspectDeployment(api, accountId, state, peer,
-    { after: true, commit: prepared.request.release.commit, ownerEmail, clientId, nowMs: at * 1000 });
+    { requireNoExternalStagingLogSinks: true, after: true, commit: prepared.request.release.commit, ownerEmail, clientId, nowMs: at * 1000 });
   const settings = await operator.bindings(), text = name => settings.bindings.find(binding => binding.name === name && binding.type === 'plain_text')?.text;
   check(!settings.bindings.some(binding => binding.name.toUpperCase().startsWith('DATAFORSEO')), 'fixture_profile_provider_binding');
   check(text('SCANS_ENABLED') === 'false' && text('ENVIRONMENT') === 'staging' && text('PROVIDER_MODE') === 'fixture' &&

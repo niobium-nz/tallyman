@@ -81,7 +81,7 @@ export function requireRepairTime(context, minimum = 0) {
 
 export async function inspectRepairWorker(context, { crons = [CRON] } = {}) {
   const { api, accountId, state, peer, operator, activation, prepared, ownerEmail, clientId, now } = context;
-  const deployed = await inspectDeployment(api, accountId, state, peer, { after: false, ownerEmail, clientId, nowMs: now() * 1000 });
+  const deployed = await inspectDeployment(api, accountId, state, peer, { requireNoExternalStagingLogSinks: true, after: false, ownerEmail, clientId, nowMs: now() * 1000 });
   check(!deployed.hardOff && deployed.version === activation.activatedVersion, 'resume_worker_version_changed');
   const { bindings } = await operator.bindings();
   const text = name => bindings.find(binding => binding.type === 'plain_text' && binding.name === name)?.text;

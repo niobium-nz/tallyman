@@ -507,6 +507,42 @@ test('proposed forecast receipt checks exact fictional nested bytes, binding, fu
  assert.throws(()=>derive({...params,coordinator:{...p}}));assert.throws(()=>derive({...params,referenceMs:start}));
  assert.deepEqual([x.f.calls.length,x.nativeCalls.length,state.queries.length,state.waits.length],calls);
 });
+test('version 2 forecast candidate binds exact risk-reviewed plans, partial/unknown quota proofs and legacy separation without effects',async t=>{
+ const {coordinateUnclaimedBackgroundCandidate,readUnclaimedBackgroundControlReceiptCandidates}=await import('../../scripts/gates/held-background-coordinator.mjs');
+ const {derivePreclaimForecastReceiptCandidate:derive}=await import('../../scripts/gates/preclaim-forecast-receipt-candidate.mjs');
+ const {QUOTAS,CAPACITY_POLICY}=await import('../../scripts/gates/contract.mjs');
+ const {x,args,state,start}=await unclaimedBackgroundFixture(t),p=await coordinateUnclaimedBackgroundCandidate(args),control=readUnclaimedBackgroundControlReceiptCandidates(p);
+ const calls=[x.f.calls.length,x.nativeCalls.length,state.queries.length,state.waits.length];
+ const binding=JSON.parse(control.beforeBytes).binding,pretty=v=>Buffer.from(JSON.stringify(v,null,2)+'\n'),hash=b=>createHash('sha256').update(b).digest('hex');
+ const referenceMs=control.capturedAt+1000,midnight=Math.floor(referenceMs/86400000)*86400000;
+ const forecast={schemaVersion:2,capacityPolicy:CAPACITY_POLICY,source:'owner_reviewed_risk_managed_forecast',targetDigest:binding.targetDigest,sourceCommit:binding.source.commit,observedAt:start,
+  forecastProofSha256:'a'.repeat(64),quotas:Object.entries(QUOTAS).map(([id,q])=>({id,scope:q.scope,plannedAdditional:id.endsWith('queue_operations')?7350:1}))};
+ const h={schemaVersion:2,capacityPolicy:CAPACITY_POLICY,state:'candidate_retained',binding,capturedAt:control.capturedAt,forecastReceiptDigest:'',plannedJobs:245,
+  quotas:forecast.quotas.map(q=>({...q,source:'unavailable',quality:'unknown',coverage:'unknown',reason:'not_collected',used:null,
+   windowStart:null,windowEnd:null,observedAt:null,proofSha256:null}))};
+ Object.assign(h.quotas[0],{source:'cloudflare_graphql_workers',quality:'estimated',coverage:'partial',reason:null,used:12.5,
+  windowStart:midnight,windowEnd:control.capturedAt-1,observedAt:control.capturedAt,proofSha256:'b'.repeat(64)});
+ function input(f=forecast,headroom=h,{link=true}={}){
+  const forecastBytes=pretty(f),forecastSha256=hash(forecastBytes),receipt=pretty({schemaVersion:f.schemaVersion,role:'forecast',binding,forecastSha256,forecast:f});
+  headroom=structuredClone(headroom);if(link)headroom.forecastReceiptDigest=hash(receipt);const headroomBytes=pretty(headroom);
+  return [{coordinator:p,forecastBytes,forecastSha256,headroomBytes,headroomSha256:hash(headroomBytes),referenceMs},receipt];
+ }
+ const [params,expected]=input(),r=derive(params);
+ assert.deepEqual(r.forecastReceiptBytes,expected);assert.equal(r.forecastReceiptDigest,hash(expected));assert.notEqual(r.forecastReceiptDigest,forecast.forecastProofSha256);
+ for(const key of ['effectAuthority','quiescenceVerified','headroomQualified','ownerReviewVerified'])assert.equal(r[key],false);
+ assert.equal(r.inputMeasurement,'not_evaluated');
+ for(const mutate of [f=>f.schemaVersion=1,f=>f.source='owner_reviewed_measured_forecast',f=>delete f.capacityPolicy,f=>f.targetDigest='a'.repeat(64),
+  f=>f.quotas[1].plannedAdditional=1,f=>f.quotas[0].plannedAdditional++,f=>f.forecastProofSha256='wrong']){
+  const f=structuredClone(forecast);mutate(f);assert.throws(()=>derive(input(f)[0]));
+ }
+ for(const mutate of [v=>v.schemaVersion=1,v=>delete v.capacityPolicy,v=>v.quotas[1].used=0,v=>v.quotas[1].proofSha256='a'.repeat(64),
+  v=>v.quotas[0].proofSha256=null,v=>v.quotas[0].used=99999.5,v=>v.quotas[0].source='cloudflare_graphql_d1',v=>v.quotas[0].plannedAdditional++,
+  v=>v.binding.targetDigest='a'.repeat(64),v=>v.plannedJobs=244]){
+  const one=structuredClone(h);mutate(one);assert.throws(()=>derive(input(forecast,one)[0]));
+ }
+ assert.throws(()=>derive(input(forecast,h,{link:false})[0]));assert.throws(()=>derive({...params,coordinator:{...p}}));
+ assert.deepEqual([x.f.calls.length,x.nativeCalls.length,state.queries.length,state.waits.length],calls);
+});
 test('proposed Queue config receipt projects only exact fictional stable metadata and before/after byte links; no pause or backlog claim',async t=>{
  const {coordinateUnclaimedBackgroundCandidate,readUnclaimedBackgroundControlReceiptCandidates,coordinateHeldBackgroundCandidate}=await import('../../scripts/gates/held-background-coordinator.mjs');
  const {derivePreclaimQueueConfigReceiptCandidate:derive}=await import('../../scripts/gates/preclaim-queue-config-receipt-candidate.mjs');
