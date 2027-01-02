@@ -992,3 +992,106 @@ metadata, casefolded identity/duplicate, window/ref substitution,
 absent owned and explicit zero/overflow behavior, raw ambiguity and
 caller byte mutation without further adapter calls. No actual wire
 provenance, coverage, finality, quota or effect is established.
+
+### Proposed Zero Trust Overview aggregate quota link (design only)
+
+The ninth non-D1-inventory quota role `account_access_seats` is distinct
+from the eight daily roles. The present partial inventory helper's
+redacted per-user `access_seat` flags are not the actual aggregate
+of all billable Zero Trust seats; the D1 point-time candidate explicitly
+requires null Access. Do not change either existing reader or infer
+aggregate usage from the number of users, service tokens or sessions.
+The existing preclaim headroom contract explicitly distinguishes
+`zero_trust_overview_aggregate` from native D1 inventory and daily
+meter sources, but has no independent source receipt link for it.
+
+The official [Cloudflare One Analytics overview](https://developers.cloudflare.com/cloudflare-one/insights/analytics-overview/)
+describes an organization-level Global status report of **Total seats,
+Used seats and Unused seats**. [Seat management](https://developers.cloudflare.com/cloudflare-one/team-and-resources/users/seat-management/)
+identifies Overview as the place to see consumed and remaining seats;
+its separate user management interface is not required for this fact.
+This supports a distinct aggregate candidate input, not a newly
+invented native API or proven Dashboard wire schema. The source does
+not establish that a particular signed-in account, exact Free plan,
+current timestamp, captured copy or independently trusted producer is
+available. No actual dashboard read, user inventory, contact/support,
+credential change or browser automation is proposed.
+
+Propose an isolated `verifyPreclaimAccessAggregateReceiptCandidate`
+with the genuine completed unclaimed coordinator, genuine verified
+retained custody, exact independently supplied overview/forecast/headroom
+bytes/digests, and explicit referenceMs. Match the complete genuine
+before/after binding to custody (target, targetDigest, source including
+release and record hashes, and custodyResultReceipt) exactly as the D1
+point-time candidate. Each of the three inputs is a positive Buffer at
+most 64 KiB with independently pinned SHA-256, exact strict UTF-8
+pretty JSON plus LF and no duplicate/shadowed or extra fields. Copy
+supplied bytes before validation. The proposed aggregate observation
+is exactly `{schemaVersion:1,role:preclaim_access_overview_aggregate,
+binding,source:cloudflare_one_overview_global_status,accountId,
+observedAt,totalSeats,usedSeats,unusedSeats}`. This is a future
+canonical **supplied** representation, not captured Dashboard markup or
+transport. Require accountId equal to the exact existing target account,
+full binding equality, positive safe integer observedAt (milliseconds),
+nonnegative safe integer counts with no signed zero, totalSeats equal
+to the exact existing `QUOTAS.account_access_seats.limit` (50), and
+safe `usedSeats + unusedSeats === totalSeats`. The exact required limit
+is a candidate policy match, not a proof of actual plan. No plan label,
+text scraping, account selection, hash of personal identifiers, list
+or alternate source field is accepted. Explicit zeros may be reported;
+missing, partial or contradictory values are never zero or inferred.
+
+Reuse `derivePreclaimForecastReceiptCandidate` unchanged with the exact
+supplied forecast/headroom inputs and reference. Require its recognized
+candidate-only disposition, all actual authority false, exact input
+hashes and forecast receipt hash; headroom's full binding equals the
+genuine coordinator binding. Use only the single existing
+`account_access_seats` row: exact account scope, supplied source
+`zero_trust_overview_aggregate`, measured/complete declaration (not
+actual qualification), `used` equals overview usedSeats, exact
+point-time `windowStart===windowEnd===observedAt` equal to the
+independent aggregate observation. The shared validator still checks
+full vocabulary, forecast positive, fresh supplied window/capture and
+strict positive remaining capacity. Independently require safe
+`usedSeats + plannedAdditional`, exact positive plan and
+`unusedSeats - plannedAdditional > 0` under the existing fixed limit.
+No different quota or daily source qualifies by this candidate. The
+source receipt holds the explicitly reported aggregate, not the user's
+actual Free plan or authority. No new sourceRoot, network, clock or
+native producer is involved; only the existing genuine custody and
+coordinator bind the proposed account-level aggregate.
+
+Derive exactly one private bounded canonical receipt in this field order:
+`{schemaVersion:1,role:preclaim_access_aggregate_quota,binding,
+quotaId:account_access_seats,scope:account,
+source:overview_aggregate_candidate,overviewSha256,forecastSha256,
+forecastReceiptDigest,observedAt,windowStart,windowEnd,totalSeats,
+usedSeats,unusedSeats,plannedAdditional}`. Link the digest only to
+that exact headroom row's `proofSha256` (not the containing headroom
+hash, which would be circular). Require independently distinct input,
+forecast receipt, forecast proof and new role digests; refuse reuse in
+other quota rows, including the D1 or daily roles. Never generate a
+measured assertion, alter headroom, read private original data, fill
+another proof field or associate a stored actual slot. Return only
+this candidate receipt bytes/digest and matched role, the other eleven
+roles explicitly unqualified by this independent input, exact input
+digests, zero gate-known and actual origin/coverage/measurement/currentness/
+role-association not evaluated, ownerReviewVerified, headroomQualified,
+quiescenceVerified, activationReady and effectAuthority false.
+Source-qualified D1 or daily partial inputs are independent, not
+implicitly combined or elevated here.
+
+Fictional review/test obligations: exact genuine versus forged/held
+coordinator or custody, foreign binding/source/account, canonical
+hash and size/shape/refusal, noninteger/negative/missing or contradictory
+seat totals (including an over-cap or incorrect total), explicit
+zero used with reported remaining, safe positive forecast under exact
+point window and all existing forecast validator controls. Recompute
+both input and candidate hashes for source/value/time/role mismatches,
+refuse role digest reuse in unrelated quota rows or source/proof digest
+alias, unknown/personal/user-list content, and demonstrate no additional
+adapter, native query or actual acquisition. This closes an isolated
+candidate source link only. Real independent aggregate observation and
+producer/source-account-currentness/coverage qualification, actual
+owner review and every held gate remain separate. No acquisition,
+activation, release, support, exposure or permission changes follow.
