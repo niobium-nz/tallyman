@@ -160,3 +160,31 @@ It does not claim original custody, headroom review, authority, or a passed
 gate. This is the real input for future distinct private independent review;
 actual start must re-read current facts under the eventual held admission.
 No workflow dispatch or actual plan capture until exact source review/release.
+
+### Independently reviewed plan reference reader
+
+The fixed source-only `reviewed-pilot-plan.mjs` rechecks the older actual
+producer run and retained plan against a separately issued noncredential
+protected `TALLYMAN_STAGING_PILOT_PLAN_REVIEW_PIN`. The issuing holder needs
+real independent private review of the exact report; neither a successful
+capture nor a metadata setter can stand in for reviewer provenance. The
+existing independent source reviewer does not have confirmed evidence-repo
+permission; no new permissions or fallback account are inferred. Native
+commit-comment creation needs only Contents read, so its authenticated author
+alone cannot prove eligible reviewer authority.
+
+The fixed `proof-<run>/pilot-capacity-plan.json` is bound to same source,
+exact genuine retained custody/target, private repository, unique creation
+commit, original and current exact bytes, one completed native attempt/step
+with actual reported capture and creation-second correspondence, and current
+protected main. The compact exact pin names only the actual run, repository,
+creation, blob, digest, size and reviewed decision. The reader rejects
+repinned inconsistent capacity, UTC, source, ledger, known pressure, producer
+positive flags, ambiguity, stale evidence and drift, and independently computes
+the exact producer forecasts. Unknown remains unknown. The readback brand
+does not itself evaluate external genuine reviewer/issuer provenance, admit
+a claim or establish actual current headroom. A later independently reviewed
+protected caller must obtain the real authorized private review and pin,
+recheck held controls and current actual usage/ledger/future clock under the
+existing hold and perform the one guarded claim write only after durable
+intent. There is still no actual caller or effect here.
