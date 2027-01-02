@@ -600,6 +600,62 @@ test('six exact proposed quiescence candidate links match the existing record sh
  const held=await coordinatorFixture(t),hp=await coordinateHeldBackgroundCandidate(held.args);
  assert.throws(()=>verify({...params,coordinator:hp}));
 });
+test('proposed supplied independent ledger snapshots require full exact fictional inventories and candidate digest; no actual row provenance or replay claim',async t=>{
+ const {coordinateUnclaimedBackgroundCandidate,readUnclaimedBackgroundControlReceiptCandidates,coordinateHeldBackgroundCandidate}=await import('../../scripts/gates/held-background-coordinator.mjs');
+ const {derivePreclaimQueueConfigReceiptCandidate}=await import('../../scripts/gates/preclaim-queue-config-receipt-candidate.mjs');
+ const {derivePreclaimWorkerConfigReceiptCandidate}=await import('../../scripts/gates/preclaim-worker-config-receipt-candidate.mjs');
+ const {verifyPreclaimLedgerReceiptCandidate:verify}=await import('../../scripts/gates/preclaim-ledger-receipt-candidate.mjs');
+ const {x,args,state}=await unclaimedBackgroundFixture(t),p=await coordinateUnclaimedBackgroundCandidate(args),c=readUnclaimedBackgroundControlReceiptCandidates(p);
+ const queue=derivePreclaimQueueConfigReceiptCandidate({coordinator:p}),worker=derivePreclaimWorkerConfigReceiptCandidate({coordinator:p});
+ const calls=[x.f.calls.length,x.nativeCalls.length,state.queries.length,state.waits.length],b=JSON.parse(c.beforeBytes),a=JSON.parse(c.afterBytes),binding=b.binding;
+ const pretty=v=>Buffer.from(JSON.stringify(v,null,2)+'\n'),hash=b=>createHash('sha256').update(b).digest('hex');
+ // Independently supplied invented rows in this fixture; do not derive
+ // empty arrays from the scalar counts in any actual readback.
+ const inventory={totals:[],policies:structuredClone(x.f.rows.months),developmentCap:1000000,evidence:[],slots:[]};
+ const values=[['before',b.observation],['after',a.observation],['final',a.finalObservation]].map(([phase,observation])=>({
+  schemaVersion:1,role:'preclaim_ledger_snapshot',binding,phase,readbackCompletedAtMs:observation.completedAtMs,inventory:structuredClone(inventory)}));
+ const q={schemaVersion:1,state:'candidate_retained',binding,observedAt:c.observedAt,capturedAt:c.capturedAt,markerRowsDigest:binding.markerRowsDigest,
+  beforeReceiptDigest:c.beforeDigest,afterReceiptDigest:c.afterDigest,firstRawDigest:p.observation.firstRawDigest,secondRawDigest:p.observation.secondRawDigest,
+  ingestionWitnessDigest:'e'.repeat(64),ledgerDigest:'f'.repeat(64),queueConfigDigest:queue.queueConfigReceiptDigest,workerConfigDigest:worker.workerConfigReceiptDigest};
+ function input(v=values,qq=q,{link=true}={}){
+  const snapshots=v.map(value=>{const bytes=pretty(value);return {sha256:hash(bytes),bytes};});
+  const expected=pretty({schemaVersion:1,role:'ledger',binding,beforeReceiptDigest:c.beforeDigest,afterReceiptDigest:c.afterDigest,
+   snapshots:v.map((snapshot,i)=>({sha256:snapshots[i].sha256,snapshot}))});
+  qq=structuredClone(qq);if(link)qq.ledgerDigest=hash(expected);
+  const quiescenceBytes=pretty(qq);
+  return [{coordinator:p,snapshots,quiescenceBytes,quiescenceSha256:hash(quiescenceBytes)},expected];
+ }
+ const [params,expected]=input(),r=verify(params);
+ assert.equal(r.disposition,'ledger_receipt_candidate_only');assert.equal(r.suppliedLedgerCandidateLinkMatches,true);assert.equal(r.suppliedSnapshotCount,3);
+ assert.deepEqual(r.ledgerReceiptBytes,expected);assert.equal(r.ledgerReceiptDigest,hash(expected));assert.equal(r.quiescenceSha256,params.quiescenceSha256);
+ assert.deepEqual(r.unresolvedEvidence,['actualLedgerOrigin','actualIngestionFinality']);
+ for(const key of ['effectAuthority','quiescenceVerified','headroomQualified','ownerReviewVerified'])assert.equal(r[key],false);
+ for(const key of ['actualRoleAssociation','actualLedger','actualNoPaidReplay','actualIngestionFinality','physicalBacklog','continuousHold'])assert.equal(r[key],'not_evaluated');
+ r.ledgerReceiptBytes[0]^=1;assert.deepEqual(verify(params).ledgerReceiptBytes,expected);
+ for(const mutate of [
+  v=>v.pop(),v=>[v[0],v[1]]=[v[1],v[0]],v=>v[1]=v[0],v=>v[0].phase='final',v=>v[1].readbackCompletedAtMs++,
+  v=>v[0].binding.targetDigest='c'.repeat(64),v=>v[0].role='other',v=>v[0].schemaVersion=2,
+  v=>delete v[0].inventory.totals,v=>delete v[1].inventory.evidence,v=>delete v[2].inventory.slots,
+  v=>v[0].inventory.totals.push({kind:'phase',group_key:'development',reserved_microusd:1}),
+  v=>v[1].inventory.evidence.push({id:'fictional',scan_id:'fictional',state:'succeeded',started_at:1,provider_task_id:null}),
+  v=>v[2].inventory.slots.push({business_id:'fictional',schedule_slot:'fictional'}),
+  v=>v[0].inventory.policies.pop(),v=>v[1].inventory.policies[0].cap_microusd--,v=>v[1].inventory.policies.push(v[1].inventory.policies[0]),
+  v=>v[2].inventory.developmentCap--,v=>v[0].inventory.extra=true,
+ ]){const bad=structuredClone(values);mutate(bad);assert.throws(()=>verify(input(bad)[0]),{code:'preclaim_ledger_receipt_candidate_unverified'});}
+ assert.throws(()=>verify(input(values,q,{link:false})[0]));assert.throws(()=>verify({...params,coordinator:{...p}}));
+ assert.throws(()=>verify({...params,role:'ledger'}));
+ const sparse=[...params.snapshots];delete sparse[1];assert.throws(()=>verify({...params,snapshots:sparse}));
+ const extraArray=[...params.snapshots];extraArray.extra=true;assert.throws(()=>verify({...params,snapshots:extraArray}));
+ for(const invalid of [{...params.snapshots[0],sha256:'a'.repeat(64)},{...params.snapshots[0],extra:true},{sha256:'a'.repeat(64)},
+  {bytes:Buffer.alloc(8*1024**2+1),sha256:'a'.repeat(64)}]){
+  assert.throws(()=>verify({...params,snapshots:[invalid,...params.snapshots.slice(1)]}));
+ }
+ const duplicate=Buffer.from(params.snapshots[0].bytes.toString().replace('"schemaVersion": 1','"schemaVersion": 1, "schemaVersion": 1'));
+ assert.throws(()=>verify({...params,snapshots:[{bytes:duplicate,sha256:hash(duplicate)},...params.snapshots.slice(1)]}));
+ assert.deepEqual([x.f.calls.length,x.nativeCalls.length,state.queries.length,state.waits.length],calls);
+ const held=await coordinatorFixture(t),hp=await coordinateHeldBackgroundCandidate(held.args);
+ assert.throws(()=>verify({...params,coordinator:hp}));
+});
 test('unclaimed background rejects wrong native hold/credential, arbitrary adapter flags, early/late wait and clock drift, no query',async t=>{
  const {coordinateUnclaimedBackgroundCandidate}=await import('../../scripts/gates/held-background-coordinator.mjs');
  for(const change of [

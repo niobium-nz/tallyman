@@ -374,15 +374,24 @@ implementation or route is proposed by this design.
 
 Propose the complete canonical candidate role receipt fields
 `schemaVersion:1`, `role:ledger`, `binding`, `beforeReceiptDigest`,
-`afterReceiptDigest`, and `snapshots`. The snapshots are a fixed ordered
-before/after/final list of exact supplied canonical snapshot objects and
-their individual full-byte SHA-256 digests. Reject missing, swapped,
+`afterReceiptDigest`, and `snapshots`. The supplied input is a fixed ordered before/after/final list of exactly
+`{sha256,bytes}` wrappers. The output snapshots are exactly
+`{sha256,snapshot}` wrappers of the parsed canonical supplied objects and
+their individual full-byte SHA-256 digests. Each supplied record and the
+outer receipt are bounded by the existing 8 MiB private record limit;
+existing inventory bounds are 1,000 totals/policies, 5,000 evidence and
+10,000 slots before requiring the first-ever preclaim empty arrays. Reject missing, swapped,
 duplicated, altered, wrong-target/time, nonempty or policy/cap-mismatched
 candidate inputs; the outer receipt digest is a distinct link to all three,
-not a single row hash or a scalar count. A future pure fixture checker
-can compare that digest to the existing quiescence candidate's
-`ledgerDigest`, without changing the existing six-link checker's result
-or the actual five-record/epoch/retained-reader refusal behavior.
+not a single row hash or a scalar count. The separate pure `verifyPreclaimLedgerReceiptCandidate` now compares
+that digest to the existing quiescence candidate's `ledgerDigest` after
+requiring the already reviewed six candidate links, without changing
+the six-link checker's result or actual five-record/epoch/retained-reader
+refusal behavior. Fictional tests cover exact row wrappers/digests, phase
+order/time, complete explicit empty arrays, matching ordered policy/cap
+rows, forged/held coordinator, corrupt/missing/extra inputs and no extra
+adapter calls. The new result remains supplied-candidate only with actual
+ledger origin, replay, ingestion and authority unevaluated/false.
 
 This is an explicit prospective design choice, not an existing retained
 wire format, actual observation, comprehensive row acquisition, ledger
