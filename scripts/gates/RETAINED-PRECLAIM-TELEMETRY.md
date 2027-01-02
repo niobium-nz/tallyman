@@ -1095,3 +1095,15 @@ candidate source link only. Real independent aggregate observation and
 producer/source-account-currentness/coverage qualification, actual
 owner review and every held gate remain separate. No acquisition,
 activation, release, support, exposure or permission changes follow.
+
+The isolated source implementation is
+[`preclaim-access-aggregate-receipt-candidate.mjs`](preclaim-access-aggregate-receipt-candidate.mjs).
+It verifies only the three explicit independently supplied aggregate
+counts, fixed policy limit, exact full genuine coordinator and custody
+binding, existing forecast/headroom validation and one unique
+point-time Access digest link. Every other role remains unqualified by
+this input. Fictional rehashed negative controls include mismatched
+source/account/value point/plan/aggregate, malformed canonical input,
+personal or extra fields and copied role digests. No Users list,
+Dashboard or source filesystem acquisition, actual plan/aggregate
+coverage, measured qualification or effect authority is introduced.

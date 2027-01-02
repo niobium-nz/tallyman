@@ -1075,3 +1075,82 @@ test('supplied daily D1 report independently repins and rederives four partial v
  try{await writeFile(original,Buffer.concat([raw,Buffer.from(' ')]));await refused(input);}finally{await writeFile(original,raw);}
  assert.deepEqual([x.f.calls.length,x.nativeCalls.length,state.queries.length,state.waits.length],calls);
 });
+
+test('supplied Zero Trust overview aggregate links one exact fictional point-time Access role only, no actual seat or plan proof',async t=>{
+ const {coordinateUnclaimedBackgroundCandidate,readUnclaimedBackgroundControlReceiptCandidates,coordinateHeldBackgroundCandidate}=await import('../../scripts/gates/held-background-coordinator.mjs');
+ const {verifyPreclaimAccessAggregateReceiptCandidate:verify}=await import('../../scripts/gates/preclaim-access-aggregate-receipt-candidate.mjs');
+ const {QUOTAS}=await import('../../scripts/gates/contract.mjs'),role='account_access_seats';
+ const {x,args,state,start}=await unclaimedBackgroundFixture(t),p=await coordinateUnclaimedBackgroundCandidate(args),c=readUnclaimedBackgroundControlReceiptCandidates(p);
+ const calls=[x.f.calls.length,x.nativeCalls.length,state.queries.length,state.waits.length],binding=JSON.parse(c.beforeBytes).binding;
+ const pretty=v=>Buffer.from(JSON.stringify(v,null,2)+'\n'),hash=b=>createHash('sha256').update(b).digest('hex');
+ const referenceMs=c.capturedAt+1000,midnight=Math.floor(referenceMs/86400000)*86400000,observedAt=c.capturedAt-100;
+ const overview={schemaVersion:1,role:'preclaim_access_overview_aggregate',binding,source:'cloudflare_one_overview_global_status',
+  accountId:target.accountId,observedAt,totalSeats:50,usedSeats:12,unusedSeats:38};
+ const forecast={schemaVersion:1,source:'owner_reviewed_measured_forecast',targetDigest:binding.targetDigest,sourceCommit:binding.source.commit,
+  observedAt:start,forecastProofSha256:'a'.repeat(64),quotas:Object.entries(QUOTAS).map(([id,q])=>({id,scope:q.scope,plannedAdditional:id.endsWith('queue_operations')?7350:1}))};
+ // All other eleven measured/complete labels are supplied hypothetical
+ // declaration coordinates, never inferred or filled by this Access reader.
+ const headroom={schemaVersion:1,state:'candidate_retained',binding,capturedAt:c.capturedAt,forecastReceiptDigest:'',plannedJobs:245,
+  quotas:forecast.quotas.map(q=>({...q,source:QUOTAS[q.id].daily?'native_metered_utc':q.id===role?'zero_trust_overview_aggregate':'native_d1_inventory',
+   quality:'measured',coverage:'complete',used:q.id===role?overview.usedSeats:1,windowStart:QUOTAS[q.id].daily?midnight:observedAt,
+   windowEnd:observedAt,observedAt,proofSha256:'b'.repeat(64)}))};
+ function input(o=overview,f=forecast,h=headroom,{link=true,substitute=null}={}){
+  const overviewBytes=Buffer.isBuffer(o)?o:pretty(o),overviewSha256=hash(overviewBytes),forecastBytes=pretty(f),forecastSha256=hash(forecastBytes);
+  const forecastReceiptDigest=hash(pretty({schemaVersion:1,role:'forecast',binding,forecastSha256,forecast:f}));
+  h=structuredClone(h);h.forecastReceiptDigest=forecastReceiptDigest;const q=h.quotas.find(v=>v.id===role);
+  const v=Buffer.isBuffer(o)?overview:o;
+  const expected=pretty({schemaVersion:1,role:'preclaim_access_aggregate_quota',binding,quotaId:role,scope:'account',source:'overview_aggregate_candidate',
+   overviewSha256,forecastSha256,forecastReceiptDigest,observedAt:v.observedAt,windowStart:v.observedAt,windowEnd:v.observedAt,
+   totalSeats:v.totalSeats,usedSeats:v.usedSeats,unusedSeats:v.unusedSeats,plannedAdditional:q.plannedAdditional}),sha=hash(expected);
+  if(link)q.proofSha256=sha;if(substitute)substitute(h,sha);
+  const headroomBytes=pretty(h);
+  return [{coordinator:p,custody:args.custody,overviewBytes,overviewSha256,forecastBytes,forecastSha256,headroomBytes,
+   headroomSha256:hash(headroomBytes),referenceMs},expected];
+ }
+ const [params,expected]=input(),result=verify(params);
+ assert.equal(result.disposition,'access_aggregate_receipt_candidate_only');assert.equal(result.candidateQuotaRole,role);assert.equal(result.candidateQuotaLinkCount,1);
+ assert.deepEqual(result.unqualifiedQuotaRoles,Object.keys(QUOTAS).filter(k=>k!==role));assert.equal(result.unqualifiedQuotaRoles.length,11);
+ assert.deepEqual(result.accessAggregateReceiptBytes,expected);assert.equal(result.accessAggregateReceiptDigest,hash(expected));assert.equal(result.knownQuotaCount,0);
+ for(const k of ['ownerReviewVerified','headroomQualified','quiescenceVerified','activationReady','effectAuthority'])assert.equal(result[k],false);
+ for(const k of ['actualRoleAssociation','actualNativeOrigin','actualPlan','actualCoverage','actualMeasurement','currentness'])assert.equal(result[k],'not_evaluated');
+ assert.equal(Object.hasOwn(result,'users'),false);assert.equal(Object.hasOwn(result,'quotas'),false);assert.ok(!result.accessAggregateReceiptBytes.toString().includes('proofSha256'));
+ result.accessAggregateReceiptBytes[0]^=1;assert.deepEqual(verify(params).accessAggregateReceiptBytes,expected);
+ const zero={...overview,usedSeats:0,unusedSeats:50},zeroH=structuredClone(headroom);zeroH.quotas.find(q=>q.id===role).used=0;
+ assert.equal(JSON.parse(verify(input(zero,forecast,zeroH)[0]).accessAggregateReceiptBytes).usedSeats,0);
+ const refused=v=>assert.throws(()=>verify(v),{code:'preclaim_access_aggregate_receipt_candidate_unverified'});
+ // Rehash each changed input and the candidate role link. Negative
+ // controls test semantic scope and arithmetic, not merely stale pins.
+ for(const mutate of [
+  v=>v.schemaVersion=2,v=>v.role='preclaim_d1_inventory_quota',v=>v.source='access_users',v=>v.accountId='9'.repeat(32),
+  v=>v.binding.targetDigest='c'.repeat(64),v=>v.binding.source.commit='c'.repeat(40),v=>v.observedAt=0,v=>v.observedAt=referenceMs+1,
+  v=>v.observedAt=referenceMs-3600001,v=>v.totalSeats=51,v=>v.totalSeats=0,v=>v.totalSeats='50',v=>v.usedSeats=-1,
+  v=>v.unusedSeats=-1,v=>v.usedSeats=1.5,v=>v.unusedSeats=37,v=>v.usedSeats=Number.MAX_SAFE_INTEGER,v=>v.unusedSeats=Number.MAX_SAFE_INTEGER,
+  v=>delete v.unusedSeats,v=>v.usedSeats=null,v=>v.plan='free',v=>v.users=[{id:'fictional-user',access_seat:true}],
+  v=>v.userId='fictional-personal-id',v=>v.extra='unexpected',
+ ]){const o=structuredClone(overview);mutate(o);refused(input(o)[0]);}
+ for(const mutate of [
+  (h,q)=>q.scope='application',(h,q)=>q.source='native_d1_inventory',(h,q)=>q.source='access_users',
+  (h,q)=>q.quality='estimated',(h,q)=>q.coverage='partial',(h,q)=>q.used++,(h,q)=>q.plannedAdditional++,
+  (h,q)=>q.observedAt--,(h,q)=>q.windowStart--,(h,q)=>q.windowEnd--,
+  (h,q)=>h.binding.targetDigest='d'.repeat(64),(h,q)=>h.capturedAt=observedAt-1,
+ ]){const h=structuredClone(headroom);mutate(h,h.quotas.find(q=>q.id===role));refused(input(overview,forecast,h)[0]);}
+ const f=structuredClone(forecast),h=structuredClone(headroom);f.quotas.find(q=>q.id===role).plannedAdditional=38;
+ h.quotas.find(q=>q.id===role).plannedAdditional=38;refused(input(overview,f,h)[0]);
+ const full={...overview,usedSeats:50,unusedSeats:0},fullH=structuredClone(headroom);fullH.quotas.find(q=>q.id===role).used=50;
+ refused(input(full,forecast,fullH)[0]);
+ const zeroPlan=structuredClone(forecast),zeroPlanH=structuredClone(headroom);zeroPlan.quotas.find(q=>q.id===role).plannedAdditional=0;
+ zeroPlanH.quotas.find(q=>q.id===role).plannedAdditional=0;refused(input(overview,zeroPlan,zeroPlanH)[0]);
+ refused(input(overview,forecast,headroom,{link:false})[0]);
+ for(const other of ['account_d1_bytes','account_requests','database_bytes'])refused(input(overview,forecast,headroom,{substitute:(v,sha)=>v.quotas.find(q=>q.id===other).proofSha256=sha})[0]);
+ const reused={...forecast,forecastProofSha256:params.overviewSha256};refused(input(overview,reused)[0]);
+ for(const raw of [Buffer.from(params.overviewBytes.toString().replace('"usedSeats": 12','"usedSeats": 0, "usedSeats": 12')),
+  Buffer.from(params.overviewBytes.toString().replace('"usedSeats": 12','"usedSeats": 12.0')),
+  Buffer.from(params.overviewBytes.toString().replace('"usedSeats": 12','"usedSeats": -0')),
+  Buffer.concat([params.overviewBytes,Buffer.from(' ')]),Buffer.from([0xff]),Buffer.alloc(65537)])refused(input(raw)[0]);
+ for(const v of [{...params,overviewSha256:'a'.repeat(64)},{...params,forecastSha256:'b'.repeat(64)},{...params,headroomSha256:'c'.repeat(64)},
+  {...params,coordinator:{...p}},{...params,custody:{...args.custody}},{...params,sourceRoot:'fictional'},{...params,api:{}},
+  {...params,referenceMs:c.capturedAt-1},{...params,referenceMs:start+3600001}])refused(v);
+ const held=await coordinatorFixture(t),hp=await coordinateHeldBackgroundCandidate(held.args);refused({...params,coordinator:hp});
+ const other=await unclaimedBackgroundFixture(t,true);refused({...params,custody:other.args.custody});
+ assert.deepEqual([x.f.calls.length,x.nativeCalls.length,state.queries.length,state.waits.length],calls);
+});
