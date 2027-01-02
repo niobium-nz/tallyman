@@ -338,6 +338,61 @@ Fictional regressions cover corrupt candidate/digest, role swap,
 binding/time drift, unknown-role syntax, forged/held coordinator or
 scope substitution and no additional adapter calls.
 
+### Proposed independent preclaim ledger inventory receipt (design only)
+
+The remaining `ledgerDigest` has a more precise prospective technical
+source than the scalar preclaim counts: the existing recovery inventory
+projection in `RemoteOperations.prepareRecovery` and its independent
+`inventory` validation in `bookmark-recovery-contract.mjs`. It distinguishes
+reservation totals, monthly policies, development cap, paid evidence rows
+and permanent slots. The existing operational prepare command changes
+pause, recovery control and lock before collecting its inventory; it
+must **not** be invoked, reused as a preclaim read, or rerouted to obtain
+this proposal. The later post-restore ledger/barrier contract and actual
+no-paid-replay observation remain separate.
+
+For a future separately qualified independent preclaim read-only producer,
+propose three exact supplied private canonical snapshot records with closed
+fields `schemaVersion:1`, `role:preclaim_ledger_snapshot`, `binding`,
+`phase` (fixed before, after or final), `readbackCompletedAtMs`, and
+`inventory`. The binding is the exact existing preclaim binding; each
+reference identifies the corresponding genuine coordinator control readback
+(and is not itself actual acquisition time). The inventory fields exactly
+match the existing recovery inventory shape: `totals`, `policies`,
+`developmentCap`, `evidence`, `slots`. Require all five independently
+supplied components; do not generate empty arrays from the existing
+zero counts. For this first-ever empty preclaim cohort, reservation totals,
+paid evidence rows and permanent slots must be explicitly supplied empty,
+the full ordered monthly policy rows must match the existing genuine
+readback months, and development cap must match its exact control/phase
+projection. All three inventories must agree; the existing source
+still independently requires zero scans/jobs/reservations/evidence/slots
+and empty markers. An actual producer must independently acquire complete
+known row projections within each original readback bracket, not simply
+assert matching receipt times or reconstruct history. No new query
+implementation or route is proposed by this design.
+
+Propose the complete canonical candidate role receipt fields
+`schemaVersion:1`, `role:ledger`, `binding`, `beforeReceiptDigest`,
+`afterReceiptDigest`, and `snapshots`. The snapshots are a fixed ordered
+before/after/final list of exact supplied canonical snapshot objects and
+their individual full-byte SHA-256 digests. Reject missing, swapped,
+duplicated, altered, wrong-target/time, nonempty or policy/cap-mismatched
+candidate inputs; the outer receipt digest is a distinct link to all three,
+not a single row hash or a scalar count. A future pure fixture checker
+can compare that digest to the existing quiescence candidate's
+`ledgerDigest`, without changing the existing six-link checker's result
+or the actual five-record/epoch/retained-reader refusal behavior.
+
+This is an explicit prospective design choice, not an existing retained
+wire format, actual observation, comprehensive row acquisition, ledger
+proof, owner review, physical queue state, uninterrupted quiet or
+no-paid-replay qualification. The row producer, real native scope and
+clock/receipt provenance would need separate qualification. The existing
+two-raw-role association remains unchanged; actual ledger and ingestion
+witness are still unresolved. No native adapter, operation, storage,
+authority, capture, provider, recovery or gate change is introduced.
+
 ### Scope and open decisions
 
 These are prospective byte-role proposals, not a newly approved producer,
