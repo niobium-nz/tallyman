@@ -38,7 +38,7 @@ shared Free account, not unbounded work, a paid plan or false measurement.
   >=100 representative samples in each required scenario, Free CPU <10 ms at
   reported floor-ms precision and zero CPU-limit failures, auth/isolation,
   anonymous/alternate-host denial, no duplicate/paid provider submissions,
-  #10 real restoration/no-paid-replay/recovery barrier and #12/#13 dependencies.
+  #10 [isolated actual checkpoint/restore/no-paid-replay/recovery barrier test](operations.md#practical-staging-recovery-rehearsal) and #12/#13 dependencies.
   Neither the new review nor an optimistic forecast creates native owner
   review, physical quiet, actual custody, an executable epoch writer or a
   deploy/recovery authority. Preserve all existing operation holds.

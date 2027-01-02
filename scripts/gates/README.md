@@ -42,6 +42,22 @@ Release can supply custody for the one-time resource-global epoch. No live
 fixture, recovery, paid provider calibration or launch follows merely from a
 successful read-only qualification or offline test.
 
+### Staging recovery test scope (owner clarification, 2 January 2027)
+
+For the application recovery part of #10/#11, use the practical isolated
+worker rehearsal in the [operations design](../../docs/design/operations.md#practical-staging-recovery-rehearsal).
+Actual local checkpoint/restore of a disposable synthetic database, recovery
+barrier and re-delivery of newer retained messages is the application test;
+no actual native D1 Time Travel result or deployed measurement follows from it.
+The prospective protected multi-day controller/absolute ingestion-finality
+and physical backlog proof designs above are not required merely to run or
+accept that local test. Do not stop other host workloads. Real scoped staging
+operations still require exact owned target, relevant paused controls, bounded
+quiet observation and known-pressure/anomaly refusal. Existing true production
+incident, quota/rate-limit, representative deployed CPU, isolation, provider and
+activation protections remain; do not reinterpret this decision as a permission
+to bypass an earlier action-specific refusal.
+
 ## Required observations
 
 Record exact tested commit, sealed artifact digest, bundle/assets digest and actual deployed version readback. The CLI verifies all sealed build/migration bytes. Every sampled version must map to that same artifact; fixture binding changes may produce several versions.

@@ -142,6 +142,31 @@ A restore procedure must prevent duplicate provider spend:
 4. Reconcile restored jobs against provider task history and the preserved incident record. Old queue messages may refer to newer, already charged attempts that the restored database no longer remembers. Treat those outcomes as unknown; do not replay them. Keep a recovery barrier for all affected schedule slots before restoring consumer access.
 5. Bind the verified database, confirm private read-only dashboard behavior, and resume only future eligible scans. Retain the incident and reconciliation record privately.
 
+### Practical staging recovery rehearsal
+
+The owner clarified [#10](https://github.com/niobium-nz/tallyman/issues/10)
+and [#11](https://github.com/niobium-nz/tallyman/issues/11) on 2 January 2027:
+use a simple bounded isolated test on the connected worker, with a disposable
+synthetic database, actual retained checkpoint and local earlier-state restore,
+the real application recovery barrier and newer synthetic Queue message
+re-delivery. Confirm no duplicate paid intent, preserved reservations, evidence
+and slot blocks, restored integrity, both controls stopped, and no external
+provider credentials/calls. The local process owns only its private test files;
+observe its resource use without pausing other agents or requiring host-wide
+idleness. A local test can qualify the application recovery behavior without
+proving actual Cloudflare D1 Time Travel service behavior.
+
+For any separately permitted real staging exercise, confirm the exact owned
+target and relevant stopped controls, bounded drain/quiet observation, no
+known pressure/anomaly and synthetic provider-disabled operation; honestly
+record unavailable telemetry. Absolute account-wide quiet, ingestion-finality
+or a new elaborate controller/custody proof is not a prerequisite for the
+isolated rehearsal. Retain existing actual staged workload, CPU, access and
+budget gates. This is not permission for a native refused operation or an
+actual production restore. The strict production incident runbook (including
+established earlier invocation completion under the external lock before
+in-place restore) and downstream paid calibration remain unchanged.
+
 Apply the confirmed 13-month result-retention policy in the detailed design. Purge in bounded indexed batches and keep configuration/accounting information needed to explain retained history. Before deleting data, show the affected date range and count. D1 recovery history expires on its seven-day window and may retain deleted records until then. Provider collection, historical retention, and display terms have been confirmed for this baseline; request a new review only if those terms or the intended use materially change.
 
 ## Incident playbook and maintenance

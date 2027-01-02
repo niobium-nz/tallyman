@@ -63,7 +63,7 @@ These decisions are accepted and must not be presented as unanswered approvals i
 | Pilot | Identity, centre, keywords, opening hours and licensed use/retention confirmed. |
 | Retention and operations | 13 months and owner responsibility for alerts confirmed. Independent backups are not required. D1 Time Travel and restore rehearsal remain in scope. |
 | Performance | Advisory HTTP API p95 goal of 5 seconds. Correctness, cost and low maintenance take priority; platform CPU limits remain mandatory. |
-| Release validation | Verify actual deployed CPU, provider completeness, Access routing and recovery. Optimize within Free first; any paid plan remains a separate owner decision. |
+| Release validation | Verify actual deployed CPU, provider completeness and Access routing; verify application recovery with the [practical isolated worker rehearsal](operations.md#practical-staging-recovery-rehearsal). Distinguish local recovery from native Cloudflare service proof. Optimize within Free first; any paid plan remains a separate owner decision. |
 
 ## Remaining implementation prerequisites
 
