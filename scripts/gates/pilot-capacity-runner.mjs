@@ -34,11 +34,11 @@ export async function runPilotCapacity({env=process.env,ghFetch=fetch,evidenceFe
  const observed=await pilotPlanReadiness({env:context,api,ghFetch,statusFetch,analyticsFetch,now:()=>Math.floor(now()/1000),...(load?{load}:{})});
  check(observed.source.commit===identity.commit&&observed.source.runId!==identity.runId,'pilot_capacity_source_mismatch');
  const captured=now();
- const capacity=buildPilotCapacityReview({observation:observed.observation,databaseCount:observed.databaseCount,now:captured});
+ const capacity=buildPilotCapacityReview({observation:observed.observation,databaseInventory:observed.databaseInventory,now:captured});
  const ledgerReasons=pilotLedgerDisposition(observed.ledger,observed.planClock,Math.floor(captured/1000));
  const disposition=capacity.disposition==='known_pressure'?'blocked_known_pressure':ledgerReasons.length?'defer_ledger_or_utc_window':'pending_independent_review';
  const privateReport={schemaVersion:1,operation:'staging_pilot_capacity_preparation',identity,source:observed.source,targetDigest:observed.targetDigest,
-  capturedAt:captured,observation:observed.observation,databaseCount:observed.databaseCount,planClock:observed.planClock,ledger:observed.ledger,
+  capturedAt:captured,observation:observed.observation,databaseInventory:observed.databaseInventory,planClock:observed.planClock,ledger:observed.ledger,
   capacity:capacity.review,counts:capacity.counts,ledgerReasons,disposition,headroomReviewed:false,activationReady:false,deployedAcceptance:'not_evaluated'};
  const bytes=Buffer.from(JSON.stringify(privateReport,null,2)+'\n');
  await fence();

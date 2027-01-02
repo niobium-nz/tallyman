@@ -14,11 +14,10 @@ import { verifyProtection, stagingReadinessContext, stagingStatusDiagnosticConte
 import { isMain } from '../release/common.mjs';
 import { inspectFixtureQueue } from './queue-readonly.mjs';
 import { expectedSchema } from './schema-readonly.mjs';
-import { captureUsage } from '../ops/usage-capture.mjs';
+import { captureUsage, capturePilotUsage } from '../ops/usage-capture.mjs';
 import { checkHealth } from '../ops/health.mjs';
 import { verifyCustodyProtection, verifyArchiveQualificationProtection } from './custody-protection.mjs';
 import { deriveEpochTargetDigest, verifyOrdinaryEpochGuard } from './epoch-guard.mjs';
-import { projectPilotDatabaseCount } from './pilot-capacity-plan.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const repository = 'niobium-nz/tallyman';
@@ -277,7 +276,7 @@ async function observeReadiness({ env=process.env, api, ghFetch=fetch, statusFet
   const inventory=await phase('database_inventory',async()=>{
     const expected=await schemaInventory();
     const objects=normalizeInventory(await fixedRead(connection,accountId,state,'schema',[],!!diagnostic||pilotPlan));
-    const migrations=await fixedRead(connection,accountId,state,'migrations',[],!!diagnostic);
+    const migrations=await fixedRead(connection,accountId,state,'migrations',[],!!diagnostic||pilotPlan);
     check(same(objects,expected.objects) && same(migrations.map(row=>row.name),expected.paths),'database_inventory');
     return { migrationCount:expected.paths.length,indexCount:objects.filter(row=>row.type==='index').length };
   });
@@ -336,16 +335,12 @@ async function observeReadiness({ env=process.env, api, ghFetch=fetch, statusFet
     return r;
   };
   const ledger=pilotPlan?await phase('usage',readPilotLedger):null;
-  const databaseCount=pilotPlan?await phase('usage',async()=>{
-    const observedAt=now();let e;
-    try{e=await reads.request('GET',`/accounts/${accountId}/d1/database`,undefined,{page:1,per_page:50});}
-    catch(error){return {unknown:error?.status===401||error?.status===403?'permission_denied':'unavailable'};} // Optional point read, no permission expansion.
-    return projectPilotDatabaseCount(e,state.database,peer.database,observedAt);
-  }):null;
-  const observation=strict&&!pilotPlan?null:await phase('usage',()=>captureUsage({
+  const capture=strict&&!pilotPlan?null:await phase('usage',()=>(pilotPlan?capturePilotUsage:captureUsage)({
     api:reads,accountId,manifest:state,peer,now,queueAnalytics:{token,fetcher:analyticsFetch},
     ...(pilotPlan?{workerAnalytics:{token,fetcher:analyticsFetch}}:{}),
   }));
+  const observation=pilotPlan?capture.observation:capture;
+  const databaseInventory=pilotPlan?capture.inventory:null;
   await phase('final_readback',async()=>{
     check(await inspect()===version,'final_readback');
     const finalQueue=await inspectFixtureQueue({api:reads,accountId,state,allowUnknownPause:true});
@@ -366,7 +361,7 @@ async function observeReadiness({ env=process.env, api, ghFetch=fetch, statusFet
     return Object.freeze({ok:true,operation:'staging_status_diagnostic',baselineReads:1,additionalReads:10,activationReady:false,quotaHeadroom:'not_qualified',deployedAcceptance:'not_evaluated',physicalQuiescence:'not_evaluated'});
   }
   if(pilotPlan)return {source:{commit:record.commit,runId:record.runId,runAttempt:record.runAttempt,artifactDigest:record.artifactDigest,versionId:version,recordDigest:record.recordDigest},
-    targetDigest:epoch.targetDigest,observation,databaseCount,planClock,ledger};
+    targetDigest:epoch.targetDigest,observation,databaseInventory,planClock,ledger};
   if(strict) return {
     ...(custody?{...epoch,repositoryId:identity.repositoryId}:{}),
     source:{ commit:record.commit,runId:record.runId,runAttempt:record.runAttempt,artifactDigest:record.artifactDigest,versionId:version },

@@ -146,8 +146,10 @@ The first implementation is **Protected staging pilot capacity preparation**:
 manual exact main/staging attempt 1, `unclaimed-v1`, actual native run step,
 existing paused readiness/epoch absence and two equal source/control/ledger
 readbacks. Fixed current UTC usage capture uses existing read-only D1/Queue/
-Worker/log readers, complete inventory where genuinely available; missing
-Access aggregate stays explicit unknown, never inferred from user lists.
+Worker/log readers and a single strict existing native D1 inventory page for
+all three point roles. Coherent partial observed count/size lower bounds
+can still refuse known pressure, never become complete; contradictory
+responses stay unknown. Missing Access aggregate stays explicit unknown, never inferred from user lists.
 The new fixed D1 aggregate SELECT includes actual current month/development
 recovery offsets and distinct paid intents. No Cloudflare mutation. It stores
 one small immutable current plan in the already-approved private evidence

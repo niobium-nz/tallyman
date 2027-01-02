@@ -24,40 +24,75 @@ const metricKeys=Object.freeze({account_requests:'accountDynamicRequests',accoun
  account_d1_bytes:'accountDatabaseBytes',application_queue_operations:'queueOperations',application_d1_rows_read:'d1RowsRead',
  application_d1_rows_written:'d1RowsWritten',database_bytes:'databaseBytes'});
 const scale=t=>{check(nat(t)&&t>0&&Number.isSafeInteger(t*1000));return t*1000;};
-export function projectPilotDatabaseCount(envelope,stage,peer,observedAt){
+export function projectPilotDatabaseInventory(envelope,stage,peer,observedAt){
  const r=envelope?.result,i=envelope?.result_info;
- // Same one complete fixed D1 inventory, never infer a database count from
- // partial daily insights or Access users. No name or ID in the result.
+ // One actual native page, strict on recognized contradictions. Coherent
+ // partial rows are a lower bound, never a complete account inventory.
  const clean=v=>object(v)&&(!Object.hasOwn(v,'truncated')||v.truncated===false)&&
   (!Object.hasOwn(v,'error')||v.error===null)&&(!Object.hasOwn(v,'success')||v.success===true)&&
   ['errors','messages'].every(k=>!Object.hasOwn(v,k)||Array.isArray(v[k])&&v[k].length===0);
  if(!(clean(envelope)&&clean(i)&&envelope.success===true&&Array.isArray(r)&&r.length<=50&&
-  i.page===1&&i.count===r.length&&i.total_count===r.length&&i.total_pages===1&&
+  i.page===1&&i.count===r.length&&nat(i.total_count)&&i.total_count>=r.length&&nat(i.total_pages)&&i.total_pages>=1&&
+  i.total_pages===Math.max(1,Math.ceil(i.total_count/50))&&r.length===Math.min(50,i.total_count)&&
   (!Object.hasOwn(i,'per_page')||i.per_page===50)&&r.every(x=>clean(x)&&typeof x.uuid==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(x.uuid)&&typeof x.name==='string'&&x.name.length>0&&x.name.length<=128)&&
-  new Set(r.map(x=>x.uuid)).size===r.length&&new Set(r.map(x=>x.name)).size===r.length))return null;
- check(stage.id!==peer.id&&stage.name!==peer.name&&[stage,peer].every(m=>r.some(x=>x.uuid===m.id&&x.name===m.name)),'pilot_capacity_inventory_target');
- return { used:r.length, observedAt:scale(observedAt) };
+  new Set(r.map(x=>x.uuid)).size===r.length&&new Set(r.map(x=>x.name)).size===r.length))return {unknown:'incomplete'};
+ const complete=i.total_pages===1&&i.total_count===r.length;
+ check(stage.id!==peer.id&&stage.name!==peer.name,'pilot_capacity_inventory_target');
+ for(const m of [stage,peer]){
+  const matches=r.filter(x=>x.uuid===m.id||x.name===m.name);
+  check(matches.length<=1&&matches.every(x=>x.uuid===m.id&&x.name===m.name)&&(!complete||matches.length===1),'pilot_capacity_inventory_target');
+ }
+ const sizes=r.filter(x=>nat(x.file_size)).map(x=>x.file_size);
+ const total=sizes.length?sizes.reduce((a,b)=>a+b,0):null;
+ check(total===null||nat(total),'pilot_capacity_inventory_size');
+ const owned=r.find(x=>x.uuid===stage.id);
+ return {observedAt:scale(observedAt),count:{lowerBound:r.length,complete},
+  accountBytes:{lowerBound:total,complete:complete&&sizes.length===r.length},
+  databaseBytes:nat(owned?.file_size)?owned.file_size:null};
 }
-export function buildPilotCapacityReview({observation,databaseCount=null,now}){
+export function buildPilotCapacityReview({observation,databaseInventory={unknown:'not_collected'},now}){
  check(nat(now)&&now>0);
  const o=parseUsageObservation(observation,Math.floor(now/1000));
  check(o.environment==='staging'&&o.workerName==='tallyman-staging');
- const capturedAt=scale(o.capturedAt);
+ const capturedAt=scale(o.capturedAt),inventoryUnknown=exact(databaseInventory,['unknown']);
+ const inventoryReason=inventoryUnknown?databaseInventory.unknown:'incomplete';
+ let partialPressure=false;
+ if(inventoryUnknown)check(['not_collected','permission_denied','unavailable','incomplete'].includes(inventoryReason));
+ else{
+   const d=databaseInventory;
+   check(exact(d,['observedAt','count','accountBytes','databaseBytes'])&&nat(d.observedAt)&&d.observedAt>0&&d.observedAt<=capturedAt&&
+    exact(d.count,['lowerBound','complete'])&&nat(d.count.lowerBound)&&d.count.lowerBound<=50&&typeof d.count.complete==='boolean'&&(!d.count.complete||d.count.lowerBound>=2)&&
+    exact(d.accountBytes,['lowerBound','complete'])&&(d.accountBytes.lowerBound===null||nat(d.accountBytes.lowerBound))&&
+    typeof d.accountBytes.complete==='boolean'&&(!d.accountBytes.complete||d.count.complete&&d.accountBytes.lowerBound!==null)&&
+    (d.databaseBytes===null||nat(d.databaseBytes)&&d.accountBytes.lowerBound!==null&&d.accountBytes.lowerBound>=d.databaseBytes),'pilot_capacity_inventory_invalid');
+   partialPressure=d.count.lowerBound+PILOT_FORECAST.account_d1_databases>=QUOTAS.account_d1_databases.limit||
+    d.accountBytes.lowerBound!==null&&d.accountBytes.lowerBound+PILOT_FORECAST.account_d1_bytes>=QUOTAS.account_d1_bytes.limit;
+ }
  const quotas=Object.entries(QUOTAS).map(([id,q])=>{
   const common={id,scope:q.scope,plannedAdditional:PILOT_FORECAST[id]};
   const unknown=(source,reason)=>({...common,source,quality:'unknown',coverage:'unknown',reason,observedAt:null,windowStart:null,windowEnd:null,used:null});
   if(id==='account_access_seats')return unknown('unavailable','not_collected');
   if(id==='account_d1_databases'){
-   if(databaseCount===null)return unknown('native_d1_inventory','incomplete');
-   if(exact(databaseCount,['unknown'])&&['permission_denied','unavailable'].includes(databaseCount.unknown))
-    return unknown('native_d1_inventory',databaseCount.unknown);
-   check(exact(databaseCount,['used','observedAt'])&&nat(databaseCount.used)&&nat(databaseCount.observedAt));
+   if(inventoryUnknown||!databaseInventory.count.complete)return unknown('native_d1_inventory',inventoryReason);
+   const {count,observedAt}=databaseInventory;
    return {...common,source:'native_d1_inventory',quality:'measured',coverage:'complete',reason:null,
-    observedAt:databaseCount.observedAt,windowStart:databaseCount.observedAt,windowEnd:databaseCount.observedAt,used:databaseCount.used};
+    observedAt,windowStart:observedAt,windowEnd:observedAt,used:count.lowerBound};
   }
   const metric=o.metrics[metricKeys[id]];
   check(metric!==undefined);
   const source=metric.source==='cloudflare_d1_database_inventory'?'native_d1_inventory':metric.source;
+  // All storage point roles use the same strict native page, never legacy
+  // per-call storage claims with a contradictory response envelope.
+  if(id==='database_bytes'||id==='account_d1_bytes'){
+   const used=inventoryUnknown?null:id==='database_bytes'?databaseInventory.databaseBytes:
+    databaseInventory.accountBytes.complete?databaseInventory.accountBytes.lowerBound:null;
+   check(used===null?metric.quality==='unknown':metric.source==='cloudflare_d1_database_inventory'&&metric.quality==='measured'&&
+    metric.coverage==='complete'&&metric.value===used&&scale(metric.windowStart)===databaseInventory.observedAt&&scale(metric.windowEnd)===databaseInventory.observedAt,
+    'pilot_capacity_storage_mismatch');
+   if(used===null)return unknown('native_d1_inventory',inventoryReason);
+   const t=databaseInventory.observedAt;return {...common,source:'native_d1_inventory',quality:'measured',coverage:'complete',reason:null,
+    observedAt:t,windowStart:t,windowEnd:t,used};
+  }
   if(metric.quality==='unknown')return unknown(source,metric.reason);
   // Preserve even stale known applicable UTC-day pressure. Never zero-fill.
   const time=scale(metric.observedAt),start=scale(metric.windowStart),end=scale(metric.windowEnd);
@@ -68,7 +103,7 @@ export function buildPilotCapacityReview({observation,databaseCount=null,now}){
    observedAt:q.daily?time:end,windowStart:start,windowEnd:end,used:metric.value};
  });
  const review={schemaVersion:2,environment:'staging',capacityPolicy:CAPACITY_POLICY,capturedAt,quotas};
- try {const {counts}=validateRiskManagedCapacity(review,{now,jobs:245});return {review,counts,disposition:'pending_independent_review'};}
+ try {const {counts}=validateRiskManagedCapacity(review,{now,jobs:245});return {review,counts,disposition:partialPressure?'known_pressure':'pending_independent_review'};}
  catch(error){if(error?.code==='risk_managed_capacity_known_pressure')return {review,counts:null,disposition:'known_pressure'};throw error;}
 }
 export function pilotLedgerDisposition(ledger,planClock,now){

@@ -688,7 +688,8 @@ async function pilotFixture(){
 test('pilot actual preparation reads exact native scope, explicit unclaimed/paused controls and current aggregate ledger; no effect',async()=>{
  const p=await pilotFixture(),r=await p.run();
  assert.equal(r.source.commit,COMMIT);assert.equal(r.source.runId,RID);assert.equal(r.observation.environment,'staging');
- assert.deepEqual(r.databaseCount,{used:2,observedAt:NOW*1000});assert.equal(p.reads(),2);assert.deepEqual(r.ledger,p.ledger);
+ assert.deepEqual(r.databaseInventory,{observedAt:NOW*1000,count:{lowerBound:2,complete:true},accountBytes:{lowerBound:24576,complete:true},databaseBytes:12288});
+ assert.equal(p.f.calls.filter(c=>c[0]==='GET'&&c[1].endsWith('/d1/database')).length,1);assert.equal(p.reads(),2);assert.deepEqual(r.ledger,p.ledger);
  assert.equal(r.planClock.day,START);assert.equal(r.planClock.plannedAt,NOW+900);
  assert.equal(p.f.calls.filter(c=>c[0]==='STATUS').length,1);
 });
@@ -717,4 +718,18 @@ test('pilot fixed aggregate ledger includes all development/month recovery offse
   }}});
   assert.deepEqual({...r.ledger},{development_cap:1000000,development_reserved:1000,monthly_cap:1000000,monthly_reserved:1000,paid_attempts_today:1});
  }finally{db.close();}
+});
+
+test('pilot migration inventory contradicting native success or write metadata refuses before health/usage',async()=>{
+ for(const mutate of [e=>e.success=false,e=>e.truncated=true,e=>e.result[0].meta={rows_written:1}]){
+  const p=await pilotFixture(),original=p.args.api.request;
+  await assert.rejects(p.run({api:{...p.args.api,async request(...args){const r=await original(...args);if(args[2]?.sql?.includes('FROM d1_migrations'))mutate(r);return r;}}}),/database_inventory/);
+  assert.equal(p.reads(),0);assert.equal(p.f.calls.filter(c=>c[0]==='STATUS').length,0);
+ }
+});
+test('pilot one strict native storage read refuses contradictory low byte projection and preserves unknown',async()=>{
+ const p=await pilotFixture(),original=p.args.api.request;
+ const r=await p.run({api:{...p.args.api,async request(...args){const value=await original(...args);if(args[0]==='GET'&&args[1].endsWith('/d1/database')){value.errors=[{code:1}];value.result[0].file_size=1;}return value;}}});
+ assert.deepEqual(r.databaseInventory,{unknown:'incomplete'});assert.equal(r.observation.metrics.databaseBytes.quality,'unknown');assert.equal(r.observation.metrics.accountDatabaseBytes.value,null);
+ assert.equal(p.f.calls.filter(c=>c[0]==='GET'&&c[1].endsWith('/d1/database')).length,1);
 });

@@ -8,6 +8,7 @@ import { privatePath, writePrivateJSON } from '../gates/private-files.mjs';
 import { readWorkerAnalytics } from './worker-analytics.mjs';
 import { readQueueAnalytics } from './queue-analytics.mjs';
 import { D1_DAILY_REPORT_LIMIT, projectReportedD1DailyUsage } from './d1-daily-usage-projection.mjs';
+import { projectPilotDatabaseInventory } from '../gates/pilot-capacity-plan.mjs';
 import { parseUsageObservation, USAGE_METRICS } from '../../src/worker/usage.ts';
 
 const DAY = 86400;
@@ -54,7 +55,7 @@ async function verifyTarget(api, account, manifest, peer) {
   check(object(queue) && queue.queue_id === state.queue.id && queue.queue_name === state.queue.name,
     'capture_queue_identity_mismatch');
 }
-async function captureStorage(api, account, manifest, peer, metrics, now) {
+async function captureStorage(api, account, manifest, peer, metrics, now, pilot=false) {
   const keys = ['databaseBytes', 'accountDatabaseBytes'];
   const queried = now();
   let envelope;
@@ -62,7 +63,15 @@ async function captureStorage(api, account, manifest, peer, metrics, now) {
     // Free accounts have a small database limit. Never silently sum a page or
     // chase a moving multi-page inventory. Require explicit completeness.
     envelope = await api.request('GET', `${account}/d1/database`, undefined, { page: 1, per_page: 50 });
-  } catch (error) { mark(metrics, keys, D1, failureReason(error)); return; }
+  } catch (error) { const reason=failureReason(error);mark(metrics, keys, D1, reason);return pilot?{unknown:reason}:undefined; }
+  if(pilot){
+    const inventory=projectPilotDatabaseInventory(envelope,manifest.database,peer.database,queried);
+    if(Object.hasOwn(inventory,'unknown')){mark(metrics,keys,D1,inventory.unknown);return inventory;}
+    const put=(name,value)=>{metrics[name]=value===null?unknown(name,D1,'incomplete'):known(name,D1,'measured','complete',value,queried,queried,now());};
+    put('databaseBytes',inventory.databaseBytes);
+    put('accountDatabaseBytes',inventory.accountBytes.complete?inventory.accountBytes.lowerBound:null);
+    return inventory;
+  }
   const rows = envelope?.result, info = envelope?.result_info;
   if (!Array.isArray(rows) || !object(info) || !integer(info.total_count) ||
       info.total_count !== rows.length || rows.length > 50 ||
@@ -161,13 +170,13 @@ async function workerIdentity(api, account, manifest) {
     Array.isArray(script.tags) && script.tags.includes(manifest.ownership.marker), 'capture_worker_identity_mismatch');
   return script.tag;
 }
-export async function captureUsage({ api, accountId, manifest, peer, now = seconds, queueAnalytics, workerAnalytics }) {
+async function captureUsageInternal({ api, accountId, manifest, peer, now = seconds, queueAnalytics, workerAnalytics },pilot=false) {
   check(/^[a-f0-9]{32}$/i.test(accountId ?? ''), 'capture_account_invalid');
   validateManifest(peer, peer.environment);
   const account = '/accounts/' + accountId, start = now();
   await verifyTarget(api, account, manifest, peer);
   const metrics = Object.fromEntries(Object.keys(USAGE_METRICS).map(key => [key, unknown(key)]));
-  await captureStorage(api, account, manifest, peer, metrics, now);
+  const inventory=await captureStorage(api, account, manifest, peer, metrics, now,pilot);
   await captureD1Usage(api, account, manifest, peer, metrics, now);
   await captureLogs(api, account, manifest.workerName, metrics, now);
   // Optional because the existing operations token may not have Analytics
@@ -206,8 +215,14 @@ export async function captureUsage({ api, accountId, manifest, peer, now = secon
   const capturedAt = now();
   check(integer(start) && integer(capturedAt) && capturedAt >= start && capturedAt - start <= 3600 &&
     Math.floor(start / DAY) === Math.floor(capturedAt / DAY), 'capture_window_changed');
-  return parseUsageObservation({ version: 1, environment: manifest.environment, databaseId: manifest.database.id,
+  const observation=parseUsageObservation({ version: 1, environment: manifest.environment, databaseId: manifest.database.id,
     workerName: manifest.workerName, queueId: manifest.queue.id, capturedAt, metrics }, capturedAt);
+  return pilot?{observation,inventory}:observation;
+}
+export function captureUsage(options){return captureUsageInternal(options);}
+export function capturePilotUsage(options){
+  check(options?.manifest?.environment==='staging'&&options?.peer?.environment==='production','capture_pilot_target');
+  return captureUsageInternal(options,true);
 }
 export function parseArguments(argv) {
   const args = {};
