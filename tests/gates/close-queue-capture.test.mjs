@@ -41,6 +41,13 @@ test('sink drift cannot prevent exact owned Queue pause and Cron removal; no acc
   assert.equal(f.remote.queue.settings.delivery_paused,true);assert.equal(f.db.prepare('SELECT scans_paused FROM operational_control').get().scans_paused,1);
   assert.equal(f.remote.version,version);assert.deepEqual(f.remote.settings,settings);assert.equal(immutable(f),before);
 });
+test('known exceptional aggregate does not block safe owned closure; actual capture qualification is separate',async t=>{
+ const f=await setupQueueCaptureClose(t);
+ f.db.prepare('INSERT INTO audit_events VALUES(?,?,?,?,?)').run('queue-anomaly','queue_unreserved_delivery','queue-accounting',f.activation.createdAt,'{}');
+ const result=await beginQueueCaptureClose(f.options);
+ assert.equal(result.state,'paused');assert.deepEqual(f.remote.closeWrites,['database','cron','queue','paused']);
+ assert.equal(f.remote.queue.settings.delivery_paused,true);assert.deepEqual(f.remote.cron,[]);
+});
 test('fresh owner quiescence closes an exact fixed capture window and passes full private facts consistency', async t => {
   const f = await setupClosedQueueCapture(t), closed = f.closed;
   assert.deepEqual(closed, await f.read('result.json', true));

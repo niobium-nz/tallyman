@@ -183,9 +183,20 @@ after debit must not introduce retries. Preserve existing normal and
 lost-hint/duplicate/recovery/capture fixture behavior, including
 unqualified anomalous gate results and exact old receipt shapes.
 Check retention only removes old eligible debits; ordinary CPU and
-D1/Queue operational acceptance remain separately unqualified. Review
-this exact design before code; no actual delivery, external service,
-new release or gate-policy change follows.
+D1/Queue operational acceptance remain separately unqualified. Reviewed
+candidate source includes the existing qualified post-closure Queue facts read's fixed same-snapshot, index-backed presence check for any
+`queue_unreserved_delivery` from the exact owned activation start through
+its durable closure-completion second, inclusive. This is not an additional
+request or raw event export; a known unlinked aggregate refuses qualification
+at either readback. Existing safe owned pause/closure reads are unaffected,
+so an anomaly does not prevent containment. The existing supplied workload
+verifier refuses nonnormal audit event types and anomalous/incomplete or
+wrong-sized invocation records; the separate pilot candidate requires all
+245 exact successful batch-one records. Its future actual evidence producer
+must also retain known aggregate anomaly evidence for that precise pilot
+window rather than assume absence from linked jobs. No new producer or
+actual gate, acquisition, delivery, external service or release follows.
+The exact source and tests require independent review.
 
 ### Database write and storage estimates
 

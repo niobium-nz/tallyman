@@ -1,6 +1,6 @@
 import { TallymanRepository, type StoredOutcome } from '../db/repository';
 import { buildLiveTask, collectLive, createFixtureTransport, credentialsValid, type ProviderCredentials, type ProviderJob, type ProviderResult } from '../provider';
-import { reserveDeliveryOperations } from './dispatcher';
+import { reserveDeliveryOperations, recordExceptionalDeliveryOperations } from './dispatcher';
 import { recoveryLocked, stagingBenchmarkExpired, validateEnvironment, type Env, type JobMessage } from './env';
 import { lostHintAckId, lostHintDropId, publicationIdValid, type LostHintRecord } from '../db/lost-hint';
 import type { QueueApiObservation } from './queue-api-observation';
@@ -50,7 +50,7 @@ export async function consumeBatch(batch: MessageBatch<JobMessage>, env: Env, op
   const clock = options.now ?? (() => Math.floor(Date.now() / 1000));
   const repository = options.repository ?? new TallymanRepository(env.DB);
   const [message, ...extra] = batch.messages;
-  let acknowledged = false;
+  let acknowledged = false, deliveryReservationUnconfirmed = false;
   const invokeAck = (item: Message<JobMessage>): void => {
     observation?.ackAttempted(); item.ack(); observation?.ackReturned();
   };
@@ -76,15 +76,43 @@ export async function consumeBatch(batch: MessageBatch<JobMessage>, env: Env, op
       for (const item of batch.messages) invokeAck(item);
       workload.reason = recoveryLocked(env) ? 'recovery_locked' : 'benchmark_expired'; return;
     }
-    for (const item of extra) invokeRetry(item, 60);
     if (!message) { workload.reason = 'empty_batch'; return; }
-    if (!isMessage(message.body)) { ack('other_ack', false, 'invalid_message'); return; }
+    // The native batch limit is 100. Impossible larger input cannot start
+    // database/accounting or provider work and does not enter an extra loop.
+    if (batch.messages.length > 100) { retry(120, 'invalid_batch_size'); return; }
+    if (extra.length) {
+      const accounted = await recordExceptionalDeliveryOperations(repository, extra.length, 'extra_batch', clock());
+      // Some extras may already have received a retry if expiry is observed
+      // during the loop. Acknowledge only the still-unhandled messages, never
+      // issue a second Queue action for an already handled extra.
+      for (let index = 0; index < extra.length; index++) {
+        if (expired()) {
+          for (const item of extra.slice(index)) invokeAck(item);
+          return;
+        }
+        invokeRetry(extra[index]!, 60);
+      }
+      if (expired()) return;
+      if (!accounted) { ack('other_ack', false, 'extra_batch_accounting_unconfirmed'); return; }
+    }
+    if (expired()) return;
+    if (!isMessage(message.body)) {
+      const accounted = await recordExceptionalDeliveryOperations(repository, 1, 'invalid_message', clock());
+      if (expired()) return;
+      ack('other_ack', false, accounted ? 'invalid_message' : 'invalid_message_accounting_unconfirmed'); return;
+    }
     const body = message.body, publicationId = body.version === 2 ? body.publicationId : null;
     workload.jobId = body.jobId; workload.scanId = body.scanId; workload.publicationId = publicationId;
     if (expired()) return;
-    workload.deliveryId = await reserveDeliveryOperations(repository, body.jobId, clock(), publicationId);
+    try { workload.deliveryId = await reserveDeliveryOperations(repository, body.jobId, clock(), publicationId); }
+    catch { deliveryReservationUnconfirmed = true; throw new Error('delivery_reservation_unconfirmed'); }
     if (expired()) return;
-    if (!workload.deliveryId) { ack('other_ack', false, 'delivery_budget'); return; }
+    if (!workload.deliveryId) {
+      // Only the confirmed zero-row normal reservation can reach this path.
+      const accounted = await recordExceptionalDeliveryOperations(repository, 1, 'delivery_budget', clock());
+      if (expired()) return;
+      ack('other_ack', false, accounted ? 'delivery_budget' : 'delivery_budget_accounting_unconfirmed'); return;
+    }
     const existing = await repository.getJob(body.jobId);
     if (expired()) return;
     if (!existing || existing.scan_id !== body.scanId) { ack('other_ack', false, 'missing_or_mismatched_job'); return; }
@@ -194,6 +222,6 @@ export async function consumeBatch(batch: MessageBatch<JobMessage>, env: Env, op
       !saved ? 'result_unconfirmed' : options.collect ? 'test_injected_transport' : null);
   } catch {
     // A failed/ambiguous DB acknowledgement never authorizes a provider replay.
-    if (message && !expired()) retry(120, 'consumer_error');
+    if (message && !expired()) retry(120, deliveryReservationUnconfirmed ? 'delivery_reservation_unconfirmed' : 'consumer_error');
   } finally { emitQueueWorkload(env, workload); }
 }

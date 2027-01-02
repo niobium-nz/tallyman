@@ -110,7 +110,7 @@ function rows(table, columns, where = '', order = 'id') {
   return `json((SELECT json_group_array(json_object(${columns.map(key => `'${key}',${key}`).join(',')}))
     FROM(SELECT ${columns.join(',')} FROM ${table}${where ? ` WHERE ${where}` : ''} ORDER BY ${order} LIMIT 5001)))`;
 }
-function captureQuery(c) {
+function captureQuery(c, accountingThrough) {
   const { prepared, claims, activation, resume, source } = c;
   const scans = 'IN(SELECT value FROM wanted_scans)', configs = 'IN(SELECT value FROM wanted_configs)';
   const armId = lostHintArmId(prepared.approvalId), markerIds = [prepared.approvalId, claims.profile.journalId,
@@ -140,23 +140,32 @@ function captureQuery(c) {
     unrelatedJobs: `(SELECT COUNT(*) FROM jobs WHERE state IN('pending','claimed','request_started') AND scan_id NOT ${scans})`,
     unrelatedScans: `(SELECT COUNT(*) FROM scans WHERE state IN('planned','running') AND id NOT ${scans})`,
     recoveredJobs: `(SELECT COUNT(*) FROM recovery_evidence WHERE job_id IN(SELECT id FROM jobs WHERE scan_id ${scans}))`,
+    // Only qualified post-closure evidence includes this bounded index-backed
+    // existence check. Safe pause/closure must not depend on its result.
+    ...(accountingThrough === undefined ? {} : { accountingAnomaly: `(SELECT EXISTS(SELECT 1 FROM audit_events
+      WHERE event_type='queue_unreserved_delivery' AND created_at>=? AND created_at<=?))` }),
   };
   const object = values => `json_object(${Object.entries(values).map(([key, value]) => `'${key}',${value}`).join(',')})`;
   return { sql: `WITH wanted_scans AS(SELECT value FROM json_each(?)),wanted_configs AS(SELECT value FROM json_each(?)),
     wanted_businesses AS(SELECT value FROM json_each(?)) SELECT json_object('rows',${object(data)},'extra',${object(extra)}) AS snapshot`,
   params: [JSON.stringify(prepared.scanIds), JSON.stringify(prepared.configIds), JSON.stringify(prepared.businessIds),
     JSON.stringify(markerIds), prepared.approvalId, source.release.originalId, prepared.request.release.versionId, source.release.originalId,
-    JSON.stringify(Object.values(queueCloseIds(prepared.approvalId))), prepared.approvalId] };
+    JSON.stringify(Object.values(queueCloseIds(prepared.approvalId))), prepared.approvalId,
+    ...(accountingThrough === undefined ? [] : [activation.createdAt, accountingThrough])] };
 }
 /** One bounded D1 snapshot; no pause, mutation or quiescence claim. */
-export async function inspectQueueCaptureState(c, { paused } = {}) {
+export async function inspectQueueCaptureState(c, { paused, accountingThrough } = {}) {
   check(paused === undefined || typeof paused === 'boolean', 'queue_close_invalid_pause');
-  const query = captureQuery(c), result = await c.operator.query(query.sql, query.params);
+  check(accountingThrough === undefined || paused === true && Number.isSafeInteger(c.activation.createdAt) && c.activation.createdAt > 0 &&
+    Number.isSafeInteger(accountingThrough) && accountingThrough >= c.resume.createdAt && accountingThrough >= c.activation.createdAt &&
+    accountingThrough <= c.now(), 'queue_accounting_window_invalid');
+  const query = captureQuery(c, accountingThrough), result = await c.operator.query(query.sql, query.params);
   check(result.length === 1 && typeof result[0].snapshot === 'string' && Buffer.byteLength(result[0].snapshot) <= 2097152,
     'queue_close_snapshot_unavailable');
   const raw = result[0].snapshot, snapshot = JSON.parse(raw), { rows: data, extra } = snapshot;
   check([...Object.values(data), ...Object.values(extra)].every(value => !Array.isArray(value) || value.length <= 5000),
     'queue_close_snapshot_limit');
+  if (accountingThrough !== undefined) check(extra.accountingAnomaly === 0, 'queue_accounting_anomaly');
   await validateCompletedQueueCohort({ ...c, rows: data, now: c.now() });
   check(data.control.length === 1 && data.control[0].id === 1 &&
     (paused === undefined || data.control[0].scans_paused === Number(paused)) &&

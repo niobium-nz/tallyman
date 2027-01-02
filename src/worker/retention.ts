@@ -1,5 +1,5 @@
 /** Shared bounded candidates for maintenance and its read-only owner preview. */
-const EPHEMERAL_AUDIT = "('queue_publication','queue_delivery','claim_recovered','scan_admission','schedule_checked','missed_schedule','scan_deadline','operation_observation')";
+const EPHEMERAL_AUDIT = "('queue_publication','queue_delivery','queue_unreserved_delivery','claim_recovered','scan_admission','schedule_checked','missed_schedule','scan_deadline','operation_observation')";
 const RECOVERY_INACTIVE = 'EXISTS(SELECT 1 FROM recovery_control WHERE id=1 AND active=0)';
 const jobSource = `FROM jobs j JOIN scans s ON s.id=j.scan_id
       WHERE s.scheduled_at<? AND s.state IN ('complete','partial','cancelled') AND j.state IN ('succeeded','failed','cancelled') AND (j.paid_attempts=0 OR j.started_at<?)`;

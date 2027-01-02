@@ -1,6 +1,7 @@
 import type { TallymanRepository } from '../db/repository';
 import { assessUsage, CPU_RECORD_ID, nextCpuSignal, parseCpuSignal, parseUsageObservation, sameUsageTarget, USAGE_MAX_BYTES, USAGE_RECORD_ID } from './usage';
 import type { CpuSignal, UsageObservation } from './usage';
+import { QUEUE_ACCOUNTING_EVENTS } from './dispatcher';
 import { completedCount } from './scheduled-workload';
 import { budgetMonthAt } from './auckland-time';
 import { retentionCutoffs, RETENTION_DELETE_JOBS, RETENTION_DELETE_SUMMARIES, RETENTION_DELETE_AUDIT } from './retention';
@@ -27,7 +28,7 @@ export async function runOperations(repository: TallymanRepository, now: number,
     (SELECT COUNT(*) FROM scans WHERE state IN ('planned','running') AND deadline_at<?) AS expired,
     COALESCE((SELECT SUM(reserved_microusd) FROM scans WHERE budget_month=?),0)+COALESCE((SELECT SUM(amount_microusd) FROM recovery_reservations WHERE kind='month' AND group_key=?),0) AS monthly_reserved,
     COALESCE((SELECT SUM(reserved_microusd) FROM scans WHERE spend_phase='development'),0)+COALESCE((SELECT SUM(amount_microusd) FROM recovery_reservations WHERE kind='phase' AND group_key='development'),0) AS development_reserved,
-    COALESCE((SELECT SUM(json_extract(details_json,'$.estimatedOps')) FROM audit_events WHERE event_type IN ('queue_publication','queue_delivery') AND created_at>=? AND created_at<?),0) AS queue_ops
+    COALESCE((SELECT SUM(json_extract(details_json,'$.estimatedOps')) FROM audit_events WHERE event_type IN ${QUEUE_ACCOUNTING_EVENTS} AND created_at>=? AND created_at<?),0) AS queue_ops
     FROM operational_control c JOIN recovery_control r ON r.id=c.id WHERE c.id=1`).bind(now - 21600, now, budgetMonth, budgetMonth, day, day + 86400)
     .first<{ scans_paused: number; active: number; heartbeat: number | null; unknown_jobs: number; overdue: number; expired: number; monthly_reserved: number; development_reserved: number; queue_ops: number }>();
   if (!row) throw new Error('operations_control_missing');

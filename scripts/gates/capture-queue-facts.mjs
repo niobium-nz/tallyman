@@ -48,8 +48,12 @@ export async function captureQueueLossFacts({ closedFile, outputDir, writer, ...
   const context = await loadQueueCaptureContext(options);
   const close = (await readPrivateJSON(closedFile, 1048576)).value;
   check(Number.isSafeInteger(close?.completedAt) && close.completedAt <= context.now(), 'queue_facts_closure_time_invalid');
+  // The exact closure receipt is later revalidated against every durable
+  // journal. Use the full owned activation through closure-completion
+  // second, not a caller-selected narrower sample window, for anomaly refusal.
+  const accountingThrough = close.completedAt;
   await inspectClosedOwnership(context);
-  const before = await inspectQueueCaptureState(context, { paused: true });
+  const before = await inspectQueueCaptureState(context, { paused: true, accountingThrough });
   const closure = await closureRows(context);
   const facts = { schemaVersion: 1, operation: 'capture_queue_loss_facts', capturedAt: context.now(),
     target: context.prepared.target, prepared: context.prepared, claims: context.claims,
@@ -57,7 +61,7 @@ export async function captureQueueLossFacts({ closedFile, outputDir, writer, ...
     close, closure, rows: before.rows };
   await validateQueueLossFacts(facts, { now: context.now() * 1000 });
   await inspectClosedOwnership(context);
-  const after = await inspectQueueCaptureState(context, { paused: true });
+  const after = await inspectQueueCaptureState(context, { paused: true, accountingThrough });
   check(same(before.rows, after.rows) && same(closure, await closureRows(context)), 'queue_facts_changed_during_capture');
   check(Buffer.byteLength(JSON.stringify(facts, null, 2)) + 1 <= 4 * 1024 ** 2, 'queue_facts_output_limit');
   if(durable)await durable('facts',Buffer.from(JSON.stringify(facts,null,2)+'\n'));

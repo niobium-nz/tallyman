@@ -106,6 +106,24 @@ describe('staging benchmark expiry', () => {
     expect(event.message.retry).not.toHaveBeenCalled(); expect(extra.message.retry).not.toHaveBeenCalled();
   });
 
+  it('exceptional debit expiry acknowledges only unhandled messages, no new database/provider work',async()=>{
+    for(const boundary of ['after_debit','after_first_extra'] as const){
+      const actual=vi.spyOn(Date,'now').mockReturnValue(NOW*1000);
+      const {db,repository,env,queued}=await ready();await runScheduled(env,{now:NOW});
+      const a=delivery(queued[0]!),b=delivery(queued[0]!),c=delivery(queued[0]!);
+      const observed=expireAfterOperation(db,(sql,kind)=>boundary==='after_debit'&&kind==='run'&&sql.includes("'queue_unreserved_delivery'"),
+        ()=>actual.mockReturnValue((NOW+600)*1000));
+      if(boundary==='after_first_extra')b.message.retry.mockImplementation(()=>observed.expire());
+      const collect=vi.fn();await consumeBatch({messages:[a.message,b.message,c.message]} as unknown as MessageBatch<JobMessage>,env,{now:()=>NOW,repository,collect});
+      expect(a.message.ack).toHaveBeenCalledOnce();expect(c.message.ack).toHaveBeenCalledOnce();expect(c.message.retry).not.toHaveBeenCalled();
+      if(boundary==='after_debit'){expect(b.message.ack).toHaveBeenCalledOnce();expect(b.message.retry).not.toHaveBeenCalled();}
+      else{expect(b.message.retry).toHaveBeenCalledOnce();expect(b.message.ack).not.toHaveBeenCalled();}
+      expect(observed.callsAfterExpiry).toBe(0);expect(collect).not.toHaveBeenCalled();
+      expect(db.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE event_type='queue_unreserved_delivery'").get()?.n).toBe(1);
+      expect(db.sqlite.prepare('SELECT SUM(paid_attempts) AS n FROM jobs').get()?.n).toBe(0);
+      vi.restoreAllMocks();
+    }
+  });
   it('runs real scheduled, queue and paused operations work inside a valid window', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(NOW * 1000);
     const { db, repository, env, queued } = await ready();
