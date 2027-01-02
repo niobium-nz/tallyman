@@ -21,6 +21,8 @@ async function fixture(t,canonicalInventory=false){
  await writeFile(eventPath,JSON.stringify({ref:'main',repository:repo,workflow:flow,inputs:null}));
  const env={GITHUB_ACTIONS:'true',GITHUB_REPOSITORY:repo.full_name,GITHUB_REPOSITORY_ID:'17',GITHUB_REF:'refs/heads/main',GITHUB_EVENT_NAME:'workflow_dispatch',GITHUB_RUN_ID:'103',GITHUB_RUN_ATTEMPT:'1',GITHUB_JOB:'epoch-claim',GITHUB_SHA:source.commit,GITHUB_WORKFLOW_SHA:source.commit,GITHUB_WORKFLOW_REF:repo.full_name+'/'+flow+'@refs/heads/main',GITHUB_SERVER_URL:'https://github.com',GITHUB_API_URL:'https://api.github.com',TARGET_ENVIRONMENT:'staging',TALLYMAN_STAGING_GATE_HOLD:'held-v1',GH_TOKEN:'fictional',RUNNER_TEMP:root,GITHUB_EVENT_PATH:eventPath,CLOUDFLARE_ACCOUNT_ID:target.accountId,CLOUDFLARE_API_TOKEN:'fictional',TALLYMAN_ACCESS_EMAILS:'fictional@example.invalid',ACCESS_SERVICE_TOKEN_ID:'fictional-client'};
  const routes={'':repo,'/environments/staging':{name:'staging',id:23,deployment_branch_policy:{custom_branch_policies:true,protected_branches:false},protection_rules:[{type:'branch_policy'}]},'/environments/staging/deployment-branch-policies?per_page=100':{total_count:1,branch_policies:[{type:'branch',name:'main'}]},'/actions/workflows/staging-gate-epoch-claim.yml':{id:34,path:flow,name:'Protected staging gate epoch claim',state:'active'},'/actions/runs/103/attempts/1':{id:103,path:flow,workflow_id:34,event:'workflow_dispatch',head_branch:'main',head_sha:source.commit,run_attempt:1,display_title:'Tallyman staging gate epoch claim',status:'in_progress',conclusion:null,repository:repo,head_repository:repo},'/actions/runs/103/attempts/1/jobs?per_page=100':{total_count:1,jobs:[{id:55,name:'epoch-claim',run_id:103,run_attempt:1,head_sha:source.commit,head_branch:'main',status:'in_progress',conclusion:null,steps:[{name:'Claim exact held staging gate epoch',status:'in_progress',conclusion:null}]}]},'/branches/main':{name:'main',protected:true,commit:{sha:source.commit}}};
+ const run=routes['/actions/runs/103/attempts/1'],job=routes['/actions/runs/103/attempts/1/jobs?per_page=100'].jobs[0];
+ Object.assign(run,{created_at:'2026-12-30T00:00:00Z',run_started_at:'2026-12-30T00:00:01Z'});Object.assign(job,{started_at:'2026-12-30T00:00:02Z'});Object.assign(job.steps[0],{number:4,started_at:'2026-12-30T00:00:03Z'});
  const ghFetch=async(u,o)=>{assert.equal(o.method,'GET');const key=u.slice('https://api.github.com/repos/niobium-nz/tallyman'.length);assert.ok(Object.hasOwn(routes,key));return Response.json(routes[key]);};
  const account='/accounts/'+target.accountId,w=account+'/workers/scripts/'+target.workerName,q=account+'/queues/'+target.queueId,db=account+'/d1/database/'+target.databaseId;
  const bindings=[{name:'DB',type:'d1',id:state.database.id},{name:'JOBS',type:'queue',queue_name:state.queue.name},...Object.entries({SCANS_ENABLED:'false',LOCAL_IDENTITY:'false',ENVIRONMENT:'staging',APPLICATION_VERSION:source.commit,PROVIDER_MODE:'fixture',ACCESS_ISSUER:state.access.issuer,ACCESS_AUDIENCE:state.access.audience}).map(([name,text])=>({name,text,type:'plain_text'}))];
@@ -123,6 +125,8 @@ test('two genuine held readbacks and fixed background raw pages yield only a sup
  Object.assign(run,{created_at:iso(beforeAt-3000),run_started_at:iso(beforeAt-2000)});Object.assign(job,{started_at:iso(beforeAt-1000),completed_at:null});Object.assign(step,{number:4,started_at:iso(beforeAt),completed_at:null});
  const timedBefore=await heldPreclaimReadiness(f.args),timedAfter=await heldPreclaimReadiness(f.args);
  assert.equal(proposeHeldBackgroundObservation({...args,before:timedBefore,after:timedAfter}).reportedStartTiming,'reported_lower_bound_matched_only');
+ f.routes['/environments/staging'].id++;const differentProjection=await heldPreclaimReadiness(f.args);assert.deepEqual(differentProjection.controller,timedBefore.controller);
+ assert.throws(()=>proposeHeldBackgroundObservation({...args,before:timedBefore,after:differentProjection}));f.routes['/environments/staging'].id--;
  step.started_at=iso(beforeAt+1);const lateBefore=await heldPreclaimReadiness(f.args),lateAfter=await heldPreclaimReadiness(f.args);
  assert.throws(()=>proposeHeldBackgroundObservation({...args,before:lateBefore,after:lateAfter}));
 });
@@ -139,6 +143,8 @@ test('canonical claim intent/result proposals bind exact candidate proof and rec
  ownerProofs.review=observed('preclaim/review',{schemaVersion:1,state:'review_reference_retained',binding,reviewedAt:at-5000,headroomReceiptDigest:ownerProofs.headroom.receipt.sha256,quiescenceReceiptDigest:ownerProofs.quiescence.receipt.sha256,reviewAuthorityReceiptDigest:digest});
  ownerProofs.result=observed('preclaim/result',{schemaVersion:1,state:'retained',binding,completedAt:at-1000,intentReceipt:ownerProofs.intent.receipt,headroomReceipt:ownerProofs.headroom.receipt,quiescenceReceipt:ownerProofs.quiescence.receipt,reviewReceipt:ownerProofs.review.receipt,qualification:'not_evaluated'});
  const args={custody,readiness,controller,ownerProofs,createdAt},proposal=proposeEpochClaimIntentEnvelope(args),intent=readEpochClaimIntentEnvelope(proposal),i=JSON.parse(intent.bytes);
+ f.routes['/environments/staging'].id++;const differentProjection=await verifyGateController({env:f.args.env,fetcher:f.args.ghFetch});assert.deepEqual(controller,differentProjection);
+ assert.throws(()=>proposeEpochClaimIntentEnvelope({...args,controller:differentProjection}));f.routes['/environments/staging'].id--;
  assert.equal(proposal.effectAuthority,false);assert.deepEqual(i.ownerProofDigests,Object.fromEntries(['headroom','quiescence','review'].map(k=>[k,ownerProofs[k].receipt.sha256])));
  assert.equal(i.createdAt,createdAt);assert.equal(JSON.parse(intent.candidateRow.details_json).privateIntentDigest,hash(intent.bytes));
  const intentReadback=observed('epoch/claim-intent',intent.bytes),resultArgs={intent:proposal,intentReadback,rows:[intent.candidateRow],readbackRows:[intent.candidateRow]},result=proposeEpochClaimResultEnvelope(resultArgs),r=readEpochClaimResultEnvelope(result),parsed=JSON.parse(r.bytes);
@@ -281,6 +287,7 @@ test('held background coordinator refuses drift, early wait, changed controls/id
   x=>{x.args.wait=async n=>x.advance(n+60001);},
   x=>{x.args.wait=async n=>{x.advance(n);x.f.rows.months[0].cap_microusd--;};},
   x=>{x.args.wait=async n=>{x.advance(n);x.f.routes['/actions/runs/103/attempts/1/jobs?per_page=100'].jobs[0].id++;};},
+  x=>{x.args.wait=async n=>{x.advance(n);x.f.routes['/environments/staging'].id++;};},
   x=>{x.args.wait=async n=>{x.advance(n);x.f.args.env.CLOUDFLARE_ACCOUNT_ID='9'.repeat(32);};},
   x=>{x.args.fetcher=undefined;},
   x=>{x.args.custody={...x.args.custody};},
@@ -1189,4 +1196,9 @@ test('supplied Zero Trust overview aggregate links one exact fictional point-tim
  const held=await coordinatorFixture(t),hp=await coordinateHeldBackgroundCandidate(held.args);refused({...params,coordinator:hp});
  const other=await unclaimedBackgroundFixture(t,true);refused({...params,custody:other.args.custody});
  assert.deepEqual([x.f.calls.length,x.nativeCalls.length,state.queries.length,state.waits.length],calls);
+});
+
+test('held preclaim refuses identical public run with changed native environment projection across factual readbacks',async t=>{
+ const f=await fixture(t),request=f.args.api.request;let changed=false;f.args.api.request=async(...args)=>{if(!changed){changed=true;f.routes['/environments/staging'].id++;}return request(...args);};
+ await assert.rejects(heldPreclaimReadiness(f.args));
 });

@@ -4,7 +4,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {isDeepStrictEqual as same} from 'node:util';
 import {isVerifiedRetainedCustody} from './original-custody-rehydrate.mjs';
 import {isVerifiedHeldPreclaimReadiness,isVerifiedUnclaimedPreclaimReadback} from './held-preclaim-readiness.mjs';
-import {readControllerReportedStart,requireControllerReportedStepStarted,readPreclaimReportedStart,sameVerifiedPreclaimNative} from './controller-provenance.mjs';
+import {readControllerReportedStart,requireControllerReportedStepStarted,sameVerifiedGateController,readPreclaimReportedStart,sameVerifiedPreclaimNative} from './controller-provenance.mjs';
 import {telemetryIngestionEnvelopeConsistent,telemetryIngestionEventConsistent} from './telemetry-ingestion.mjs';
 import {gateError} from './private-files.mjs';
 const fail=v=>{if(!v)gateError('held_background_candidate_unverified');};
@@ -90,8 +90,8 @@ function exactWindow({custody,before,after,beforeAt,afterAt,now,...extra}={}){
  // limit, then a strictly later quiet tail. No guaranteed Queue propagation.
  const cutoff=beforeAt+30*M,window={workerName:custody.target.workerName,handlers:[...handlers],allVersions:true,from:beforeAt,to:afterAt};
  const x=readControllerReportedStart(before.controller),y=readControllerReportedStart(after.controller);
- fail(same(x,y));
- if(x!==null){requireControllerReportedStepStarted({controller:before.controller,atMs:beforeAt});requireControllerReportedStepStarted({controller:after.controller,atMs:afterAt});}
+ fail(x!==null&&same(x,y)&&sameVerifiedGateController(before.controller,after.controller));
+ requireControllerReportedStepStarted({controller:before.controller,atMs:beforeAt});requireControllerReportedStepStarted({controller:after.controller,atMs:afterAt});
  return {window,cutoff,timing:x};
 }
 export function proposeHeldBackgroundObservation({custody,before,after,beforeAt,afterAt,firstRaw,secondRaw,now,...extra}={}){
@@ -106,7 +106,7 @@ function proposeWindow({custody,before,window,cutoff,timing:x,firstRaw,secondRaw
  return Object.freeze({disposition:'background_candidate_only',targetDigest:custody.targetDigest,sourceCommit:before.source.commit,versionId:before.source.versionId,
   from:window.from,to:window.to,quietTailFrom:cutoff,firstCapturedAt:a.v.capturedAt,secondCapturedAt:b.v.capturedAt,
   firstRawDigest:hash(firstRaw),secondRawDigest:hash(secondRaw),observedBackgroundInvocations:b.invocationCount,
-  invocationInterval:'not_evaluated',logCorrelation:'native_request_id_only',reportedStartTiming:x===null?'unavailable':'reported_lower_bound_matched_only',clockProvenance:'supplied_reference_only',actualIngestionFinality:'not_evaluated',physicalBacklog:'not_evaluated',quiescenceVerified:false,effectAuthority:false});
+  invocationInterval:'not_evaluated',logCorrelation:'native_request_id_only',reportedStartTiming:'reported_lower_bound_matched_only',clockProvenance:'supplied_reference_only',actualIngestionFinality:'not_evaluated',physicalBacklog:'not_evaluated',quiescenceVerified:false,effectAuthority:false});
 }
 // Separate prospective unclaimed brand guard; not a selector for the held
 // entry point. The supplied clock bounds do not establish acquisition time.

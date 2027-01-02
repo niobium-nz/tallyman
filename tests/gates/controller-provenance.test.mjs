@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,writeFile,rm,symlink,readFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {verifyGateController,isVerifiedGateController,qualifyGateController,observeExternalHoldDelivery,verifyPreclaimNative,isVerifiedPreclaimNative,readPreclaimReportedStart,readControllerReportedStart} from '../../scripts/gates/controller-provenance.mjs';
+import {verifyGateController,isVerifiedGateController,sameVerifiedGateController,qualifyGateController,observeExternalHoldDelivery,verifyPreclaimNative,isVerifiedPreclaimNative,readPreclaimReportedStart,readControllerReportedStart} from '../../scripts/gates/controller-provenance.mjs';
 
 import {qualificationFailure} from '../../scripts/gates/controller-qualification.mjs';
 
@@ -32,7 +32,7 @@ async function fixture(t,job='gate-phase'){
   '/actions/runs/12/attempts/1/jobs?per_page=100':{total_count:1,jobs:[{id:56,name:job,run_id:12,run_attempt:1,head_sha:sha,head_branch:'main',status:'in_progress',conclusion:null,steps:[{name:step,status:'in_progress',conclusion:null}]}]},
   '/branches/main':{name:'main',commit:{sha},protected:true},
  };
- if(job==='controller-qualification'){
+ if(['controller-qualification','epoch-claim','gate-phase'].includes(job)){
   const r=routes['/actions/runs/12/attempts/1'],j=routes['/actions/runs/12/attempts/1/jobs?per_page=100'].jobs[0],s=j.steps[0];
   Object.assign(r,{created_at:'2026-12-30T00:00:00Z',run_started_at:'2026-12-30T00:00:01Z'});
   Object.assign(j,{started_at:'2026-12-30T00:00:02Z',completed_at:null});
@@ -49,7 +49,7 @@ const run=f=>verifyGateController({env:f.env,fetcher:f.fetcher});
 test('exact phase native controller and actual fictional event file; brand only returned object',async t=>{
  const f=await fixture(t);const r=await run(f);
  assert.deepEqual(r,{commit:sha,runId:'12',runAttempt:'1',repositoryId:45,workflowId:34,jobId:56,job:'gate-phase',phase:'pilot-prepare'});
- assert.ok(Object.isFrozen(r)&&isVerifiedGateController(r));assert.equal(isVerifiedGateController({...r}),false);assert.equal(f.calls.at(-1),'/branches/main');
+ assert.ok(Object.isFrozen(r)&&isVerifiedGateController(r));assert.equal(isVerifiedGateController({...r}),false);assert.equal(f.calls.at(-1),'/branches/main');assert.equal(f.calls.length,14);
 });
 test('exact epoch claim no inputs',async t=>{const f=await fixture(t,'epoch-claim');assert.equal((await run(f)).phase,null);f.event.inputs={phase:'pilot-prepare'};await f.write();await assert.rejects(()=>run(f));});
 for(const [name,edit] of Object.entries({
@@ -138,16 +138,18 @@ test('qualification distinguishes fixed-path mismatch, unreadable file, invalid 
  assert.equal(f.calls.length,0);
 });
 
-test('genuine current controller start metadata is separate, optional and strict',async t=>{
+test('genuine current controller start metadata is separate, required and strict',async t=>{
  const {readControllerReportedStart,requireControllerReportedStepStarted}=await import('../../scripts/gates/controller-provenance.mjs'),f=await fixture(t);
- const omitted=await run(f);assert.equal(readControllerReportedStart(omitted),null);assert.throws(()=>requireControllerReportedStepStarted({controller:omitted,atMs:1}));
+ const original=await run(f);assert.ok(readControllerReportedStart(original));
  const r=f.routes['/actions/runs/12/attempts/1'],j=f.routes['/actions/runs/12/attempts/1/jobs?per_page=100'].jobs[0],s=j.steps[0];
  Object.assign(r,{created_at:'2026-12-30T00:00:00Z',run_started_at:'2026-12-30T00:00:01Z',updated_at:'2026-12-30T00:00:01Z'});Object.assign(j,{started_at:'2026-12-30T00:00:02Z',completed_at:null});Object.assign(s,{number:4,started_at:'2026-12-29T16:00:03.137-08:00',completed_at:null});
- const c=await run(f),p=readControllerReportedStart(c),atMs=p.stepStartedAtMs;assert.deepEqual(c,omitted);assert.ok(Object.isFrozen(p));assert.equal(atMs,Date.parse(s.started_at));assert.equal(requireControllerReportedStepStarted({controller:c,atMs}).effectAuthority,false);
+ const c=await run(f),p=readControllerReportedStart(c),atMs=p.stepStartedAtMs;assert.deepEqual(c,original);assert.equal(sameVerifiedGateController(c,original),false);assert.ok(Object.isFrozen(p));assert.equal(atMs,Date.parse(s.started_at));assert.equal(requireControllerReportedStepStarted({controller:c,atMs}).effectAuthority,false);
  assert.throws(()=>readControllerReportedStart({...c}));assert.throws(()=>requireControllerReportedStepStarted({controller:c,atMs:atMs-1}));
  delete s.completed_at;delete j.completed_at;assert.deepEqual(readControllerReportedStart(await run(f)),p);
  for(const v of [null,'2026-02-30T00:00:03Z','2026-12-30T00:00:03','2026-12-30T00:00:01Z']){s.started_at=v;await assert.rejects(run(f),{code:'gate_controller_reported_start_unverified'});}
  delete s.started_at;await assert.rejects(run(f),{code:'gate_controller_reported_start_unverified'});
+ delete r.created_at;delete r.run_started_at;delete j.started_at;await assert.rejects(run(f),{code:'gate_controller_reported_start_unavailable'});
+ Object.assign(r,{created_at:'2026-12-30T00:00:00Z',run_started_at:'2026-12-30T00:00:01Z'});j.started_at='2026-12-30T00:00:02Z';
  s.started_at='2026-12-30T00:00:03Z';s.completed_at='2026-12-30T00:00:04Z';await assert.rejects(run(f),{code:'gate_controller_reported_start_unverified'});
 });
 
@@ -257,4 +259,18 @@ test('strict qualification repeats its own exact native context and rejects bran
  }
  const f=await fixture(t,'controller-qualification');await assert.rejects(qualifyGateController({env:f.env,fetcher:f.fetcher,mode:'preclaim'}));assert.equal(f.calls.length,0);
  const pre=await fixture(t,'preclaim');await assert.rejects(qualify(pre));assert.equal(pre.calls.length,0);
+});
+
+test('strict held native groups reject wire ambiguity, metadata drift and changed input; distinct genuine pair only',async t=>{
+ for(const kind of ['gate-phase','epoch-claim']){
+ const f=await fixture(t,kind),a=await run(f),b=await run(f);assert.ok(sameVerifiedGateController(a,b));assert.ok(!sameVerifiedGateController(a,a));assert.ok(!sameVerifiedGateController(a,{...b}));
+ f.routes['/environments/staging'].id++;const changed=await run(f);assert.deepEqual(changed,a);assert.ok(!sameVerifiedGateController(changed,a));
+ for(const edit of [x=>x.routes['/environments/staging'].id++,x=>x.routes['/environments/staging'].protection_rules=[],x=>x.routes['/actions/runs/12/attempts/1/jobs?per_page=100'].jobs[0].steps[0].started_at='2026-12-30T00:00:04Z',x=>x.env.GH_TOKEN='changed']){
+  const x=await fixture(t,kind);let n=0;await assert.rejects(verifyGateController({env:x.env,fetcher:async(...args)=>{const response=await x.fetcher(...args);if(++n===7)edit(x);return response;}}));
+ }
+ for(const response of [()=>new Response('{"id":1,"id":45}'),()=>new Response('{"id":1,"\\u0069d":45}'),()=>new Response('{}',{headers:{link:'<other>; rel="next"'}}),()=>new Response(null,{status:302})])
+  await assert.rejects(verifyGateController({env:f.env,fetcher:response}));
+ await assert.rejects(verifyGateController({env:f.env,fetcher:f.fetcher,mode:'held'}));
+ f.env.GH_TOKEN='unsafe\n';await assert.rejects(run(f));
+ }
 });

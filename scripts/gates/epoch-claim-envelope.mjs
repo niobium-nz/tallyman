@@ -4,7 +4,7 @@ import {createHash} from 'node:crypto';
 import {isDeepStrictEqual as same} from 'node:util';
 import {isVerifiedRetainedCustody} from './original-custody-rehydrate.mjs';
 import {isVerifiedHeldPreclaimReadiness} from './held-preclaim-readiness.mjs';
-import {isVerifiedGateController,readControllerReportedStart,requireControllerReportedStepStarted} from './controller-provenance.mjs';
+import {isVerifiedGateController,sameVerifiedGateController,readControllerReportedStart,requireControllerReportedStepStarted} from './controller-provenance.mjs';
 import {validatePreclaimLinks} from './preclaim-record-contract.mjs';
 import {proposeHeldEpochClaim,verifyClaimWriteResult} from './held-epoch-contract.mjs';
 import {deriveEpochTargetDigest} from './epoch-guard.mjs';
@@ -42,13 +42,13 @@ function ownerReferences(c,controller,ownerProofs,createdAt){
  * bound, never interpreted as actual independent owner/quota/quiet authority. */
 export function proposeEpochClaimIntentEnvelope({custody,readiness,controller,ownerProofs,createdAt,...extra}={}){
  fail(Object.keys(extra).length===0&&isVerifiedRetainedCustody(custody)&&isVerifiedHeldPreclaimReadiness(readiness)&&isVerifiedGateController(controller)&&
-  controller!==readiness.controller&&same(controller,readiness.controller)&&controller.job==='epoch-claim'&&controller.phase===null&&controller.runAttempt==='1'&&
+  sameVerifiedGateController(controller,readiness.controller)&&controller.job==='epoch-claim'&&controller.phase===null&&controller.runAttempt==='1'&&
   controller.commit===custody.source.commit&&controller.repositoryId===custody.repositoryId&&![custody.controller.runId,custody.source.runId].includes(controller.runId)&&
   same(readiness.target,custody.target)&&readiness.targetDigest===custody.targetDigest&&deriveEpochTargetDigest(custody.target)===custody.targetDigest&&
   readiness.recordDigest===custody.recordDigest&&hash(readiness.originalReleaseRaw)===custody.recordDigest&&same(readiness.custodyResultReceipt,custody.resultReceipt)&&
   same(readiness.source,{...custody.source,bytesDigest:custody.release.bytesDigest})&&Array.isArray(readiness.rows)&&readiness.rows.length===0&&positive(createdAt)&&positive(createdAt*1000));
- const timing=readControllerReportedStart(controller);fail(same(timing,readControllerReportedStart(readiness.controller)));
- if(timing!==null)requireControllerReportedStepStarted({controller,atMs:createdAt*1000});
+ const timing=readControllerReportedStart(controller);fail(timing!==null&&same(timing,readControllerReportedStart(readiness.controller)));
+ requireControllerReportedStepStarted({controller,atMs:createdAt*1000});
  const refs=ownerReferences(custody,controller,ownerProofs,createdAt),original={...readiness.source,recordDigest:custody.recordDigest};
  const bytes=encode({schemaVersion:1,state:'claim_intent',target:custody.target,targetDigest:custody.targetDigest,original,custodyResultReceipt:custody.resultReceipt,controller:identity(controller),ownerProofDigests:refs.digests,createdAt});
  const d1=proposeHeldEpochClaim({hold:'held-v1',target:custody.target,rows:readiness.rows,source:readiness.source,originalReleaseRaw:readiness.originalReleaseRaw,privateIntentDigest:hash(bytes),createdAt});

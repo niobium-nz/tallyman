@@ -3,7 +3,7 @@
 import {createHash} from 'node:crypto';
 import {isDeepStrictEqual as same} from 'node:util';
 import {isVerifiedRetainedCustody} from './original-custody-rehydrate.mjs';
-import {verifyGateController,isVerifiedGateController,verifyPreclaimNative,isVerifiedPreclaimNative,sameVerifiedPreclaimNative} from './controller-provenance.mjs';
+import {verifyGateController,isVerifiedGateController,sameVerifiedGateController,verifyPreclaimNative,isVerifiedPreclaimNative,sameVerifiedPreclaimNative} from './controller-provenance.mjs';
 import {deriveEpochTargetDigest,EPOCH_ROWS_SQL,EPOCH_ROWS_PARAMS} from './epoch-guard.mjs';
 import {verifyInheritanceSource} from '../ops/worker-version.mjs';
 import {deploymentCredentials,inspectDeployment} from '../release/deploy.mjs';
@@ -111,7 +111,7 @@ export async function heldPreclaimReadiness({custody,env,api,ghFetch,load,...ext
  const {accountId,ownerEmail}=deploymentCredentials(env),clientId=env.ACCESS_SERVICE_TOKEN_ID;
  check(typeof clientId==='string'&&clientId.length>0);
  const {target:t,facts:first}=await readClosedFacts({custody,source,accountId,ownerEmail,clientId,api,load});
- check(same(controller,await native()));unchangedEnv();
+ check(sameVerifiedGateController(controller,await native()));unchangedEnv();
  const result=frozen({disposition:'held_preclaim_readback_only',controller,target:structuredClone(t),targetDigest:custody.targetDigest,source,recordDigest:custody.recordDigest,custodyResultReceipt:structuredClone(custody.resultReceipt),...first,gateAdmission:false,effectAuthority:false});
  brands.add(result);return result;
 }
