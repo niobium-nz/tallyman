@@ -86,7 +86,8 @@ test('native unsuccessful, wrong source, incomplete clock, incorrect attempt and
  async function change(obj,key,other){const old=obj[key];obj[key]=other;await assert.rejects(f.verify(),failed);obj[key]=old;}
  await change(f.native,'conclusion','failure');await change(f.native,'run_attempt',2);await change(f.native,'head_sha','a'.repeat(40));
  await change(f.job.steps[0],'completed_at',iso(-58));await change(f.job.steps[0],'conclusion','skipped');await change(f.job,'completed_at',null);
- await change(f.main,'protected',false);await change(f.detail.files[0],'status','modified');await change(f.detail.commit.committer,'date',iso(-10));
+ await change(f.main,'protected',false);
+ await change(f.detail,'parents',{length:1,0:f.detail.parents[0]});await change(f.detail,'files',{length:1,0:f.detail.files[0]});await change(f.detail.files[0],'status','modified');await change(f.detail.commit.committer,'date',iso(-10));
  f.history.push({sha:'8'.repeat(40)});await assert.rejects(f.verify(),failed);f.history.pop();
  const original=f.current;f.current=Buffer.from('invented changed current bytes');await assert.rejects(f.verify(),failed);f.current=original;
  f.now=NOW+3600000;await assert.rejects(f.verify(),failed);

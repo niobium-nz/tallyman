@@ -82,7 +82,7 @@ async function retained(get,p){
  const history=await get('/commits?sha='+main.commit.sha+'&path='+encodeURIComponent(path)+'&per_page=100');
  check(Array.isArray(history)&&history.length===1&&history[0].sha===p.creationCommit);
  const detail=await get('/commits/'+p.creationCommit+'?per_page=100');
- check(detail.sha===p.creationCommit&&detail.parents?.length===1&&hex(detail.parents[0].sha,40)&&detail.parents[0].sha!==p.creationCommit&&detail.files?.length===1);
+ check(detail.sha===p.creationCommit&&Array.isArray(detail.parents)&&detail.parents.length===1&&hex(detail.parents[0].sha,40)&&detail.parents[0].sha!==p.creationCommit&&Array.isArray(detail.files)&&detail.files.length===1);
  const f=detail.files[0];check(f.filename===path&&f.status==='added'&&f.sha===p.blobSha&&!Object.hasOwn(f,'previous_filename'));
  await get('/contents/'+path+'?ref='+detail.parents[0].sha,404);
  const authoredAt=nativeTimestamp(detail.commit?.author?.date),committedAt=nativeTimestamp(detail.commit?.committer?.date);
